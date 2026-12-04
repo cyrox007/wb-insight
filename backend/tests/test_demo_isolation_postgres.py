@@ -113,3 +113,63 @@ async def test_demo_owner_scope_and_db_invariants(monkeypatch):
             await transaction.rollback()
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.getenv("WB_TEST_DEMO_POSTGRES") != "1", reason="isolated migrated PostgreSQL required")
+async def test_provision_showcase_without_network(monkeypatch):
+    import socket
+    from datetime import date
+
+    from services.demo_provisioning import SHOWCASE_EMAIL, SHOWCASE_PHONE, provision_showcase
+
+    url = make_url(config.database_url(async_mode=True))
+    assert url.host == "127.0.0.1" and url.database.endswith("_test"), "disposable database required"
+    engine = create_async_engine(url)
+    args = dict(fixture_version="synthetic-v1", fixture_sha256="a" * 64,
+                period_from=date(2026, 1, 1), period_to=date(2026, 1, 2))
+
+    def deny(*args, **kwargs):
+        pytest.fail("provisioning attempted a new network connection")
+
+    try:
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            async with AsyncSession(bind=connection, join_transaction_mode="create_savepoint") as session:
+                with monkeypatch.context() as no_network:
+                    no_network.setattr(socket.socket, "connect", deny)
+                    no_network.setattr(socket.socket, "connect_ex", deny)
+                    no_network.setattr(socket, "getaddrinfo", deny)
+                    with pytest.raises(ValueError):
+                        await provision_showcase(session, **(args | {"fixture_sha256": "invalid"}))
+                    conflicting = User(
+                        email=SHOWCASE_EMAIL, phone=SHOWCASE_PHONE, full_name="Seller fixture",
+                        hashed_password="synthetic", entity_type="individual",
+                    )
+                    session.add(conflicting)
+                    await session.flush()
+                    with pytest.raises(ValueError, match="already in use"):
+                        await provision_showcase(session, **args)
+                    assert conflicting.account_kind == "seller" and conflicting.is_active
+                    await session.delete(conflicting)
+                    await session.flush()
+
+                    installation = await provision_showcase(session, **args)
+                    repeated = await provision_showcase(session, **args)
+                    assert installation.id == repeated.id and installation.state == "installing"
+                    assert installation.installed_at is None
+                    with pytest.raises(ValueError, match="explicit replacement"):
+                        await provision_showcase(session, **(args | {"fixture_sha256": "b" * 64}))
+                    assert installation.fixture_sha256 == args["fixture_sha256"]
+                    demo = await session.get(User, installation.user_id)
+                    token = await session.get(APIToken, installation.token_id)
+                    assert demo.account_kind == "showcase_demo" and not demo.is_active and not demo.is_staff
+                    assert token.user_id == demo.id and token.data_origin == "synthetic_demo"
+                    assert token.encrypted_token is None and token.external_account_id is None
+                    assert token.is_revoked and not token.is_active and not token.is_valid
+                    assert not await token_services.get_tokens_by_user_id(session, demo.id)
+                    with pytest.raises(DashboardAccountUnavailableError):
+                        await resolve_confirmed_demo_scope(session, demo.id, token.id)
+            await transaction.rollback()
+    finally:
+        await engine.dispose()
