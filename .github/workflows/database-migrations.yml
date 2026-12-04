@@ -107,6 +107,7 @@ jobs:
       - name: Exercise showcase isolation on PostgreSQL
         env:
           WB_TEST_DEMO_POSTGRES: '1'
+          PYTHONPATH: .
         run: pytest -q tests/test_demo_isolation_postgres.py
 
       - name: Exercise isolated existing-database upgrade acceptance
