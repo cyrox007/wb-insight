@@ -1,9 +1,10 @@
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy import false
+from sqlalchemy import false, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from models.demo_installation import DemoInstallation
 from core.operation_context import get_operation_context
 from services.marketplace_access_service import get_allowed_wb_tokens
 from services.operation_log_service import persist_current_operation_event
@@ -93,3 +94,25 @@ async def resolve_dashboard_scope(
         token_ids=(token_id,) if token_id is not None else allowed_ids,
         selected_token_id=token_id,
     )
+
+
+async def resolve_confirmed_demo_scope(
+    session: AsyncSession,
+    confirmed_demo_user_id: UUID,
+    token_id: UUID | None,
+) -> DashboardAccountScope:
+    """Internal only. Call after independently authenticating a demo-purpose identity.
+
+    The installation constraints enforce account kind and token ownership.
+    No existing seller endpoint calls this resolver.
+    """
+    result = await session.execute(
+        select(DemoInstallation.token_id).where(
+            DemoInstallation.user_id == confirmed_demo_user_id,
+            DemoInstallation.state == "ready",
+        )
+    )
+    demo_token_id = result.scalar_one_or_none()
+    if demo_token_id is None or (token_id is not None and token_id != demo_token_id):
+        raise DashboardAccountUnavailableError("Демонстрационный кабинет недоступен")
+    return DashboardAccountScope(token_ids=(demo_token_id,), selected_token_id=token_id)

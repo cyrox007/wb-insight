@@ -3,7 +3,7 @@ from enum import Enum
 from typing import List, Optional, TYPE_CHECKING
 from uuid import UUID as UUIDType, uuid4
 
-from sqlalchemy import UUID as PG_UUID, Boolean, DateTime, Float, String, Text, Index, Integer, ForeignKey, text
+from sqlalchemy import UUID as PG_UUID, Boolean, DateTime, Float, String, Text, Index, Integer, ForeignKey, CheckConstraint, UniqueConstraint, text
 from sqlalchemy.orm import relationship, Mapped, mapped_column
 from sqlalchemy.sql import func
 
@@ -59,6 +59,7 @@ class User(Database.Base):
     __tablename__ = 'users'
 
     id: Mapped[UUIDType] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4, comment="Уникальный ID пользователя")
+    account_kind: Mapped[str] = mapped_column(String(20), nullable=False, server_default='seller')
     email: Mapped[str] = mapped_column(String(254), unique=True, nullable=False, index=True, comment="Email для входа")
     phone: Mapped[str] = mapped_column(String(20), unique=True, nullable=False, index=True, comment="Номер телефона (для 2FA и уведомлений)")
     hashed_password: Mapped[str] = mapped_column(String(255), nullable=False, comment="Хэш пароля (bcrypt)")
@@ -88,6 +89,8 @@ class User(Database.Base):
     sync_states: Mapped[List["UserSyncState"]] = relationship("UserSyncState", back_populates="user", cascade="all, delete-orphan")
 
     __table_args__ = (
+        UniqueConstraint('id', 'account_kind', name='uq_users_id_account_kind'),
+        CheckConstraint("account_kind IN ('seller', 'showcase_demo')", name='ck_users_account_kind'),
         Index("uq_users_email_lower", func.lower(email), unique=True),
         Index(
             "uq_users_inn_normalized",

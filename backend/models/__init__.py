@@ -1,5 +1,6 @@
 from .users_model import User
 from .tokens_model import APIToken
+from .demo_installation import DemoInstallation
 from .wb_report import WbRealizationReport
 from .wb_stock import WbStock
 from .user_sync_state_model import UserSyncState

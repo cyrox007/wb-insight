@@ -16,6 +16,7 @@ from models.payment_provider_config import PaymentProviderConfig
 from models.audit_event import AuditEvent
 from models.mail_delivery import EmailVerificationToken, MailCampaign, MailMessage, MailSuppression
 from models.tokens_model import APIToken
+from models.demo_installation import DemoInstallation
 from models.wb_report import WbRealizationReport
 from models.wb_product import WbProduct
 from models.wb_stock import WbStock

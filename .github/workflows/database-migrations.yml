@@ -104,6 +104,11 @@ jobs:
       - name: Verify database matches SQLAlchemy metadata
         run: alembic check
 
+      - name: Exercise showcase isolation on PostgreSQL
+        env:
+          WB_TEST_DEMO_POSTGRES: '1'
+        run: pytest -q tests/test_demo_isolation_postgres.py
+
       - name: Exercise isolated existing-database upgrade acceptance
         shell: bash
         run: |

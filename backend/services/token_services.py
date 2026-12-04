@@ -24,7 +24,7 @@ from utils.token_crypto import (
 async def get_user_token_count(session: AsyncSession, user_id: UUID) -> int:
     """Возвращает количество подключений маркетплейсов пользователя."""
     result = await session.execute(
-        select(APIToken).where(APIToken.user_id == user_id)
+        select(APIToken).where(APIToken.user_id == user_id, APIToken.data_origin == 'live')
     )
     return len(result.scalars().all())
 
@@ -78,6 +78,11 @@ async def check_stored_wb_token(
     token: APIToken,
 ) -> dict:
     """Повторно проверяет сохранённое подключение Wildberries через API."""
+
+    if getattr(token, "data_origin", "live") == "synthetic_demo" or token.encrypted_token is None:
+        raise WBTokenValidationError(
+            "TOKEN_NOT_FOUND", "Подключение Wildberries не найдено", status_code=404
+        )
 
     if token.marketplace != Marketplace.WILDBERRIES:
         raise WBTokenValidationError(
@@ -174,7 +179,7 @@ async def get_tokens_by_user_id(
 ) -> Sequence[APIToken]:
     """Возвращает подключения маркетплейсов пользователя."""
     result = await session.execute(
-        select(APIToken).where(APIToken.user_id == user_id)
+        select(APIToken).where(APIToken.user_id == user_id, APIToken.data_origin == 'live')
     )
     return result.scalars().all()
 
@@ -185,7 +190,7 @@ async def get_token_by_id(
 ) -> Optional[APIToken]:
     """Возвращает подключение маркетплейса по идентификатору."""
     result = await session.execute(
-        select(APIToken).where(APIToken.id == token_id)
+        select(APIToken).where(APIToken.id == token_id, APIToken.data_origin == 'live')
     )
     return result.scalar_one_or_none()
 
