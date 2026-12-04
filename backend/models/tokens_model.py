@@ -3,7 +3,7 @@ from uuid import UUID as UUIDType, uuid4
 
 from enum import Enum as PyEnum
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, String, Text
+from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, String, Text, CheckConstraint, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -35,6 +35,15 @@ class APIToken(Database.Base):
     """
 
     __tablename__ = "api_tokens"
+    __table_args__ = (
+        UniqueConstraint('id', 'user_id', 'data_origin', name='uq_api_tokens_id_owner_origin'),
+        CheckConstraint(
+            "(data_origin = 'live' AND encrypted_token IS NOT NULL) OR "
+            "(data_origin = 'synthetic_demo' AND encrypted_token IS NULL AND NOT is_active "
+            "AND is_revoked AND token_type IS NOT NULL AND token_type = 'demo_fixture' "
+            "AND external_account_id IS NULL)", name="ck_api_tokens_origin_credential"),
+    )
+    data_origin: Mapped[str] = mapped_column(String(20), nullable=False, server_default="live")
 
     id: Mapped[UUIDType] = mapped_column(
         PG_UUID(as_uuid=True),
@@ -71,9 +80,9 @@ class APIToken(Database.Base):
         comment="Идентификатор продавца или кабинета на стороне маркетплейса; не является секретом",
     )
 
-    encrypted_token: Mapped[str] = mapped_column(
+    encrypted_token: Mapped[str | None] = mapped_column(
         Text,
-        nullable=False,
+        nullable=True,
         comment="Зашифрованный секрет маркетплейса",
     )
 
@@ -112,4 +121,5 @@ class APIToken(Database.Base):
 
     @property
     def is_valid(self) -> bool:
-        return self.is_active and not self.is_revoked and not self.is_expired
+        return (self.data_origin in (None, 'live') and self.encrypted_token is not None
+                and self.is_active and not self.is_revoked and not self.is_expired)
