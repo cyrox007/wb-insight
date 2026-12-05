@@ -140,6 +140,9 @@ async def save_price_snapshot(
                     discount=incoming["discount"],
                     previous_club_discount=current.club_discount,
                     club_discount=incoming["club_discount"],
+                    previous_observed_at=(
+                        current.observed_at if current.observed_at < observed_at else None
+                    ),
                     changed_at=observed_at,
                 )
             )
