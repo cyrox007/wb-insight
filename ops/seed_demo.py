@@ -1,6 +1,7 @@
-"""Сухой прогон закреплённых синтетических фактов WB Insight (#251)."""
+"""Офлайн-проверка и тестовый импорт синтетических фактов WB Insight (#251)."""
 
 import argparse
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -12,10 +13,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture", type=Path, required=True)
     parser.add_argument("--expected-sha", required=True)
-    parser.add_argument("--dry-run", action="store_true", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--apply-test", action="store_true", help="Запись только в локальную тестовую БД")
     args = parser.parse_args()
     if os.environ.get("ALLOW_DEMO_SEED") != "true":
-        parser.exit(2, "Сухой прогон требует ALLOW_DEMO_SEED=true.\n")
+        parser.exit(2, "Команда требует ALLOW_DEMO_SEED=true.\n")
     if args.expected_sha != EXPECTED_SHA256:
         parser.exit(2, "Ожидаемый SHA-256 не совпадает с закреплённым набором.\n")
     try:
@@ -26,6 +29,26 @@ def main() -> int:
     except (OSError, ValueError) as error:
         parser.exit(1, f"Демо-набор отклонён: {error}.\n")
     counts = {kind: sum(len(getattr(day, kind)) for day in days) for kind in ("orders", "sales", "reports")}
+    if args.apply_test:
+        if os.environ.get("APP_ENV") != "test":
+            parser.exit(2, "Для записи требуется APP_ENV=test.\n")
+        from sqlalchemy.engine import URL
+        from sqlalchemy.exc import SQLAlchemyError
+
+        from services.demo.fact_import import import_test_facts
+        from settings import config
+
+        try:
+            url = URL.create("postgresql+asyncpg", username=config.DB_USER, password=config.DB_PASSWORD,
+                             host=config.DB_HOST, port=int(config.DB_PORT), database=config.DB_NAME)
+            inserted = asyncio.run(import_test_facts(url, app_env=config.APP_ENV, days=days))
+        except ValueError as error:
+            parser.exit(1, f"Демо-импорт отклонён: {error}.\n")
+        except SQLAlchemyError:
+            parser.exit(1, "Ошибка тестовой базы; изменения не зафиксированы.\n")
+        print(json.dumps({"mode": "apply-test", "sha256": EXPECTED_SHA256,
+                          "inserted_rows": inserted, "installation_state": "installing"}, ensure_ascii=False))
+        return 0
     print(json.dumps({"mode": "dry-run", "sha256": EXPECTED_SHA256, "daily_rows": len(days),
                       "projected_rows": counts, "db_writes": 0}, ensure_ascii=False))
     return 0
