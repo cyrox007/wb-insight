@@ -69,7 +69,10 @@ class DemoFixtureTest(unittest.TestCase):
         env["ALLOW_DEMO_SEED"] = "true"
         self.assertEqual(subprocess.run([*command[:-1], "0" * 64], env=env, capture_output=True).returncode, 2)
         result = subprocess.run(command, env=env, check=True, capture_output=True, text=True)
-        self.assertEqual(json.loads(result.stdout)["projected_rows"], {"orders": 6089, "sales": 5743, "reports": 1214})
+        self.assertEqual(json.loads(result.stdout)["projected_rows"], {
+            "orders": 6089, "sales": 5743, "reports": 1214,
+            "products": 8, "cost_versions": 16, "current_costs": 8,
+        })
         self.assertEqual(json.loads(result.stdout)["db_writes"], 0)
 
     def test_file_tampering_is_rejected(self):

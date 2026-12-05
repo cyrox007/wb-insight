@@ -23,12 +23,15 @@ def main() -> int:
         parser.exit(2, "Ожидаемый SHA-256 не совпадает с закреплённым набором.\n")
     try:
         # Import using the normal backend module path, but do not load database configuration.
-        from services.demo.fact_projection import project_fixture
+        from services.demo.fact_projection import project_catalog, project_fixture
 
-        days = project_fixture(load_verified(args.fixture))
+        fixture = load_verified(args.fixture)
+        days = project_fixture(fixture)
+        catalog, costs = project_catalog(fixture)
     except (OSError, ValueError) as error:
         parser.exit(1, f"Демо-набор отклонён: {error}.\n")
     counts = {kind: sum(len(getattr(day, kind)) for day in days) for kind in ("orders", "sales", "reports")}
+    counts.update(products=len(catalog), cost_versions=len(costs), current_costs=len(catalog))
     if args.apply_test:
         if os.environ.get("APP_ENV") != "test":
             parser.exit(2, "Для записи требуется APP_ENV=test.\n")
@@ -41,7 +44,7 @@ def main() -> int:
         try:
             url = URL.create("postgresql+asyncpg", username=config.DB_USER, password=config.DB_PASSWORD,
                              host=config.DB_HOST, port=int(config.DB_PORT), database=config.DB_NAME)
-            inserted = asyncio.run(import_test_facts(url, app_env=config.APP_ENV, days=days))
+            inserted = asyncio.run(import_test_facts(url, app_env=config.APP_ENV, days=days, catalog=catalog, costs=costs))
         except ValueError as error:
             parser.exit(1, f"Демо-импорт отклонён: {error}.\n")
         except SQLAlchemyError:

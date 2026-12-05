@@ -25,6 +25,25 @@ class DayFacts:
     reports: tuple[dict, ...]
 
 
+def project_catalog(fixture: dict) -> tuple[dict, tuple[dict, ...]]:
+    """Использовать проверенный набор: каталог и версии стоимостей без сети."""
+    products = {row["demo_nm_id"]: row for row in fixture["products"]}
+    catalog = {nm_id: {"nm_id": nm_id, "title": row["name"]} for nm_id, row in products.items()}
+    costs = tuple(
+        {
+            "nm_id": row["demo_nm_id"],
+            "effective_from": date.fromisoformat(row["effective_from"]),
+            "cost_price": Decimal(row["cost_price"]),
+            "seller_sku": products[row["demo_nm_id"]]["demo_sku"],
+            "product_name": products[row["demo_nm_id"]]["name"],
+            "currency": products[row["demo_nm_id"]]["currency"],
+            "comment": None,
+        }
+        for row in fixture["cost_versions"]
+    )
+    return catalog, costs
+
+
 def split_cents(amount: Decimal, count: int) -> tuple[Decimal, ...]:
     """Распределить точную сумму; остаток раздаётся первым позициям."""
     if not amount.is_finite() or amount != amount.quantize(CENT) or count < 0:
