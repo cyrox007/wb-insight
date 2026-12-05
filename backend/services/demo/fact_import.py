@@ -1,6 +1,7 @@
 """Одноразовый импорт операционного среза демо только в тестовую PostgreSQL."""
 
 import re
+from datetime import datetime
 
 from sqlalchemy import func, insert, select
 from sqlalchemy.engine import URL
@@ -13,6 +14,7 @@ from models.product_cost_price_model import ProductCostPrice
 from models.tokens_model import APIToken, Marketplace
 from models.users_model import User
 from models.wb_operational import WbOrder, WbSale
+from models.wb_price import WbPriceChange, WbPriceCurrent
 from models.wb_product import WbProduct
 from models.wb_report import WbRealizationReport
 from services.cost_price_service import upsert_cost_prices
@@ -21,6 +23,9 @@ from services.demo_provisioning import (
     SHOWCASE_EMAIL, SHOWCASE_FIXTURE_PERIOD, SHOWCASE_FIXTURE_SHA256, SHOWCASE_FIXTURE_VERSION,
     SHOWCASE_PHONE, provision_showcase,
 )
+
+
+from services.wb_price_service import PRICE_FIELDS, normalize_price_goods, save_price_snapshot
 
 
 # Stable transaction-wide lock for the one reserved showcase identity.
@@ -115,8 +120,60 @@ async def _write_costs(session: AsyncSession, user_id, catalog: dict, costs: tup
     return {"cost_versions": len(versions), "current_costs": len(latest)}
 
 
+async def _write_prices(session: AsyncSession, user_id, token_id, catalog: dict, prices) -> dict[str, int]:
+    if len(prices) != 2 or prices[0][0] >= prices[1][0]:
+        raise ValueError("История демо-цен должна содержать два последовательных наблюдения")
+    (old_at, old_items), (new_at, new_items) = prices
+    old, new = map(normalize_price_goods, (old_items, new_items))
+
+    def key(row):
+        return row["nm_id"], row["size_id"]
+
+    old_by_key = {key(row): row for row in old}
+    keys = {(nm_id, 1) for nm_id in catalog}
+    if len(old) != 8 or len(new) != 8 or old_by_key.keys() != keys or {key(row) for row in new} != keys:
+        raise ValueError("Неполная история демо-цен")
+    if any(all(old_by_key[key(row)][f] == row[f] for f in PRICE_FIELDS) for row in new):
+        raise ValueError("В истории демо-цен ожидается фактическое изменение на каждом товаре")
+
+    identity = {"user_id": user_id, "token_id": token_id}
+    current = {key(row): row | identity | {"observed_at": new_at} for row in new}
+    changes = {
+        key(row): identity | {
+            field: row[field] for field in ("nm_id", "size_id", "vendor_code", "tech_size_name", "currency", *PRICE_FIELDS)
+        } | {f"previous_{field}": old_by_key[key(row)][field] for field in PRICE_FIELDS}
+        | {"previous_observed_at": old_at, "changed_at": new_at}
+        for row in new
+    }
+
+    async def read(model, expected):
+        columns = tuple(next(iter(expected.values())))
+        return (await session.execute(
+            select(*(getattr(model, col) for col in columns)).where(model.token_id == token_id)
+        )).mappings().all()
+
+    def verify(rows, expected):
+        if len(rows) != len(expected) or {key(row): dict(row) for row in rows} != expected:
+            raise ValueError("Существующая история демо-цен отличается от проверенного набора")
+
+    actual_current = await read(WbPriceCurrent, current)
+    actual_changes = await read(WbPriceChange, changes)
+    if actual_current or actual_changes:
+        verify(actual_current, current)
+        verify(actual_changes, changes)
+        return {"current_prices": 0, "price_changes": 0}
+
+    for (at, items), expected in zip(prices, ((8, 0), (8, 8)), strict=True):
+        if await save_price_snapshot(session, **identity, items=items, observed_at=at) != expected:
+            raise ValueError("Неполная запись истории демо-цен")
+    verify(await read(WbPriceCurrent, current), current)
+    verify(await read(WbPriceChange, changes), changes)
+    return {"current_prices": len(current), "price_changes": len(changes)}
+
+
 async def import_test_facts(
     url: URL, *, app_env: str, days: tuple[DayFacts, ...], catalog: dict, costs: tuple[dict, ...],
+    prices: tuple[tuple[datetime, list[dict]], ...],
 ) -> dict[str, int]:
     """Блокирует конкурирующий запуск, проверяет владельца и пишет всё либо ничего."""
     require_test_target(url, app_env)
@@ -150,6 +207,7 @@ async def import_test_facts(
             }
             counts["products"] = await _write_table(session, WbProduct, "nm_id", catalog, account.id, token.id)
             counts.update(await _write_costs(session, account.id, catalog, costs))
+            counts.update(await _write_prices(session, account.id, token.id, catalog, prices))
             return counts
     finally:
         await engine.dispose()

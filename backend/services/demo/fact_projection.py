@@ -44,6 +44,30 @@ def project_catalog(fixture: dict) -> tuple[dict, tuple[dict, ...]]:
     return catalog, costs
 
 
+def project_prices(fixture: dict) -> tuple[tuple[datetime, list[dict]], ...]:
+    """Два наблюдения по московским датам, один синтетический размер на SKU."""
+    products = {row["demo_nm_id"]: row for row in fixture["products"]}
+    snapshots: dict[datetime, dict[int, dict]] = {}
+    for row in fixture["price_snapshots"]:
+        nm_id = row["demo_nm_id"]
+        observed = datetime.combine(date.fromisoformat(row["changed_at"]), time(), MOSCOW)
+        page = snapshots.setdefault(observed, {})
+        if nm_id in page or nm_id not in products:
+            raise ValueError("Повтор или неизвестный товар в истории демо-цен")
+        product = products[nm_id]
+        price, discount = Decimal(row["price"]), Decimal(row["discount_percent"])
+        if not price.is_finite() or price <= ZERO or not ZERO <= discount <= 100:
+            raise ValueError("Некорректная цена или скидка демо")
+        net = (price * (100 - discount) / 100).quantize(CENT, rounding=ROUND_HALF_EVEN)
+        page[nm_id] = {
+            "nmID": nm_id, "vendorCode": product["demo_sku"], "currencyIsoCode4217": product["currency"],
+            "discount": discount, "sizes": [{"sizeID": 1, "price": price, "discountedPrice": net}],
+        }
+    if len(products) != 8 or len(snapshots) != 2 or any(p.keys() != products.keys() for p in snapshots.values()):
+        raise ValueError("Неполная история демо-цен")
+    return tuple((at, [page[key] for key in sorted(page)]) for at, page in sorted(snapshots.items()))
+
+
 def split_cents(amount: Decimal, count: int) -> tuple[Decimal, ...]:
     """Распределить точную сумму; остаток раздаётся первым позициям."""
     if not amount.is_finite() or amount != amount.quantize(CENT) or count < 0:

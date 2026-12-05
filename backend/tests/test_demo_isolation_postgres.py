@@ -432,7 +432,7 @@ def test_demo_import_refuses_every_nonlocal_or_production_target():
 @pytest.mark.skipif(os.getenv("WB_TEST_DEMO_POSTGRES") != "1", reason="isolated migrated PostgreSQL required")
 async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
     import asyncio
-    from datetime import date
+    from datetime import date, datetime, timezone
     from decimal import Decimal
     from hashlib import sha256
     import json
@@ -443,10 +443,13 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
 
     from models.product_cost_price_model import ProductCostPrice
     from models.wb_operational import WbOrder
+    from models.wb_price import WbPriceChange, WbPriceCurrent
     from models.wb_product import WbProduct
     from services.cost_price_service import calculate_unit_economy, upsert_cost_prices
+    from services.dashboard.account_scope import DashboardAccountScope
+    from services.dashboard.price_monitoring import get_price_monitoring
     from services.demo import fact_import
-    from services.demo.fact_projection import project_catalog, project_fixture
+    from services.demo.fact_projection import project_catalog, project_fixture, project_prices
     from services.demo_provisioning import SHOWCASE_EMAIL, SHOWCASE_FIXTURE_SHA256, load_ready_showcase
 
     url = make_url(config.database_url(async_mode=True))
@@ -457,8 +460,13 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
     fixture = json.loads(raw)
     days = project_fixture(fixture)
     catalog, costs = project_catalog(fixture)
+    prices = project_prices(fixture)
+    window = datetime(2026, 10, 9, tzinfo=timezone.utc)
+    old_at = datetime(2026, 8, 24, 21, tzinfo=timezone.utc)
+    new_at = datetime(2026, 10, 7, 21, tzinfo=timezone.utc)
     result = {"orders": 6089, "sales": 5743, "reports": 1214,
-              "products": 8, "cost_versions": 16, "current_costs": 8}
+              "products": 8, "cost_versions": 16, "current_costs": 8,
+              "current_prices": 8, "price_changes": 8}
     no_rows = dict.fromkeys(result, 0)
     live_user_id = uuid4()
     engine = create_async_engine(url)
@@ -481,6 +489,11 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
                                   user_id=live_user_id, token_id=live_token_id))
             await upsert_cost_prices(session, live_user_id, [sample | {"cost_price": Decimal("99.50")}])
 
+            await fact_import.save_price_snapshot(
+                session, user_id=live_user_id, token_id=live_token_id,
+                items=[prices[0][1][0] | {"vendorCode": "FOREIGN-SYNTHETIC"}], observed_at=old_at,
+            )
+
         write_table = fact_import._write_table
 
         async def fail_after_orders(session, model, key, projected, user_id, token_id):
@@ -488,7 +501,7 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
                 raise RuntimeError("искусственный отказ после записи заказов")
             return await write_table(session, model, key, projected, user_id, token_id)
 
-        args = {"app_env": "test", "days": days, "catalog": catalog, "costs": costs}
+        args = {"app_env": "test", "days": days, "catalog": catalog, "costs": costs, "prices": prices}
         with monkeypatch.context() as inject:
             inject.setattr(fact_import, "_write_table", fail_after_orders)
             with pytest.raises(RuntimeError, match="искусственный отказ"):
@@ -514,6 +527,23 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
                                         .where(WbProduct.user_id != live_user_id)) == 0
             assert await session.scalar(select(func.count()).select_from(ProductCostPrice)
                                         .where(ProductCostPrice.user_id != live_user_id)) == 0
+
+        price_writer = fact_import.save_price_snapshot
+
+        async def fail_after_prices(session, **kwargs):
+            result = await price_writer(session, **kwargs)
+            if kwargs["observed_at"] == new_at:
+                raise RuntimeError("искусственный отказ после записи истории цен")
+            return result
+
+        with monkeypatch.context() as inject:
+            inject.setattr(fact_import, "save_price_snapshot", fail_after_prices)
+            with pytest.raises(RuntimeError, match="после записи истории цен"):
+                await fact_import.import_test_facts(url, **args)
+        async with AsyncSession(engine) as session:
+            assert await session.scalar(select(User.id).where(User.email == SHOWCASE_EMAIL)) is None
+            assert await session.scalar(select(func.count()).select_from(WbPriceCurrent)) == 1
+            assert await session.scalar(select(func.count()).select_from(WbPriceChange)) == 0
 
         outcomes = await asyncio.gather(
             fact_import.import_test_facts(url, **args),
@@ -562,6 +592,35 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
                 metrics = await calculate_unit_economy(session, installation.user_id, d, d, nm_id)
                 assert Decimal(str((metrics or {}).get("total_cost", 0))) == Decimal(daily["cogs"])
             demo_user_id = installation.user_id
+            foreign = await session.scalar(select(WbPriceCurrent).where(WbPriceCurrent.token_id == live_token_id))
+            assert (foreign.vendor_code, foreign.observed_at, foreign.discount) == ("FOREIGN-SYNTHETIC", old_at, 15)
+            scope = DashboardAccountScope((demo_token_id, live_token_id))
+            report = await get_price_monitoring(session, user_id=demo_user_id, scope=scope, now=window)
+            assert report["summary"]["products"] == report["summary"]["changes_30d"] == 8
+            old_report = await get_price_monitoring(
+                session, user_id=demo_user_id, scope=scope,
+                now=datetime(2026, 11, 22, tzinfo=timezone.utc),
+            )
+            assert old_report["summary"]["products"] == 8 and old_report["recent_changes"] == []
+            assert {r["token_id"] for r in report["products"]} == {str(demo_token_id)}
+            expected_changes = {r["demo_nm_id"]: Decimal(r["price"]) for r in fixture["products"]}
+            for item in report["recent_changes"]:
+                base = expected_changes[item["nm_id"]]
+                assert item["size_id"] == 1 and item["club_discounted_price"] is None
+                assert (item["previous_discount"], item["discount"]) == (15, 18)
+                assert Decimal(str(item["previous_discounted_price"])) == base * Decimal("0.85")
+                assert Decimal(str(item["discounted_price"])) == base * Decimal("0.82")
+                assert datetime.fromisoformat(item["changed_at"]) == new_at
+            dated = (await session.execute(select(WbPriceChange).where(WbPriceChange.token_id == demo_token_id))).scalars().all()
+            assert len(dated) == 8 and all(row.previous_observed_at == old_at for row in dated)
+            dated[0].previous_observed_at = None
+            damaged_price = dated[0].id
+        with pytest.raises(ValueError, match="история демо-цен отличается"):
+            await fact_import.import_test_facts(url, **args)
+        async with AsyncSession(engine) as session, session.begin():
+            damaged = await session.get(WbPriceChange, damaged_price)
+            assert damaged.previous_observed_at is None
+            damaged.previous_observed_at = old_at
             await session.execute(update(ProductCostPrice).where(
                 ProductCostPrice.user_id == demo_user_id, ProductCostPrice.nm_id == sample["nm_id"]
             ).values(cost_price=Decimal("0")))
@@ -585,6 +644,16 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
                 WbOrder.token_id == demo_token_id, WbOrder.srid == first["srid"]
             ))
             assert changed == first["price_with_disc"] + 1
+        async with AsyncSession(engine) as session, session.begin():
+            order = await session.scalar(select(WbOrder).where(
+                WbOrder.token_id == demo_token_id, WbOrder.srid == first["srid"],
+            ))
+            order.price_with_disc = first["price_with_disc"]
+            await session.execute(delete(WbPriceChange).where(WbPriceChange.id == damaged_price))
+        with pytest.raises(ValueError, match="история демо-цен отличается"):
+            await fact_import.import_test_facts(url, **args)
+        async with AsyncSession(engine) as session:
+            assert await session.scalar(select(func.count()).select_from(WbPriceChange)) == 7
     finally:
         async with AsyncSession(engine) as session, session.begin():
             await session.execute(delete(User).where((User.id == live_user_id) | (User.email == SHOWCASE_EMAIL)))
