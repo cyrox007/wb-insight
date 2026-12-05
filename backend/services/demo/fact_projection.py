@@ -84,6 +84,15 @@ def project_monthly_plans(fixture: dict) -> tuple[dict, ...]:
     )
 
 
+def project_seller_expenses(fixture: dict) -> tuple[dict, ...]:
+    """Дословные категории и суммы; общие расходы не распределяются по SKU."""
+    return tuple(
+        {"date": date.fromisoformat(row["date"]), "category": row["type"], "amount": Decimal(row["amount"]),
+         "currency": row["currency"], "nm_id": row["demo_nm_id"], "description": None}
+        for row in fixture["seller_expenses"]
+    )
+
+
 def split_cents(amount: Decimal, count: int) -> tuple[Decimal, ...]:
     """Распределить точную сумму; остаток раздаётся первым позициям."""
     if not amount.is_finite() or amount != amount.quantize(CENT) or count < 0:

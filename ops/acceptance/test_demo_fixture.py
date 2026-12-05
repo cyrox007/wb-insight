@@ -72,7 +72,7 @@ class DemoFixtureTest(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["projected_rows"], {
             "orders": 6089, "sales": 5743, "reports": 1214,
             "products": 8, "cost_versions": 16, "current_costs": 8,
-            "current_prices": 8, "price_changes": 8, "stock_history": 720, "current_stock": 8, "monthly_plans": 4,
+            "current_prices": 8, "price_changes": 8, "stock_history": 720, "current_stock": 8, "monthly_plans": 4, "seller_expenses": 9,
         })
         self.assertEqual(json.loads(result.stdout)["db_writes"], 0)
 

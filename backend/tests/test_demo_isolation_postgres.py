@@ -442,6 +442,7 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
     from sqlalchemy import delete, func, update
 
     from models.demo_installation import DemoStockDaily
+    from models.manual_expense import ManualExpense
     from models.monthly_revenue_plan import MonthlyRevenuePlan
     from models.product_cost_price_model import ProductCostPrice
     from models.wb_operational import WbOrder
@@ -450,11 +451,13 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
     from models.wb_stock import WbStock
     from services.cost_price_service import calculate_unit_economy, upsert_cost_prices
     from services.dashboard.account_scope import DashboardAccountScope
+    from services.dashboard.financial_semantics import calculate_financial_metrics_scoped
     from services.dashboard.inventory_replenishment import get_inventory_replenishment
     from services.dashboard.price_monitoring import get_price_monitoring
     from services.dashboard.monthly_plan_service import get_monthly_plan_summary
     from services.demo import fact_import
-    from services.demo.fact_projection import project_catalog, project_fixture, project_prices, project_stock_history, project_monthly_plans
+    from services.demo.fact_projection import project_catalog, project_fixture, project_prices, project_stock_history, project_monthly_plans, project_seller_expenses
+    from services.manual_expense_service import get_manual_expense_totals, list_manual_expenses
     from services.demo_provisioning import SHOWCASE_EMAIL, SHOWCASE_FIXTURE_SHA256, load_ready_showcase
 
     url = make_url(config.database_url(async_mode=True))
@@ -468,12 +471,13 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
     prices = project_prices(fixture)
     stock = project_stock_history(fixture)
     plans = project_monthly_plans(fixture)
+    expenses = project_seller_expenses(fixture)
     window = datetime(2026, 10, 9, tzinfo=timezone.utc)
     old_at = datetime(2026, 8, 24, 21, tzinfo=timezone.utc)
     new_at = datetime(2026, 10, 7, 21, tzinfo=timezone.utc)
     result = {"orders": 6089, "sales": 5743, "reports": 1214,
               "products": 8, "cost_versions": 16, "current_costs": 8,
-              "current_prices": 8, "price_changes": 8, "stock_history": 720, "current_stock": 8, "monthly_plans": 4}
+              "current_prices": 8, "price_changes": 8, "stock_history": 720, "current_stock": 8, "monthly_plans": 4, "seller_expenses": 9}
     no_rows = dict.fromkeys(result, 0)
     live_user_id = uuid4()
     other_demo_id = uuid4()
@@ -532,6 +536,10 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
                 month=date(2026, 8, 15), revenue_target=Decimal("101.17"), commit=False,
             )
 
+            session.add(ManualExpense(
+                user_id=live_user_id, token_id=live_token_id, **(expenses[0] | {"amount": Decimal("99.50")}),
+            ))
+
         write_table = fact_import._write_table
 
         async def fail_after_orders(session, model, key, projected, user_id, token_id):
@@ -539,7 +547,7 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
                 raise RuntimeError("искусственный отказ после записи заказов")
             return await write_table(session, model, key, projected, user_id, token_id)
 
-        args = {"app_env": "test", "days": days, "catalog": catalog, "costs": costs, "prices": prices, "stock": stock, "plans": plans}
+        args = {"app_env": "test", "days": days, "catalog": catalog, "costs": costs, "prices": prices, "stock": stock, "plans": plans, "expenses": expenses}
         with monkeypatch.context() as inject:
             inject.setattr(fact_import, "_write_table", fail_after_orders)
             with pytest.raises(RuntimeError, match="искусственный отказ"):
@@ -626,6 +634,21 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
             assert await session.scalar(select(User.id).where(User.email == SHOWCASE_EMAIL)) is None
             assert await session.scalar(select(func.count()).select_from(MonthlyRevenuePlan)) == 1
             assert await session.scalar(select(func.count()).select_from(WbStock)) == 1
+
+        expense_writer = fact_import._write_seller_expenses
+
+        async def fail_after_expenses(session, *args):
+            assert await expense_writer(session, *args) == 9
+            raise RuntimeError("искусственный отказ после записи расходов")
+
+        with monkeypatch.context() as inject:
+            inject.setattr(fact_import, "_write_seller_expenses", fail_after_expenses)
+            with pytest.raises(RuntimeError, match="после записи расходов"):
+                await fact_import.import_test_facts(url, **args)
+        async with AsyncSession(engine) as session:
+            assert await session.scalar(select(User.id).where(User.email == SHOWCASE_EMAIL)) is None
+            assert await session.scalar(select(func.count()).select_from(ManualExpense)) == 1
+            assert await session.scalar(select(func.count()).select_from(MonthlyRevenuePlan)) == 1
 
         outcomes = await asyncio.gather(
             fact_import.import_test_facts(url, **args),
@@ -732,6 +755,37 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
                                         .where(WbProduct.token_id == demo_token_id)) == 8
             start = date.fromisoformat(fixture["manifest"]["date_from"])
             end = date.fromisoformat(fixture["manifest"]["date_to"])
+            expense_scope = DashboardAccountScope((demo_token_id, live_token_id))
+            expense_rows = await list_manual_expenses(session, installation.user_id, start, end, expense_scope)
+            assert len(expense_rows) == 9 and all(
+                row.token_id == demo_token_id and row.nm_id is row.description is None for row in expense_rows
+            )
+            assert {(row.date, row.category, row.amount, row.currency) for row in expense_rows} == {
+                (r["date"], r["category"], r["amount"], r["currency"]) for r in expenses
+            }
+            total, by_sku = await get_manual_expense_totals(session, installation.user_id, start, end, expense_scope)
+            assert Decimal(str(total)) == Decimal(fixture["summary"]["seller_expenses"]) == Decimal("56700.00")
+            assert by_sku == {}
+            other_total, _ = await get_manual_expense_totals(
+                session, live_user_id, start, end, DashboardAccountScope((live_token_id,)),
+            )
+            assert Decimal(str(other_total)) == Decimal("99.50")
+            pnl = await calculate_financial_metrics_scoped(session, installation.user_id, start, end, expense_scope)
+            assert pnl.profit_complete and pnl.metrics.iloc[0]["other_expenses"] == 56700
+            assert (pnl.metrics.iloc[1:]["other_expenses"] == 0).all()
+            nested = await session.begin_nested()
+            try:
+                await session.execute(delete(ManualExpense).where(ManualExpense.token_id == demo_token_id))
+                without_expenses = await calculate_financial_metrics_scoped(
+                    session, installation.user_id, start, end, expense_scope,
+                )
+                delta = Decimal(str(without_expenses.metrics.iloc[0]["profit"])) - Decimal(str(pnl.metrics.iloc[0]["profit"]))
+                assert delta == Decimal("56700.00")
+            finally:
+                await nested.rollback()
+            affected_expense = expense_rows[0]
+            expense_id, expense_amount = affected_expense.id, affected_expense.amount
+            affected_expense.amount += Decimal("1.00")
             metrics = await calculate_unit_economy(session, installation.user_id, start, end)
             assert Decimal(str(metrics["total_cost"])) == Decimal(fixture["summary"]["cogs"])
             for cost in costs:
@@ -775,6 +829,12 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
             damaged_plan = await session.get(MonthlyRevenuePlan, plan_id)
             assert damaged_plan.revenue_target == plan_value + Decimal("1.00")
             damaged_plan.revenue_target = plan_value
+        with pytest.raises(ValueError, match="Существующие факты отличаются"):
+            await fact_import.import_test_facts(url, **args)
+        async with AsyncSession(engine) as session, session.begin():
+            damaged_expense = await session.get(ManualExpense, expense_id)
+            assert damaged_expense.amount == expense_amount + Decimal("1.00")
+            damaged_expense.amount = expense_amount
             (await session.get(WbStock, current_stock_id)).in_way_from_client = 0
         with pytest.raises(ValueError, match="Текущие демо-остатки отличаются"):
             await fact_import.import_test_facts(url, **args)
