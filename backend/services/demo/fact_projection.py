@@ -194,6 +194,29 @@ def weekly_report_id(day: date) -> int:
     return WEEKLY_REPORT_ID_START + year * 100 + week
 
 
+def project_weekly_summaries(fixture: dict) -> tuple[dict, ...]:
+    """Утверждённые недельные суммы и реально покрытые даты, без нулей за неизвестное."""
+    covered: dict[str, set[date]] = {}
+    for daily in fixture["daily_product_metrics"]:
+        day = date.fromisoformat(daily["date"])
+        year, week, _ = day.isocalendar()
+        covered.setdefault(f"{year}-W{week:02d}", set()).add(day)
+    return tuple({
+        "report_id": weekly_report_id(min(covered[row["period"]])),
+        "date_from": min(covered[row["period"]]),
+        "date_to": max(covered[row["period"]]),
+        "currency": "RUB",
+        "retail_amount_sum": Decimal(row["net_sales_with_spp"]),
+        "for_pay_sum": Decimal(row["payout"]),
+        "delivery_service_sum": Decimal(row["logistics"]),
+        "paid_storage_sum": Decimal(row["storage"]),
+        "demo_wb_commission_sum": Decimal(row["wb_commission"]),
+        **dict.fromkeys(("avg_sale_percent", "paid_acceptance_sum", "deduction_sum", "penalty_sum",
+                        "additional_payment_sum", "cashback_amount_sum", "cashback_discount_sum",
+                        "cashback_commission_change_sum", "payment_schedule", "bank_payment_sum")),
+    } for row in fixture["weekly_finance"])
+
+
 def project_fixture(fixture: dict) -> tuple[DayFacts, ...]:
     skus = {row["demo_nm_id"]: row["demo_sku"] for row in fixture["products"]}
     daily = sorted(fixture["daily_product_metrics"], key=lambda row: (row["date"], row["demo_nm_id"]))

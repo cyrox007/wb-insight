@@ -85,6 +85,7 @@ async def get_finance_reconciliation(
                 func.coalesce(func.sum(WbRealizationReport.deduction), 0).label("deduction"),
                 func.coalesce(func.sum(WbRealizationReport.penalty), 0).label("penalty"),
                 func.coalesce(func.sum(WbRealizationReport.additional_payment), 0).label("additional_payment"),
+                func.coalesce(func.sum(WbRealizationReport.ppvz_sales_commission), 0).label("commission"),
                 func.coalesce(func.sum(WbRealizationReport.acquiring_fee), 0).label("acquiring_fee"),
             )
             .where(
@@ -117,12 +118,14 @@ async def get_finance_reconciliation(
                 "penalty": row.penalty,
                 "additional_payment": row.additional_payment,
                 "acquiring_fee": row.acquiring_fee,
+                "commission": getattr(row, "commission", None),
             }
 
     serialized_reports: list[dict] = []
     matched_count = 0
     mismatch_count = 0
     not_synced_count = 0
+    partial_count = 0
 
     def settlement(value) -> float | None:
         # Keep the existing live contract; only the authenticated demo scope can expose missing fixture fields.
@@ -130,7 +133,14 @@ async def get_finance_reconciliation(
 
     bank_payments = [settlement(report.bank_payment_sum) for report in reports]
 
+    def is_partial(report) -> bool:
+        return scope.synthetic_demo and getattr(report, "demo_wb_commission_sum", None) is not None
+
     for report, bank_payment in zip(reports, bank_payments, strict=True):
+        partial = is_partial(report)
+
+        def observed(value) -> float | None:
+            return None if partial and value is None else _money(value)
         detail = detail_by_key.get((report.token_id, report.report_id))
         if detail is None:
             status = "not_synced"
@@ -150,12 +160,20 @@ async def get_finance_reconciliation(
                     detail["additional_payment"], report.additional_payment_sum
                 ),
             }
+            if partial:
+                # Только пять полей источника известны. Отсутствие прочих нельзя сверять как ноль.
+                for field in ("acceptance", "deduction", "penalty", "additional_payment"):
+                    del discrepancies[field]
+                discrepancies["commission"] = _delta(detail["commission"], report.demo_wb_commission_sum)
             status = (
                 "matched"
                 if all(_matched(value) for value in discrepancies.values())
                 else "mismatch"
             )
-            if status == "matched":
+            if status == "matched" and partial:
+                status = "partial"
+                partial_count += 1
+            elif status == "matched":
                 matched_count += 1
             else:
                 mismatch_count += 1
@@ -165,11 +183,12 @@ async def get_finance_reconciliation(
                 "for_pay": _money(detail["for_pay"]),
                 "delivery": _money(detail["delivery"]),
                 "storage": _money(detail["storage"]),
-                "acceptance": _money(detail["acceptance"]),
-                "deduction": _money(detail["deduction"]),
-                "penalty": _money(detail["penalty"]),
-                "additional_payment": _money(detail["additional_payment"]),
-                "acquiring_fee": _money(detail["acquiring_fee"]),
+                "acceptance": None if partial else _money(detail["acceptance"]),
+                "deduction": None if partial else _money(detail["deduction"]),
+                "penalty": None if partial else _money(detail["penalty"]),
+                "additional_payment": None if partial else _money(detail["additional_payment"]),
+                "acquiring_fee": None if partial else _money(detail["acquiring_fee"]),
+                **({"commission": _money(detail["commission"])} if partial else {}),
             }
 
         serialized_reports.append(
@@ -185,16 +204,16 @@ async def get_finance_reconciliation(
                 "report_type": report.report_type,
                 "retail_amount": _money(report.retail_amount_sum),
                 "for_pay": _money(report.for_pay_sum),
-                "avg_sale_percent": round(float(report.avg_sale_percent or 0), 2),
+                "avg_sale_percent": None if partial else round(float(report.avg_sale_percent or 0), 2),
                 "delivery": _money(report.delivery_service_sum),
                 "storage": _money(report.paid_storage_sum),
-                "acceptance": _money(report.paid_acceptance_sum),
-                "deduction": _money(report.deduction_sum),
-                "penalty": _money(report.penalty_sum),
-                "additional_payment": _money(report.additional_payment_sum),
-                "cashback_amount": _money(report.cashback_amount_sum),
-                "cashback_discount": _money(report.cashback_discount_sum),
-                "cashback_commission_change": _money(report.cashback_commission_change_sum),
+                "acceptance": observed(report.paid_acceptance_sum),
+                "deduction": observed(report.deduction_sum),
+                "penalty": observed(report.penalty_sum),
+                "additional_payment": observed(report.additional_payment_sum),
+                "cashback_amount": observed(report.cashback_amount_sum),
+                "cashback_discount": observed(report.cashback_discount_sum),
+                "cashback_commission_change": observed(report.cashback_commission_change_sum),
                 "payment_schedule": settlement(report.payment_schedule),
                 "bank_payment": bank_payment,
                 "bank_minus_for_pay": (
@@ -204,8 +223,14 @@ async def get_finance_reconciliation(
                 "reconciliation_status": status,
                 "discrepancies": discrepancies,
                 "detail": detail_payload,
+                **({"wb_commission": _money(report.demo_wb_commission_sum)} if partial else {}),
             }
         )
+
+    def sum_observed(field: str) -> float | None:
+        if any(is_partial(r) and getattr(r, field) is None for r in reports):
+            return None
+        return round(sum(_money(getattr(r, field)) for r in reports), 2)
 
     summary = {
         "report_count": len(reports),
@@ -213,10 +238,10 @@ async def get_finance_reconciliation(
         "for_pay": round(sum(_money(r.for_pay_sum) for r in reports), 2),
         "delivery": round(sum(_money(r.delivery_service_sum) for r in reports), 2),
         "storage": round(sum(_money(r.paid_storage_sum) for r in reports), 2),
-        "acceptance": round(sum(_money(r.paid_acceptance_sum) for r in reports), 2),
-        "deduction": round(sum(_money(r.deduction_sum) for r in reports), 2),
-        "penalty": round(sum(_money(r.penalty_sum) for r in reports), 2),
-        "additional_payment": round(sum(_money(r.additional_payment_sum) for r in reports), 2),
+        "acceptance": sum_observed("paid_acceptance_sum"),
+        "deduction": sum_observed("deduction_sum"),
+        "penalty": sum_observed("penalty_sum"),
+        "additional_payment": sum_observed("additional_payment_sum"),
         "bank_payment": (
             None if scope.synthetic_demo and (not bank_payments or None in bank_payments)
             else round(sum(value for value in bank_payments if value is not None), 2)
@@ -224,6 +249,7 @@ async def get_finance_reconciliation(
         "matched_reports": matched_count,
         "mismatch_reports": mismatch_count,
         "not_synced_reports": not_synced_count,
+        **({"partial_reports": partial_count} if any(is_partial(r) for r in reports) else {}),
     }
 
     balance_rows = [
@@ -238,7 +264,9 @@ async def get_finance_reconciliation(
         for row in balances
     ]
     currencies = {row["currency"] for row in balance_rows if row["currency"]}
-    if len(currencies) <= 1:
+    if not balance_rows and any(is_partial(r) for r in reports):
+        summary.update(balance_current=None, for_withdraw=None, balance_currency=None)
+    elif len(currencies) <= 1:
         summary["balance_current"] = round(sum(row["current"] for row in balance_rows), 2)
         summary["for_withdraw"] = round(sum(row["for_withdraw"] for row in balance_rows), 2)
         summary["balance_currency"] = next(iter(currencies), None)

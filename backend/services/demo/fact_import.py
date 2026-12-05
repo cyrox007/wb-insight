@@ -18,6 +18,7 @@ from models.product_cost_price_history import ProductCostPriceHistory
 from models.product_cost_price_model import ProductCostPrice
 from models.tokens_model import APIToken, Marketplace
 from models.users_model import User
+from models.wb_finance_summary import WbFinanceReportSummary
 from models.wb_operational import WbOrder, WbSale
 from models.wb_price import WbPriceChange, WbPriceCurrent
 from models.wb_product import WbProduct
@@ -86,7 +87,8 @@ async def _write_table(session: AsyncSession, model, key, projected: dict, user_
     if existing:
         verify(existing)
         return 0
-    await session.execute(insert(model), [
+    stmt = insert(model).execution_options(render_nulls=True) if model is WbFinanceReportSummary else insert(model)
+    await session.execute(stmt, [
         {**defaults, **row, "user_id": user_id, "token_id": token_id}
         for row in projected.values()
     ])
@@ -121,6 +123,27 @@ async def _link_weekly_reports(session: AsyncSession, installation: DemoInstalla
         ).values(realization_report_id=report_id))
         if changed.rowcount != len(keys):
             raise ValueError("Неполная запись недельной связи демодетализации")
+
+
+async def _write_weekly_summaries(session: AsyncSession, installation: DemoInstallation, reports: dict, rows: tuple[dict, ...]) -> int:
+    fields = {
+        "retail_amount_sum": "retail_amount", "for_pay_sum": "ppvz_for_pay",
+        "delivery_service_sum": "delivery_rub", "paid_storage_sum": "storage_fee",
+        "demo_wb_commission_sum": "ppvz_sales_commission",
+    }
+    groups: dict[int, list[dict]] = {}
+    for item in reports.values():
+        groups.setdefault(weekly_report_id(item["rr_dt"]), []).append(item)
+    expected = {row["report_id"]: row for row in rows}
+    if len(rows) != len(expected) or expected.keys() != groups.keys():
+        raise ValueError("Неполные недельные сводки демо")
+    for report_id, row in expected.items():
+        details = groups[report_id]
+        if (min(item["rr_dt"] for item in details) != row["date_from"]
+                or max(item["rr_dt"] for item in details) != row["date_to"]
+                or any(sum(item[source] for item in details) != row[field] for field, source in fields.items())):
+            raise ValueError("Недельная сводка не сходится с демодетализацией")
+    return await _write_table(session, WbFinanceReportSummary, "report_id", expected, installation.user_id, installation.token_id)
 
 
 async def _write_costs(session: AsyncSession, user_id, catalog: dict, costs: tuple[dict, ...]) -> dict[str, int]:
@@ -335,7 +358,7 @@ async def _write_seller_expenses(
 async def import_test_facts(
     url: URL, *, app_env: str, days: tuple[DayFacts, ...], catalog: dict, costs: tuple[dict, ...],
     prices: tuple[tuple[datetime, list[dict]], ...], stock: tuple[dict, ...],
-    plans: tuple[dict, ...], expenses: tuple[dict, ...],
+    plans: tuple[dict, ...], expenses: tuple[dict, ...], weekly: tuple[dict, ...],
 ) -> dict[str, int]:
     """Блокирует конкурирующий запуск, проверяет владельца и пишет всё либо ничего."""
     require_test_target(url, app_env)
@@ -375,6 +398,7 @@ async def import_test_facts(
             counts["current_stock"] = await _write_current_stock(session, installation)
             counts["monthly_plans"] = await _write_monthly_plans(session, installation, plans)
             counts["seller_expenses"] = await _write_seller_expenses(session, installation, catalog, expenses)
+            counts["weekly_summaries"] = await _write_weekly_summaries(session, installation, projected["reports"], weekly)
             return counts
     finally:
         await engine.dispose()

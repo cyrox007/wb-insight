@@ -486,6 +486,7 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
     from models.manual_expense import ManualExpense
     from models.monthly_revenue_plan import MonthlyRevenuePlan
     from models.product_cost_price_model import ProductCostPrice
+    from models.wb_finance_summary import WbFinanceReportSummary
     from models.wb_operational import WbOrder
     from models.wb_price import WbPriceChange, WbPriceCurrent
     from models.wb_product import WbProduct
@@ -493,12 +494,13 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
     from models.wb_stock import WbStock
     from services.cost_price_service import calculate_unit_economy, upsert_cost_prices
     from services.dashboard.account_scope import DashboardAccountScope
+    from services.dashboard.finance_reconciliation import get_finance_reconciliation
     from services.dashboard.financial_semantics import calculate_financial_metrics_scoped
     from services.dashboard.inventory_replenishment import get_inventory_replenishment
     from services.dashboard.price_monitoring import get_price_monitoring
     from services.dashboard.monthly_plan_service import get_monthly_plan_summary
     from services.demo import fact_import
-    from services.demo.fact_projection import project_catalog, project_fixture, project_prices, project_stock_history, project_monthly_plans, project_seller_expenses
+    from services.demo.fact_projection import project_catalog, project_fixture, project_prices, project_stock_history, project_monthly_plans, project_seller_expenses, project_weekly_summaries
     from services.manual_expense_service import get_manual_expense_totals, list_manual_expenses
     from services.demo_provisioning import SHOWCASE_EMAIL, SHOWCASE_FIXTURE_SHA256, load_ready_showcase
 
@@ -514,12 +516,13 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
     stock = project_stock_history(fixture)
     plans = project_monthly_plans(fixture)
     expenses = project_seller_expenses(fixture)
+    weekly = project_weekly_summaries(fixture)
     window = datetime(2026, 10, 9, tzinfo=timezone.utc)
     old_at = datetime(2026, 8, 24, 21, tzinfo=timezone.utc)
     new_at = datetime(2026, 10, 7, 21, tzinfo=timezone.utc)
     result = {"orders": 6089, "sales": 5743, "reports": 1214,
               "products": 8, "cost_versions": 16, "current_costs": 8,
-              "current_prices": 8, "price_changes": 8, "stock_history": 720, "current_stock": 8, "monthly_plans": 4, "seller_expenses": 9}
+              "current_prices": 8, "price_changes": 8, "stock_history": 720, "current_stock": 8, "monthly_plans": 4, "seller_expenses": 9, "weekly_summaries": 13}
     no_rows = dict.fromkeys(result, 0)
     live_user_id = uuid4()
     other_demo_id = uuid4()
@@ -592,7 +595,7 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
                 raise RuntimeError("искусственный отказ после записи заказов")
             return await write_table(session, model, key, projected, user_id, token_id)
 
-        args = {"app_env": "test", "days": days, "catalog": catalog, "costs": costs, "prices": prices, "stock": stock, "plans": plans, "expenses": expenses}
+        args = {"app_env": "test", "days": days, "catalog": catalog, "costs": costs, "prices": prices, "stock": stock, "plans": plans, "expenses": expenses, "weekly": weekly}
         with monkeypatch.context() as inject:
             inject.setattr(fact_import, "_write_table", fail_after_orders)
             with pytest.raises(RuntimeError, match="искусственный отказ"):
@@ -695,6 +698,13 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
             assert await session.scalar(select(func.count()).select_from(ManualExpense)) == 1
             assert await session.scalar(select(func.count()).select_from(MonthlyRevenuePlan)) == 1
 
+        bad_week = weekly[0] | {"for_pay_sum": weekly[0]["for_pay_sum"] + Decimal("0.01")}
+        with pytest.raises(ValueError, match="Недельная сводка не сходится"):
+            await fact_import.import_test_facts(url, **(args | {"weekly": (bad_week, *weekly[1:])}))
+        async with AsyncSession(engine) as session:
+            assert await session.scalar(select(User.id).where(User.email == SHOWCASE_EMAIL)) is None
+            assert await session.scalar(select(func.count()).select_from(WbFinanceReportSummary)) == 0
+
         outcomes = await asyncio.gather(
             fact_import.import_test_facts(url, **args),
             fact_import.import_test_facts(url, **args),
@@ -725,6 +735,39 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
                     totals[field] += value
             assert by_period == {row["period"]: {k: Decimal(row[k]) for k in weekly_fields}
                                  for row in fixture["weekly_finance"]}
+            finance_user = await session.scalar(select(DemoInstallation.user_id).where(DemoInstallation.token_id == demo_id))
+            finance_args = dict(user_id=finance_user, scope=DashboardAccountScope((demo_id, live_token_id), synthetic_demo=True),
+                                start_date=date(2026, 8, 24), end_date=date(2026, 11, 22))
+            payload = await get_finance_reconciliation(session, **finance_args)
+            assert payload["summary"]["partial_reports"] == 13
+            assert payload["summary"]["matched_reports"] == payload["summary"]["mismatch_reports"] == 0
+            assert payload["summary"]["not_synced_reports"] == 0
+            assert payload["summary"]["bank_payment"] is payload["summary"]["for_withdraw"] is None
+            assert payload["summary"]["acceptance"] is None
+            assert Decimal(str(payload["summary"]["for_pay"])) == Decimal("10902769.52")
+            assert sum(r["detail"]["row_count"] for r in payload["reports"]) == 1214
+            assert all(r["reconciliation_status"] == "partial" and r["bank_payment"] is r["payment_schedule"] is None
+                       and r["deduction"] is r["penalty"] is r["avg_sale_percent"] is None
+                       and set(r["discrepancies"]) == {"retail_amount", "for_pay", "delivery", "storage", "commission"}
+                       and all(delta == 0 for delta in r["discrepancies"].values()) for r in payload["reports"])
+            assert (payload["reports"][-1]["date_from"], payload["reports"][-1]["date_to"]) == ("2026-08-25", "2026-08-30")
+            report_keys = {w["report_id"]: w for w in weekly}
+            stored_summaries = (await session.execute(select(WbFinanceReportSummary).where(
+                WbFinanceReportSummary.token_id == demo_id
+            ))).scalars().all()
+            assert len(stored_summaries) == 13 and all(
+                all(getattr(row, field) == value for field, value in report_keys[row.report_id].items())
+                for row in stored_summaries
+            )
+            p = await session.begin_nested()
+            try:
+                stored_summaries[0].demo_wb_commission_sum += Decimal("0.10")
+                await session.flush()
+                disturbed = await get_finance_reconciliation(session, **finance_args)
+                assert disturbed["summary"]["mismatch_reports"] == 1
+                assert disturbed["summary"]["partial_reports"] == 12
+            finally:
+                await p.rollback()
             await session.execute(update(model).where(model.token_id == demo_id).values(realization_report_id=None))
             conflicting = fresh[-1].id
             await session.execute(update(model).where(model.id == conflicting).values(realization_report_id=123))

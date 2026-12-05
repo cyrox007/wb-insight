@@ -48,14 +48,14 @@
         <small>{{ number(summary.report_count) }} отчётов в выбранном периоде</small>
       </article>
       <article class="kpi-card">
-        <span>К перечислению за товар</span>
+        <span>{{ hasDemoSummary ? 'Расчётная выплата (демо)' : 'К перечислению за товар' }}</span>
         <strong>{{ money(summary.for_pay) }}</strong>
-        <small>до прочих строк сводного отчёта</small>
+        <small>{{ hasDemoSummary ? 'Не банковское перечисление' : 'до прочих строк сводного отчёта' }}</small>
       </article>
       <article class="kpi-card">
         <span>Логистика + хранение</span>
         <strong>{{ money(logisticsAndStorage) }}</strong>
-        <small>логистика, хранение и приёмка</small>
+        <small>{{ hasDemoSummary ? 'Приёмка не указана в демоданных' : 'логистика, хранение и приёмка' }}</small>
       </article>
       <article class="kpi-card">
         <span>Доступно к выводу</span>
@@ -66,6 +66,7 @@
         <span>Требуют проверки</span>
         <strong>{{ number(summary.mismatch_reports) }}</strong>
         <small>{{ number(summary.not_synced_reports) }} отчётов без детализации</small>
+        <small v-if="summary.partial_reports">{{ number(summary.partial_reports) }} сверены частично</small>
       </article>
     </div>
 
@@ -113,6 +114,7 @@
           <option value="mismatch">Требуют проверки</option>
           <option value="not_synced">Нет детализации</option>
           <option value="matched">Сверены</option>
+          <option v-if="hasDemoSummary" value="partial">Сверены частично</option>
         </select>
       </div>
 
@@ -139,6 +141,7 @@
               <th class="number-cell">За товар</th>
               <th class="number-cell">Логистика</th>
               <th class="number-cell">Хранение</th>
+              <th v-if="hasDemoSummary" class="number-cell">Комиссия WB</th>
               <th class="number-cell">Удержания</th>
               <th class="number-cell">Штрафы</th>
               <th class="number-cell">Итого WB</th>
@@ -158,8 +161,9 @@
               <td class="number-cell">{{ money(report.for_pay, report.currency) }}</td>
               <td class="number-cell">{{ money(report.delivery, report.currency) }}</td>
               <td class="number-cell">{{ money(report.storage, report.currency) }}</td>
-              <td class="number-cell">{{ money(report.deduction, report.currency) }}</td>
-              <td class="number-cell">{{ money(report.penalty, report.currency) }}</td>
+              <td v-if="hasDemoSummary" class="number-cell">{{ settlementMoney(report.wb_commission, report.currency) }}</td>
+              <td class="number-cell">{{ settlementMoney(report.deduction, report.currency) }}</td>
+              <td class="number-cell">{{ settlementMoney(report.penalty, report.currency) }}</td>
               <td class="number-cell total-cell">{{ settlementMoney(report.bank_payment, report.currency) }}</td>
               <td>
                 <span class="status-pill" :class="statusClass(report.reconciliation_status)">
@@ -199,6 +203,7 @@ const errorMessage = ref('')
 const statusFilter = ref('all')
 const reports = ref([])
 const balances = ref([])
+const hasDemoSummary = computed(() => reports.value.some((report) => report.wb_commission != null))
 const summary = ref({
   report_count: 0,
   retail_amount: 0,
@@ -270,12 +275,13 @@ const statusLabel = (status) => ({
   matched: 'сверено',
   mismatch: 'расхождение',
   not_synced: 'нет детализации',
+  partial: 'сверено частично',
 }[status] || status)
 
 const statusClass = (status) => ({
   'status-pill--ok': status === 'matched',
   'status-pill--warning': status === 'mismatch',
-  'status-pill--muted': status === 'not_synced',
+  'status-pill--muted': status === 'not_synced' || status === 'partial',
 })
 
 const maxDiscrepancy = (report) => {
