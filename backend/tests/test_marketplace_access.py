@@ -14,18 +14,21 @@ async def test_allowed_wb_tokens_are_deterministically_limited(monkeypatch):
         SimpleNamespace(
             id="later",
             marketplace=Marketplace.WILDBERRIES,
+            data_origin="live",
             is_valid=True,
             issued_at=now,
         ),
         SimpleNamespace(
             id="earlier",
             marketplace=Marketplace.WILDBERRIES,
+            data_origin="live",
             is_valid=True,
             issued_at=now - timedelta(days=1),
         ),
         SimpleNamespace(
             id="ozon",
             marketplace=Marketplace.OZON,
+            data_origin="live",
             is_valid=True,
             issued_at=now - timedelta(days=2),
         ),
@@ -58,6 +61,7 @@ async def test_no_subscription_means_no_worker_tokens(monkeypatch):
 
 
 class FakeQuotaToken:
+    data_origin = "live"
     def __init__(self, token_id="wb-1"):
         self.id = token_id
         self.marketplace = Marketplace.WILDBERRIES

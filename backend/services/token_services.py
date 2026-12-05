@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from typing import Optional, Sequence
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from integrations.wildberries.token_metadata import (
@@ -13,6 +13,7 @@ from integrations.wildberries.token_metadata import (
 )
 from integrations.wildberries.token_validation import validate_wb_token_live
 from models.tokens_model import APIToken, Marketplace
+from models.users_model import User
 from settings import config
 from utils.token_crypto import (
     TokenDecryptionError,
@@ -199,3 +200,47 @@ async def delete_token(session: AsyncSession, token: APIToken) -> None:
     """Удаляет подключение маркетплейса, не скрывая ошибки транзакции."""
     await session.delete(token)
     await session.flush()
+
+DEMO_SYNC_FORBIDDEN = "DEMO_SYNC_FORBIDDEN"
+SYNC_CREDENTIAL_UNAVAILABLE = "SYNC_CREDENTIAL_UNAVAILABLE"
+
+
+class SyncCredentialRejected(ValueError):
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+
+
+async def sync_credential_rejection(
+    session: AsyncSession, user_id: UUID, token_id: UUID,
+    *, marketplace: Marketplace = Marketplace.WILDBERRIES,
+) -> str | None:
+    """Проверяет кабинет до доступа к секрету и постановки внешней задачи."""
+    current = datetime.now(timezone.utc)
+    candidate = await session.execute(
+        select(
+            User.account_kind,
+            APIToken.data_origin,
+            and_(
+                User.is_active.is_(True),
+                APIToken.user_id == User.id,
+                APIToken.marketplace == marketplace,
+                APIToken.is_active.is_(True),
+                APIToken.is_revoked.is_(False),
+                APIToken.encrypted_token.is_not(None),
+                or_(APIToken.expires_at.is_(None), APIToken.expires_at > current),
+            ).label("eligible"),
+        )
+        .select_from(User)
+        .outerjoin(APIToken, APIToken.id == token_id)
+        .where(User.id == user_id)
+    )
+    row = candidate.one_or_none()
+    if row is None:
+        return SYNC_CREDENTIAL_UNAVAILABLE
+    account_kind, origin, eligible = row
+    if account_kind == "showcase_demo" or origin == "synthetic_demo":
+        return DEMO_SYNC_FORBIDDEN
+    if account_kind != "seller" or origin != "live" or not eligible:
+        return SYNC_CREDENTIAL_UNAVAILABLE
+    return None

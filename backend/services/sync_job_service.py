@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.operation_context import get_operation_context
 from models.sync_job_model import SyncJob
 from services.operation_log_service import record_operation_event
+from services.token_services import DEMO_SYNC_FORBIDDEN, sync_credential_rejection
 from settings import config
 
 
@@ -35,6 +36,8 @@ async def create_sync_job(
     payload: dict | None = None,
 ) -> bool:
     """Создаёт не более одной активной задачи на кабинет и тип данных."""
+    if await sync_credential_rejection(session, user_id, token_id) is not None:
+        return False
     now = _now()
     job_payload = payload or {}
     stmt = (
@@ -115,6 +118,10 @@ async def recover_stale_jobs(
     requeued = 0
     failed = 0
     for job in jobs:
+        if await sync_credential_rejection(session, job.user_id, job.token_id) == DEMO_SYNC_FORBIDDEN:
+            await fail_job(session, job, DEMO_SYNC_FORBIDDEN, now=current)
+            failed += 1
+            continue
         expired_at = job.lease_expires_at
         job.lease_expires_at = None
         if job.attempt_count >= config.SYNC_JOB_MAX_ATTEMPTS:
@@ -193,9 +200,16 @@ async def claim_next_job(
         .limit(1)
         .with_for_update(skip_locked=True)
     )
-    result = await session.execute(stmt)
-    job = result.scalar_one_or_none()
-    if job is None:
+    # Старый демо-job закрывается без запуска обработчика и без повторной аренды.
+    for _ in range(10):
+        result = await session.execute(stmt)
+        job = result.scalar_one_or_none()
+        if job is None:
+            return None
+        if await sync_credential_rejection(session, job.user_id, job.token_id) != DEMO_SYNC_FORBIDDEN:
+            break
+        await fail_job(session, job, DEMO_SYNC_FORBIDDEN, now=current)
+    else:
         return None
 
     job.status = "processing"
@@ -359,12 +373,12 @@ async def fail_job(
         subject_type="sync_job",
         subject_id=job.id,
         provider="wildberries",
-        error_code="SYNC_JOB_FAILED",
+        error_code=DEMO_SYNC_FORBIDDEN if error == DEMO_SYNC_FORBIDDEN else "SYNC_JOB_FAILED",
         message=error[:1000],
         metrics={
             "entity": job.entity,
             "attempt_count": job.attempt_count,
-            "checkpoint": job.payload or {},
+            **({} if error == DEMO_SYNC_FORBIDDEN else {"checkpoint": job.payload or {}}),
         },
     )
     await session.flush()

@@ -23,7 +23,8 @@ async def ensure_states_exist() -> None:
         result = await session.execute(
             select(User.id).where(
                 User.is_active == True,
-                exists().where(APIToken.user_id == User.id),
+                User.account_kind == "seller",
+                exists().where(APIToken.user_id == User.id, APIToken.data_origin == "live"),
             )
         )
         user_ids = [row[0] for row in result]

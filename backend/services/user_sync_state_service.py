@@ -12,6 +12,7 @@ from models.tariffs_model import TariffPlan
 from models.tokens_model import APIToken
 from models.user_sync_state_model import UserSyncState
 from models.users_model import User
+from services.token_services import sync_credential_rejection
 
 
 SYNC_ENTITIES = (
@@ -167,6 +168,8 @@ async def ensure_token_sync_states(
     token_id: UUID,
 ) -> int:
     """Создаёт недостающие состояния синхронизации для одного WB-кабинета."""
+    if await sync_credential_rejection(session, user_id, token_id) is not None:
+        return 0
     rows = [
         {
             "user_id": user_id,
@@ -209,7 +212,9 @@ async def get_states_batch(
         .join(APIToken, APIToken.id == UserSyncState.token_id)
         .where(
             User.is_active == True,
+            User.account_kind == "seller",
             APIToken.user_id == User.id,
+            APIToken.data_origin == "live",
             APIToken.is_active == True,
             APIToken.is_revoked == False,
             APIToken.expires_at > now,

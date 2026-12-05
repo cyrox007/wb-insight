@@ -28,6 +28,7 @@ from services.payment_service import (
     fake_pay,
     get_payment,
     get_payment_by_external_id,
+    payment_owner_is_seller,
     record_payment_event,
     safe_sber_provider_data,
 )
@@ -102,6 +103,8 @@ async def _confirm_sber_payment(
     if not payment.external_payment_id:
         raise ValueError("Платёж ещё не зарегистрирован в Сбере")
 
+    if not await payment_owner_is_seller(session, payment.user_id):
+        raise ValueError("Платежи недоступны для демонстрационной учётной записи.")
     runtime = await get_provider_runtime(session, "sber", payment.mode or "live")
     if not runtime.ready:
         raise SberAcquiringError(

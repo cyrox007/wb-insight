@@ -140,6 +140,8 @@ async def queue_transactional_email(
     idempotency_key: str | None = None,
     recipient_email: str | None = None,
 ) -> MailMessage:
+    if getattr(user, "account_kind", None) == "showcase_demo":
+        raise ValueError("Демонстрационная учётная запись не получает почту.")
     if template_code not in TRANSACTIONAL_TEMPLATES:
         raise ValueError(f"Неизвестный транзакционный шаблон: {template_code}")
     recipient = _normalized_email(recipient_email or user.email)
@@ -198,7 +200,7 @@ async def _render_transactional(
         raise PermanentMailDeliveryError("mail_user_missing")
     result = await session.execute(select(User).where(User.id == message.user_id).with_for_update())
     user = result.scalar_one_or_none()
-    if user is None or not user.is_active:
+    if user is None or not user.is_active or getattr(user, "account_kind", None) == "showcase_demo":
         raise PermanentMailDeliveryError("mail_user_unavailable")
 
     recipient = _normalized_email(message.recipient_email)
@@ -320,6 +322,7 @@ async def _campaign_target_is_current(session: AsyncSession, message: MailMessag
     user = result.scalar_one_or_none()
     return bool(
         user is not None
+        and getattr(user, "account_kind", None) != "showcase_demo"
         and user.is_active
         and user.email_verified_at is not None
         and _normalized_email(user.email) == _normalized_email(message.recipient_email)

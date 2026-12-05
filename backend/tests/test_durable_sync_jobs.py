@@ -47,6 +47,7 @@ def disable_operation_trace(monkeypatch):
         return None
 
     monkeypatch.setattr(sync_job_service, "record_operation_event", noop_trace)
+    monkeypatch.setattr(sync_job_service, "sync_credential_rejection", noop_trace)
 
 
 def _job_identity():
