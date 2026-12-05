@@ -44,16 +44,16 @@ class WbSalesFunnelDaily(Database.Base):
     cart_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     order_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     order_sum: Mapped[float] = mapped_column(Numeric(18, 2), nullable=False, default=0)
-    buyout_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    buyout_sum: Mapped[float] = mapped_column(Numeric(18, 2), nullable=False, default=0)
-    buyout_percent: Mapped[float] = mapped_column(Numeric(10, 4), nullable=False, default=0)
-    add_to_cart_conversion: Mapped[float] = mapped_column(
-        Numeric(10, 4), nullable=False, default=0
+    buyout_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=0)
+    buyout_sum: Mapped[Optional[float]] = mapped_column(Numeric(18, 2), nullable=True, default=0)
+    buyout_percent: Mapped[Optional[float]] = mapped_column(Numeric(10, 4), nullable=True, default=0)
+    add_to_cart_conversion: Mapped[Optional[float]] = mapped_column(
+        Numeric(10, 4), nullable=True, default=0
     )
-    cart_to_order_conversion: Mapped[float] = mapped_column(
-        Numeric(10, 4), nullable=False, default=0
+    cart_to_order_conversion: Mapped[Optional[float]] = mapped_column(
+        Numeric(10, 4), nullable=True, default=0
     )
-    add_to_wishlist_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    add_to_wishlist_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=0)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

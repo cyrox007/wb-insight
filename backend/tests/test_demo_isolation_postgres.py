@@ -493,6 +493,7 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
     from models.wb_price import WbPriceChange, WbPriceCurrent
     from models.wb_product import WbProduct
     from models.wb_report import WbRealizationReport
+    from models.wb_sales_funnel import WbSalesFunnelDaily
     from models.wb_stock import WbStock
     from services.cost_price_service import calculate_unit_economy, upsert_cost_prices
     from services.dashboard.account_scope import DashboardAccountScope
@@ -502,7 +503,7 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
     from services.dashboard.price_monitoring import get_price_monitoring
     from services.dashboard.monthly_plan_service import get_monthly_plan_summary
     from services.demo import fact_import
-    from services.demo.fact_projection import project_catalog, project_fixture, project_prices, project_stock_history, project_monthly_plans, project_seller_expenses, project_weekly_summaries, project_advertising_spend
+    from services.demo.fact_projection import project_catalog, project_fixture, project_prices, project_stock_history, project_monthly_plans, project_seller_expenses, project_weekly_summaries, project_advertising_spend, project_product_funnel
     from services.manual_expense_service import get_manual_expense_totals, list_manual_expenses
     from services.demo_provisioning import SHOWCASE_EMAIL, SHOWCASE_FIXTURE_SHA256, load_ready_showcase
 
@@ -520,12 +521,13 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
     expenses = project_seller_expenses(fixture)
     weekly = project_weekly_summaries(fixture)
     advertising = project_advertising_spend(fixture)
+    funnel = project_product_funnel(fixture)
     window = datetime(2026, 10, 9, tzinfo=timezone.utc)
     old_at = datetime(2026, 8, 24, 21, tzinfo=timezone.utc)
     new_at = datetime(2026, 10, 7, 21, tzinfo=timezone.utc)
     result = {"orders": 6089, "sales": 5743, "reports": 1214,
               "products": 8, "cost_versions": 16, "current_costs": 8,
-              "current_prices": 8, "price_changes": 8, "stock_history": 720, "current_stock": 8, "monthly_plans": 4, "seller_expenses": 9, "weekly_summaries": 13, "advertising_spend": 720}
+              "current_prices": 8, "price_changes": 8, "stock_history": 720, "current_stock": 8, "monthly_plans": 4, "seller_expenses": 9, "weekly_summaries": 13, "advertising_spend": 720, "product_funnel": 720}
     no_rows = dict.fromkeys(result, 0)
     live_user_id = uuid4()
     other_demo_id = uuid4()
@@ -544,6 +546,9 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
             live_token_id = live_token.id
             first = days[0].orders[0]
             session.add(WbOrder(**first, user_id=live_user_id, token_id=live_token_id))
+            session.add(WbSalesFunnelDaily(user_id=live_user_id, token_id=live_token_id,
+                nm_id=funnel[0]["nm_id"], date=funnel[0]["date"], open_count=777,
+                order_count=15, order_sum=Decimal("98.76"), buyout_count=3))
             session.add(WbAdvertisingStats(user_id=live_user_id, token_id=live_token_id,
                 campaign_id=advertising[0]["campaign_id"], nm_id=advertising[0]["nm_id"],
                 date=advertising[0]["date"], amount=Decimal("98.76"), views=19, orders_amount=Decimal("987.65")))
@@ -601,7 +606,7 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
                 raise RuntimeError("искусственный отказ после записи заказов")
             return await write_table(session, model, key, projected, user_id, token_id)
 
-        args = {"app_env": "test", "days": days, "catalog": catalog, "costs": costs, "prices": prices, "stock": stock, "plans": plans, "expenses": expenses, "weekly": weekly, "advertising": advertising}
+        args = {"app_env": "test", "days": days, "catalog": catalog, "costs": costs, "prices": prices, "stock": stock, "plans": plans, "expenses": expenses, "weekly": weekly, "advertising": advertising, "funnel": funnel}
         with monkeypatch.context() as inject:
             inject.setattr(fact_import, "_write_table", fail_after_orders)
             with pytest.raises(RuntimeError, match="искусственный отказ"):
@@ -717,6 +722,13 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
         async with AsyncSession(engine) as session:
             assert await session.scalar(select(User.id).where(User.email == SHOWCASE_EMAIL)) is None
             assert await session.scalar(select(func.count()).select_from(WbAdvertisingStats)) == 1
+
+        bad_funnel = funnel[0] | {"cart_count": -1}
+        with pytest.raises(ValueError, match="воронка карточек демо"):
+            await fact_import.import_test_facts(url, **(args | {"funnel": (bad_funnel, *funnel[1:])}))
+        async with AsyncSession(engine) as session:
+            assert await session.scalar(select(User.id).where(User.email == SHOWCASE_EMAIL)) is None
+            assert await session.scalar(select(func.count()).select_from(WbSalesFunnelDaily)) == 1
 
         outcomes = await asyncio.gather(
             fact_import.import_test_facts(url, **args),
@@ -861,6 +873,20 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
             demo_token = await session.get(APIToken, installation.token_id)
             assert demo_token.encrypted_token is None and not demo_token.is_valid
             demo_token_id = demo_token.id
+            funnel_rows = (await session.execute(select(WbSalesFunnelDaily).where(
+                WbSalesFunnelDaily.token_id == demo_token_id
+            ))).scalars().all()
+            assert len(funnel_rows) == 720
+            projected_funnel = {(r["date"], r["nm_id"]): r for r in funnel}
+            assert all(all(getattr(row, field) == value for field, value in projected_funnel[(row.date, row.nm_id)].items())
+                       for row in funnel_rows)
+            assert sum(r.open_count for r in funnel_rows) == 1220688
+            assert sum(r.cart_count for r in funnel_rows) == 15371
+            assert sum(r.order_count for r in funnel_rows) == 6089
+            assert sum(r.order_sum for r in funnel_rows) == Decimal(fixture["summary"]["ordered_amount"])
+            live_funnel = await session.scalar(select(WbSalesFunnelDaily).where(WbSalesFunnelDaily.token_id == live_token_id))
+            assert (live_funnel.open_count, live_funnel.order_count, live_funnel.order_sum, live_funnel.buyout_count) == (
+                777, 15, Decimal("98.76"), 3)
             demo_plans = (await session.execute(select(MonthlyRevenuePlan).where(
                 MonthlyRevenuePlan.token_id == demo_token_id
             ))).scalars().all()
