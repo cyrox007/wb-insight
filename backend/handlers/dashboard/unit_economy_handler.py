@@ -7,11 +7,12 @@ import pandas as pd
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.demo_access import with_demo_metadata
 from core.dependencies import get_db_session
 from core.middleware import auth_middle
 from services.dashboard.account_scope import (
     DashboardAccountUnavailableError,
-    resolve_dashboard_scope,
+    resolve_dashboard_request_scope,
 )
 from services.dashboard.financial_semantics import (
     FinancialMetricsResult,
@@ -25,6 +26,7 @@ from utils.responce_helps import response_error, response_success
 router = APIRouter(prefix="/dashboard/unity", tags=["Юнит-экономика"])
 
 
+@router.head("/", dependencies=[Depends(auth_middle)], include_in_schema=False)
 @router.get("/", dependencies=[Depends(auth_middle)])
 async def get_unit_economy(
     request: Request,
@@ -33,18 +35,19 @@ async def get_unit_economy(
     end_date: Optional[date] = None,
     token_id: Optional[UUID] = None,
 ):
-    end_date = end_date if end_date is not None else datetime.now(timezone.utc).date()
-    start_date = start_date if start_date is not None else end_date - timedelta(days=29)
+    installation = getattr(request.state, "demo_installation", None)
+    end_date = end_date or (installation.period_to if installation else datetime.now(timezone.utc).date())
+    start_date = start_date or (installation.period_from if installation else end_date - timedelta(days=29))
     if end_date < start_date:
         return response_error(message="Некорректный период", code="INVALID_PERIOD")
 
     user_id = UUID(str(request.state.user["sub"]))
     try:
-        scope = await resolve_dashboard_scope(db_session, user_id, token_id)
+        scope = await resolve_dashboard_request_scope(request, db_session, user_id, token_id)
     except DashboardAccountUnavailableError as exc:
         return response_error(code="ACCOUNT_NOT_AVAILABLE", message=str(exc))
 
-    states = await get_user_sync_states(session=db_session, user_id=user_id)
+    states = [] if installation else await get_user_sync_states(session=db_session, user_id=user_id)
     scoped_states = [state for state in states if scope.contains(state.token_id)]
     sync_errors = [state.last_error for state in scoped_states if state.last_error]
 
@@ -71,7 +74,7 @@ async def get_unit_economy(
     )
     if financial.metrics.empty:
         has_success = any(state.last_success_at is not None for state in scoped_states)
-        if not has_success:
+        if not has_success and installation is None:
             return response_error(
                 code="NOT_SYNCED",
                 message=(
@@ -84,11 +87,11 @@ async def get_unit_economy(
             message="Нет данных за выбранный период. Попробуйте изменить диапазон дат.",
         )
 
-    return _format_response(
+    return with_demo_metadata(request, _format_response(
         financial.metrics,
         scope.selected_token_id,
         financial=financial,
-    )
+    ))
 
 
 def _clean_number(value: Any, default: float = 0.0):

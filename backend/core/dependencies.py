@@ -2,7 +2,7 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.access_control import Permission, permissions_for_roles
@@ -210,6 +210,13 @@ async def _trace_database_step(
 
 
 async def get_db_session(request: Request) -> AsyncSession:  # type: ignore
+    if getattr(request.state, "demo_installation", None) is not None:
+        async with Database.sessionmaker()() as read_session:
+            async with read_session.begin():
+                await read_session.execute(text("SET TRANSACTION READ ONLY"))
+                yield read_session
+        return
+
     db_session = await Database.get_session()
     await _trace_database_step(
         "session_opened",

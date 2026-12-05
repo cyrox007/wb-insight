@@ -211,7 +211,7 @@ class OperationTraceMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send) -> None:
-        if scope.get("type") != "http":
+        if scope.get("type") != "http" or scope.get("state", {}).get("demo_request"):
             await self.app(scope, receive, send)
             return
 

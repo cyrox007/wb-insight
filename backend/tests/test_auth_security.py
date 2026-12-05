@@ -266,3 +266,123 @@ def test_application_has_only_post_refresh_route():
 
     assert "post" in refresh_contract
     assert "get" not in refresh_contract
+
+
+def test_demo_bearer_is_separate_from_access_and_refresh():
+    from uuid import UUID
+    from utils.jwt import create_demo_token, verify_demo_token, verify_token
+
+    uid = UUID(USER_ID)
+    first = create_demo_token(uid)
+    first_claims = verify_demo_token(first)
+    second_claims = verify_demo_token(create_demo_token(uid))
+    assert first_claims["sub"] == USER_ID
+    assert first_claims["exp"] - first_claims["iat"] == 1800
+    assert first_claims["jti"] != second_claims["jti"]
+    assert verify_token(first) is None
+    assert verify_demo_token(create_access_token({"sub": USER_ID})) is None
+    assert verify_demo_token(create_refresh_token({"sub": USER_ID})) is None
+    assert verify_token(create_access_token({"sub": USER_ID}))["type"] == "access"
+
+
+def test_demo_start_and_metadata_omit_cookies_and_keep_diagnostics_off(monkeypatch):
+    from datetime import date
+    from uuid import UUID
+
+    from core import demo_access
+    from core.audit import AuditMiddleware
+    from core.operation_trace import OperationTraceMiddleware
+
+    ready = SimpleNamespace(
+        user_id=UUID(USER_ID), fixture_version="1.0",
+        period_from=date(2026, 8, 25), period_to=date(2026, 11, 22),
+    )
+
+    async def check_limit(*args, **kwargs):
+        return None
+
+    async def load(user_id=None):
+        return ready if user_id in {None, ready.user_id} else None
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("demo request must not persist a body trace or audit event")
+
+    monkeypatch.setattr(demo_access, "_check_limit", check_limit)
+    monkeypatch.setattr(demo_access, "_load_installation", load)
+    monkeypatch.setattr("core.operation_trace.persist_operation_event", unexpected)
+    monkeypatch.setattr("core.audit.persist_audit_event", unexpected)
+
+    app = FastAPI()
+    app.include_router(demo_access.router)
+    app.add_middleware(AuditMiddleware)
+    app.add_middleware(OperationTraceMiddleware)
+    app.add_middleware(demo_access.DemoAccessMiddleware)
+    client = TestClient(app)
+    start = client.post("/demo/start")
+    assert start.status_code == 200
+    assert start.headers["cache-control"] == "no-store"
+    assert "set-cookie" not in start.headers
+    assert "refresh_token" not in start.json()
+    headers = {"Authorization": f'Bearer {start.json()["access_token"]}'}
+    info = client.get("/demo/meta", headers=headers)
+    assert info.status_code == 200
+    assert info.json()["meta"]["read_only"] is True
+    assert info.json()["meta"]["date_from"] == "2026-08-25"
+    assert info.headers["cache-control"] == "no-store"
+    assert client.head("/demo/meta", headers=headers).content == b""
+    assert client.get("/demo/meta").status_code == 401
+
+
+@pytest.mark.parametrize(("method", "path"), [
+    ("POST", "/auth/refresh"),
+    ("POST", "/dashboard/"),
+    ("PUT", "/dashboard/expenses/"),
+    ("GET", "/control-panel/users/"),
+    ("GET", "/billing/sber/callback"),
+    ("POST", "/dashboard/tokens"),
+    ("PUT", "/dashboard/plan"),
+    ("POST", "/cost-prices/upload"),
+    ("POST", "/billing/create-payment"),
+])
+def test_demo_middleware_denies_routes_outside_allowlist(method, path):
+    from uuid import UUID
+    from core.demo_access import DemoAccessMiddleware
+    from utils.jwt import create_demo_token
+
+    app = FastAPI()
+
+    @app.api_route(path, methods=[method])
+    async def disallowed_route():
+        pytest.fail("disallowed handler must not receive a demo session")
+
+    app.add_middleware(DemoAccessMiddleware)
+    token = create_demo_token(UUID(USER_ID))
+    response = TestClient(app).request(
+        method, path, headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 403
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["error"]["code"] == "DEMO_READ_ONLY"
+
+
+def test_demo_start_reuses_public_rate_limit(monkeypatch):
+    from core import auth_security, demo_access
+    from services.auth_rate_limit_service import RateLimitDecision
+
+    async def limited(request, *, action, ip_rule, **kwargs):
+        assert action == "demo-start"
+        assert ip_rule.limit > 0 and ip_rule.window_seconds > 0
+        return RateLimitDecision(allowed=False, retry_after_seconds=37)
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("rate-limited demo request must not load an installation")
+
+    monkeypatch.setattr(auth_security, "check_auth_rate_limit", limited)
+    monkeypatch.setattr(demo_access, "_load_installation", unexpected)
+    app = FastAPI()
+    app.include_router(demo_access.router)
+    app.add_middleware(demo_access.DemoAccessMiddleware)
+    response = TestClient(app).post("/demo/start")
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "37"
+    assert response.headers["cache-control"] == "no-store"

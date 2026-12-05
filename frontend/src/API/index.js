@@ -208,5 +208,5 @@ $api.interceptors.response.use(
 
 purgeLegacyPersistentAuth();
 
-export { clearClientSession };
+export { apiBaseURL, clearClientSession };
 export default $api;

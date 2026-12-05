@@ -238,6 +238,8 @@ class AuditMiddleware(BaseHTTPMiddleware):
     """Persist a correlation-friendly audit trail for meaningful HTTP actions."""
 
     async def dispatch(self, request: Request, call_next) -> Response:
+        if getattr(request.state, "demo_request", False):
+            return await call_next(request)
         request_id = _request_id(request)
         request.state.request_id = request_id
         should_audit = should_audit_request(request.method, request.url.path)

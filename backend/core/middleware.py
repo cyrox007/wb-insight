@@ -64,6 +64,13 @@ async def _trace_auth_step(
 
 async def auth_middle(request: Request):
     """Проверяет Bearer-токен доступа и версию активной сессии аккаунта."""
+    installation = getattr(request.state, "demo_installation", None)
+    if installation is not None:
+        # Только внешняя middleware может установить это состояние после
+        # проверки подписи, метода, маршрута и готовности витрины.
+        request.state.user = {"sub": str(installation.user_id), "type": "demo"}
+        return
+
     authorization = request.headers.get("authorization", "")
     scheme, separator, token_value = authorization.partition(" ")
 

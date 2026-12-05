@@ -173,3 +173,106 @@ async def test_provision_showcase_without_network(monkeypatch):
             await transaction.rollback()
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.getenv("WB_TEST_DEMO_POSTGRES") != "1", reason="isolated migrated PostgreSQL required")
+async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
+    from datetime import date
+    from httpx import ASGITransport, AsyncClient
+    from sqlalchemy import text
+
+    from app import create_app
+    from core import demo_access
+    from core.database import Database
+    from handlers.dashboard import main_handler, prices_handler
+    from services.demo_provisioning import (
+        SHOWCASE_FIXTURE_PERIOD, SHOWCASE_FIXTURE_SHA256, SHOWCASE_FIXTURE_VERSION,
+        load_ready_showcase, provision_showcase,
+    )
+
+    async def check_limit(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(demo_access, "_check_limit", check_limit)
+    url = make_url(config.database_url(async_mode=True))
+    assert url.host == "127.0.0.1" and url.database.endswith("_test")
+    engine = create_async_engine(url)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as setup:
+            installation = await provision_showcase(
+                setup, fixture_version=SHOWCASE_FIXTURE_VERSION,
+                fixture_sha256=SHOWCASE_FIXTURE_SHA256,
+                period_from=SHOWCASE_FIXTURE_PERIOD[0], period_to=SHOWCASE_FIXTURE_PERIOD[1],
+            )
+            await setup.commit()
+            assert await load_ready_showcase(setup) is None
+            try:
+                client_options = {"transport": ASGITransport(app=create_app()), "base_url": "http://test"}
+                async with AsyncClient(**client_options) as client:
+                    unavailable = await client.post("/demo/start")
+                    assert unavailable.status_code == 503
+                    assert "no-store" in unavailable.headers["cache-control"]
+
+                    installation.state = "ready"
+                    installation.fixture_sha256 = "b" * 64
+                    await setup.commit()
+                    assert await load_ready_showcase(setup) is None
+                    assert (await client.post("/demo/start")).status_code == 503
+
+                    installation.fixture_sha256 = SHOWCASE_FIXTURE_SHA256
+                    await setup.commit()
+                    assert (await load_ready_showcase(setup)).user_id == installation.user_id
+                    assert await load_ready_showcase(setup, user_id=uuid4()) is None
+
+                    start = await client.post("/demo/start")
+                    assert start.status_code == 200
+                    assert start.json()["expires_in"] == 1800
+                    headers = {"Authorization": f'Bearer {start.json()["access_token"]}'}
+
+                    route_calls = []
+
+                    async def prices(session, *, user_id, scope, now):
+                        assert user_id == installation.user_id
+                        assert scope.token_ids == (installation.token_id,)
+                        assert now.date() == date(2026, 11, 22)
+                        assert await session.scalar(text("SHOW transaction_read_only")) == "on"
+                        route_calls.append("prices")
+                        return {"products": []}
+
+                    async def statistics(session, user_id, start_date, end_date, scope, *, today):
+                        assert user_id == installation.user_id
+                        assert scope.token_ids == (installation.token_id,)
+                        assert (start_date, end_date) == SHOWCASE_FIXTURE_PERIOD
+                        assert today == SHOWCASE_FIXTURE_PERIOD[1]
+                        route_calls.append("overview")
+                        return {"stats": {}, "base_stats": {}}
+
+                    monkeypatch.setattr(prices_handler, "get_price_monitoring", prices)
+                    monkeypatch.setattr(main_handler, "_calculate_stats", statistics)
+                    assert (await client.get("/dashboard/", headers=headers)).json()["meta"]["demo"] is True
+                    assert (await client.get("/dashboard/prices/", headers=headers)).json()["meta"]["demo"] is True
+                    assert (await client.get(
+                        "/dashboard/prices/", params={"token_id": str(uuid4())}, headers=headers,
+                    )).status_code == 403
+                    assert route_calls == ["overview", "prices"]
+                    profile = (await client.get("/dashboard/profile/", headers=headers)).json()
+                    assert profile["user"]["permissions"] == []
+                    assert "email" not in profile["user"]
+                    assert profile["tokens"][0]["id"] == str(installation.token_id)
+                    assert (await client.post("/dashboard/expenses/", headers=headers)).status_code == 403
+
+                    installation.state = "failed"
+                    await setup.commit()
+                    assert (await client.get("/demo/meta", headers=headers)).status_code == 503
+            finally:
+                await setup.rollback()
+                user = await setup.get(User, installation.user_id)
+                if user is not None:
+                    await setup.delete(user)
+                    await setup.commit()
+    finally:
+        await engine.dispose()
+        if Database._engine is not None:
+            await Database._engine.dispose()
+            Database._engine = Database._engine_loop = Database._async_session_maker = None
