@@ -8,10 +8,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 # The CLI does not import web routers; register the mapped User relations explicitly.
 from models import tariffs_model  # noqa: F401
+from models.product_cost_price_history import ProductCostPriceHistory
+from models.product_cost_price_model import ProductCostPrice
 from models.tokens_model import APIToken, Marketplace
 from models.users_model import User
 from models.wb_operational import WbOrder, WbSale
+from models.wb_product import WbProduct
 from models.wb_report import WbRealizationReport
+from services.cost_price_service import upsert_cost_prices
 from services.demo.fact_projection import DayFacts
 from services.demo_provisioning import (
     SHOWCASE_EMAIL, SHOWCASE_FIXTURE_PERIOD, SHOWCASE_FIXTURE_SHA256, SHOWCASE_FIXTURE_VERSION,
@@ -76,7 +80,44 @@ async def _write_table(session: AsyncSession, model, key, projected: dict, user_
     return len(projected)
 
 
-async def import_test_facts(url: URL, *, app_env: str, days: tuple[DayFacts, ...]) -> dict[str, int]:
+async def _write_costs(session: AsyncSession, user_id, catalog: dict, costs: tuple[dict, ...]) -> dict[str, int]:
+    versions = {(row["nm_id"], row["effective_from"]): row for row in costs}
+    latest = {row["nm_id"]: row for row in sorted(costs, key=lambda row: row["effective_from"])}
+    if (
+        len(catalog) != 8 or len(costs) != 16 or len(versions) != 16
+        or catalog.keys() != latest.keys()
+        or any(sum(key[0] == nm_id for key in versions) != 2 for nm_id in catalog)
+    ):
+        raise ValueError("Неполный каталог или история себестоимости демо")
+
+    async def read(model):
+        columns = tuple(costs[0])
+        return (await session.execute(
+            select(*(getattr(model, col) for col in columns)).where(model.user_id == user_id)
+        )).mappings().all()
+
+    def verify(history, snapshots):
+        from_history = {(row["nm_id"], row["effective_from"]): dict(row) for row in history}
+        from_snapshots = {row["nm_id"]: dict(row) for row in snapshots}
+        if (
+            len(history) != len(versions) or len(snapshots) != len(latest)
+            or from_history != versions or from_snapshots != latest
+        ):
+            raise ValueError("Существующая себестоимость отличается от проверенного набора")
+
+    history, snapshots = await read(ProductCostPriceHistory), await read(ProductCostPrice)
+    if history or snapshots:
+        verify(history, snapshots)
+        return {"cost_versions": 0, "current_costs": 0}
+
+    await upsert_cost_prices(session, user_id, list(costs))
+    verify(await read(ProductCostPriceHistory), await read(ProductCostPrice))
+    return {"cost_versions": len(versions), "current_costs": len(latest)}
+
+
+async def import_test_facts(
+    url: URL, *, app_env: str, days: tuple[DayFacts, ...], catalog: dict, costs: tuple[dict, ...],
+) -> dict[str, int]:
     """Блокирует конкурирующий запуск, проверяет владельца и пишет всё либо ничего."""
     require_test_target(url, app_env)
     projected = _prepare(days)
@@ -103,9 +144,12 @@ async def import_test_facts(url: URL, *, app_env: str, days: tuple[DayFacts, ...
                 or token.is_active or not token.is_revoked or token.encrypted_token is not None
             ):
                 raise ValueError("Изменения разрешены только для отключённой непубличной демоустановки")
-            return {
+            counts = {
                 kind: await _write_table(session, model, key, projected[kind], account.id, token.id)
                 for kind, model, key in TABLES
             }
+            counts["products"] = await _write_table(session, WbProduct, "nm_id", catalog, account.id, token.id)
+            counts.update(await _write_costs(session, account.id, catalog, costs))
+            return counts
     finally:
         await engine.dispose()
