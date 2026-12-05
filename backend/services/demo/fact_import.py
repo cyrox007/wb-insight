@@ -1,7 +1,7 @@
 """Одноразовый импорт операционного среза демо только в тестовую PostgreSQL."""
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import func, insert, select
 from sqlalchemy.engine import URL
@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 # The CLI does not import web routers; register the mapped User relations explicitly.
 from models import tariffs_model  # noqa: F401
+from models.demo_installation import DemoInstallation, DemoStockDaily
 from models.product_cost_price_history import ProductCostPriceHistory
 from models.product_cost_price_model import ProductCostPrice
 from models.tokens_model import APIToken, Marketplace
@@ -171,9 +172,42 @@ async def _write_prices(session: AsyncSession, user_id, token_id, catalog: dict,
     return {"current_prices": len(current), "price_changes": len(changes)}
 
 
+async def _write_stock_history(
+    session: AsyncSession, installation: DemoInstallation, catalog: dict, rows: tuple[dict, ...],
+) -> int:
+    days = (installation.period_to - installation.period_from).days + 1
+    keys = {(installation.period_from + timedelta(days=offset), nm_id)
+            for offset in range(days) for nm_id in catalog}
+    expected = {(row["snapshot_date"], row["nm_id"]): row["stock_end"] for row in rows}
+    if (len(rows) != 720 or len(expected) != len(rows) or expected.keys() != keys
+            or any(type(value) is not int or value < 0 for value in expected.values())):
+        raise ValueError("Неполная или некорректная история демо-остатков")
+
+    model = DemoStockDaily
+    query = select(model.snapshot_date, model.nm_id, model.stock_end).where(model.installation_id == installation.id)
+
+    async def read():
+        return {(day, nm_id): amount for day, nm_id, amount in (await session.execute(query)).all()}
+
+    def verify(actual):
+        if actual != expected:
+            raise ValueError("Существующая история демо-остатков отличается от проверенного набора")
+
+    actual = await read()
+    if actual:
+        verify(actual)
+        return 0
+    await session.execute(insert(model), [
+        {"installation_id": installation.id, "snapshot_date": day, "nm_id": nm_id, "stock_end": amount}
+        for (day, nm_id), amount in expected.items()
+    ])
+    verify(await read())
+    return len(expected)
+
+
 async def import_test_facts(
     url: URL, *, app_env: str, days: tuple[DayFacts, ...], catalog: dict, costs: tuple[dict, ...],
-    prices: tuple[tuple[datetime, list[dict]], ...],
+    prices: tuple[tuple[datetime, list[dict]], ...], stock: tuple[dict, ...],
 ) -> dict[str, int]:
     """Блокирует конкурирующий запуск, проверяет владельца и пишет всё либо ничего."""
     require_test_target(url, app_env)
@@ -208,6 +242,7 @@ async def import_test_facts(
             counts["products"] = await _write_table(session, WbProduct, "nm_id", catalog, account.id, token.id)
             counts.update(await _write_costs(session, account.id, catalog, costs))
             counts.update(await _write_prices(session, account.id, token.id, catalog, prices))
+            counts["stock_history"] = await _write_stock_history(session, installation, catalog, stock)
             return counts
     finally:
         await engine.dispose()

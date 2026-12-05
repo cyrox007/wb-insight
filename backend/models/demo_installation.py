@@ -1,6 +1,6 @@
 from datetime import date, datetime
 from uuid import UUID, uuid4
-from sqlalchemy import CheckConstraint, Date, DateTime, ForeignKeyConstraint, String, UniqueConstraint, func
+from sqlalchemy import CheckConstraint, Date, DateTime, ForeignKey, ForeignKeyConstraint, Integer, String, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 from core.database import Database
@@ -35,3 +35,19 @@ class DemoInstallation(Database.Base):
     installed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class DemoStockDaily(Database.Base):
+    """Дневной остаток из fixture, не текущий снимок склада WB."""
+
+    __tablename__ = "demo_stock_daily"
+    __table_args__ = (
+        CheckConstraint("stock_end >= 0", name="ck_demo_stock_daily_nonnegative"),
+    )
+
+    installation_id: Mapped[UUID] = mapped_column(
+        PG_UUID(), ForeignKey("demo_installations.id", ondelete="CASCADE"), primary_key=True
+    )
+    snapshot_date: Mapped[date] = mapped_column(Date(), primary_key=True)
+    nm_id: Mapped[int] = mapped_column(Integer(), primary_key=True)
+    stock_end: Mapped[int] = mapped_column(Integer(), nullable=False)
