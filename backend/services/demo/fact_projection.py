@@ -10,6 +10,7 @@ CENT = Decimal("0.01")
 ZERO = Decimal("0.00")
 MOSCOW = ZoneInfo("Europe/Moscow")
 REPORT_ID_START = 2_000_000_000
+WEEKLY_REPORT_ID_START = 2_010_000_000
 COMMERCIAL_FIELDS = {
     "net_sales_with_spp": "retail_amount",
     "net_sales_without_spp": "retail_price_with_disc_rub",
@@ -185,6 +186,12 @@ def project_day(row: dict, sku: str, position: int) -> DayFacts:
     if any(sum((r[f] for r in reports), ZERO) != v for f, v in (values | fees).items()):
         raise ValueError("Не сходятся суточные денежные факты")
     return DayFacts(orders, tuple(sales), tuple(reports))
+
+
+def weekly_report_id(day: date) -> int:
+    """Отдельный синтетический namespace: ISO год и неделя, без WB-ID."""
+    year, week, _ = day.isocalendar()
+    return WEEKLY_REPORT_ID_START + year * 100 + week
 
 
 def project_fixture(fixture: dict) -> tuple[DayFacts, ...]:

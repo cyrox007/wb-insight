@@ -489,6 +489,7 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
     from models.wb_operational import WbOrder
     from models.wb_price import WbPriceChange, WbPriceCurrent
     from models.wb_product import WbProduct
+    from models.wb_report import WbRealizationReport
     from models.wb_stock import WbStock
     from services.cost_price_service import calculate_unit_economy, upsert_cost_prices
     from services.dashboard.account_scope import DashboardAccountScope
@@ -537,6 +538,9 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
             live_token_id = live_token.id
             first = days[0].orders[0]
             session.add(WbOrder(**first, user_id=live_user_id, token_id=live_token_id))
+            first_report = next(r for day in days for r in day.reports)
+            session.add(WbRealizationReport(**first_report, user_id=live_user_id, token_id=live_token_id,
+                                            realization_report_id=407))
             sample = costs[0]
             session.add(WbProduct(nm_id=sample["nm_id"], title="Чужой товар",
                                   user_id=live_user_id, token_id=live_token_id))
@@ -697,6 +701,46 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
         )
         assert sorted(outcomes, key=lambda row: row["orders"]) == [no_rows, result]
         assert await fact_import.import_test_facts(url, **args) == no_rows
+
+        # Exact old import shape: same IDs and monetary columns, old links absent.
+        model = WbRealizationReport
+        weekly_fields = {"net_sales_with_spp": model.retail_amount, "payout": model.ppvz_for_pay,
+                         "logistics": model.delivery_rub, "storage": model.storage_fee,
+                         "wb_commission": model.ppvz_sales_commission}
+        async def read_demo_finance_rows(session, token_id):
+            stmt = select(model.id, model.rrd_id, model.rr_dt, model.realization_report_id,
+                          *weekly_fields.values()).where(model.token_id == token_id).order_by(model.rrd_id)
+            return (await session.execute(stmt)).all()
+
+        async with AsyncSession(engine) as session, session.begin():
+            demo_id = await session.scalar(select(DemoInstallation.token_id).join(User, User.id == DemoInstallation.user_id).where(User.email == SHOWCASE_EMAIL))
+            fresh = await read_demo_finance_rows(session, demo_id)
+            assert len(fresh) == 1214
+            by_period = {}
+            for _, _, day, report_id, *money in fresh:
+                year, week, _ = day.isocalendar()
+                assert report_id == 2_010_000_000 + year * 100 + week
+                totals = by_period.setdefault(f"{year}-W{week:02d}", dict.fromkeys(weekly_fields, Decimal(0)))
+                for field, value in zip(weekly_fields, money, strict=True):
+                    totals[field] += value
+            assert by_period == {row["period"]: {k: Decimal(row[k]) for k in weekly_fields}
+                                 for row in fixture["weekly_finance"]}
+            await session.execute(update(model).where(model.token_id == demo_id).values(realization_report_id=None))
+            conflicting = fresh[-1].id
+            await session.execute(update(model).where(model.id == conflicting).values(realization_report_id=123))
+
+        with pytest.raises(ValueError, match="недельная связь демодетализации отличается"):
+            await fact_import.import_test_facts(url, **args)
+        async with AsyncSession(engine) as session, session.begin():
+            late = await read_demo_finance_rows(session, demo_id)
+            assert sum(row.realization_report_id is None for row in late) == 1213
+            assert late[-1].realization_report_id == 123
+            await session.execute(update(model).where(model.id == conflicting).values(realization_report_id=None))
+        assert await fact_import.import_test_facts(url, **args) == no_rows
+        async with AsyncSession(engine) as session:
+            assert await read_demo_finance_rows(session, demo_id) == fresh
+            assert await session.scalar(select(model.realization_report_id).where(model.token_id == live_token_id)) == 407
+
         # Fresh process proves the offline tool does not depend on imports from web/tests.
         root = path.parents[2]
         child = await asyncio.create_subprocess_exec(
