@@ -34,7 +34,8 @@ def main() -> int:
         parser.exit(1, f"Демо-набор отклонён: {error}.\n")
     counts = {kind: sum(len(getattr(day, kind)) for day in days) for kind in ("orders", "sales", "reports")}
     counts.update(products=len(catalog), cost_versions=len(costs), current_costs=len(catalog),
-                  current_prices=len(prices[-1][1]), price_changes=len(prices[-1][1]), stock_history=len(stock))
+                  current_prices=len(prices[-1][1]), price_changes=len(prices[-1][1]), stock_history=len(stock),
+                  current_stock=len(catalog))
     if args.apply_test:
         if os.environ.get("APP_ENV") != "test":
             parser.exit(2, "Для записи требуется APP_ENV=test.\n")

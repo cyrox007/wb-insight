@@ -13,9 +13,15 @@ async def save_stocks(
     user_id: UUID,
     token_id: UUID,
     data: list[dict],
+    *,
+    preserve_unknown_transit: bool = False,
 ) -> None:
     if not data:
         return
+
+    def transit(item: dict, field: str):
+        value = item.get(field)
+        return value if preserve_unknown_transit else (value or 0)
 
     values = [
         {
@@ -27,8 +33,8 @@ async def save_stocks(
             "warehouse_name": item.get("warehouseName"),
             "region_name": item.get("regionName"),
             "quantity": item.get("quantity") or 0,
-            "in_way_to_client": item.get("inWayToClient") or 0,
-            "in_way_from_client": item.get("inWayFromClient") or 0,
+            "in_way_to_client": transit(item, "inWayToClient"),
+            "in_way_from_client": transit(item, "inWayFromClient"),
         }
         for item in data
     ]
