@@ -124,6 +124,9 @@ class WbPriceChange(Database.Base):
         Numeric(10, 2), nullable=False
     )
     club_discount: Mapped[float] = mapped_column(Numeric(10, 2), nullable=False)
+    previous_observed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     changed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

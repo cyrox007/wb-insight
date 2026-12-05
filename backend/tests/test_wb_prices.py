@@ -159,3 +159,70 @@ async def test_price_processor_resumes_with_one_snapshot_marker(monkeypatch):
     assert checkpoints[0]["snapshotAt"] == observed_at.isoformat()
     assert checkpoints[1]["snapshotAt"] == observed_at.isoformat()
     assert pruned == [(token.id, observed_at)]
+
+
+@pytest.mark.asyncio
+async def test_real_price_history_preserves_prior_observation_on_postgres():
+    import os
+    from datetime import timedelta
+
+    if os.getenv("WB_TEST_DEMO_POSTGRES") != "1":
+        pytest.skip("isolated migrated PostgreSQL required")
+
+    from sqlalchemy import select
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+    from models.tokens_model import APIToken, Marketplace
+    from models.users_model import User
+    from models.wb_price import WbPriceChange
+    from services.dashboard.account_scope import DashboardAccountScope
+    from services.dashboard.price_monitoring import get_price_monitoring
+    from services.demo.fact_import import require_test_target
+    from services.wb_price_service import save_price_snapshot
+    from settings import config
+
+    url = make_url(config.database_url(async_mode=True))
+    require_test_target(url, "test")
+    engine = create_async_engine(url)
+    try:
+        async with AsyncSession(engine) as session:
+            user = User(email=f"{uuid4()}@example.invalid", phone="00000000664", hashed_password="synthetic",
+                        full_name="Тест цен", entity_type="individual")
+            session.add(user)
+            await session.flush()
+            token = APIToken(user_id=user.id, marketplace=Marketplace.WILDBERRIES,
+                             encrypted_token="synthetic-ciphertext-placeholder")
+            session.add(token)
+            await session.flush()
+
+            async def observe(discount, when):
+                return await save_price_snapshot(session, user_id=user.id, token_id=token.id, observed_at=when,
+                    items=[{"nmID": 990000001, "vendorCode": "DEMO-SKU-001", "currencyIsoCode4217": "RUB",
+                            "discount": discount, "sizes": [{"sizeID": 1, "price": "1890.00",
+                                "discountedPrice": Decimal("1890.00") * (100 - discount) / 100}]}])
+
+            first = datetime(2026, 8, 24, 21, tzinfo=timezone.utc)  # 25.08 Europe/Moscow
+            change = datetime(2026, 10, 7, 21, tzinfo=timezone.utc)  # 08.10 Europe/Moscow
+            later = change + timedelta(days=1)
+            assert await observe(15, first) == (1, 0)
+            assert await observe(18, change) == (1, 1)
+            assert await observe(18, change) == (1, 0)
+            assert await observe(18, later) == (1, 0)
+            current = await session.scalar(select(WbPriceCurrent).where(WbPriceCurrent.token_id == token.id))
+            events = (await session.scalars(select(WbPriceChange).where(WbPriceChange.token_id == token.id))).all()
+            assert len(events) == 1
+            event = events[0]
+            assert event.previous_observed_at == first and event.changed_at == change
+            assert event.previous_discounted_price == Decimal("1606.50")
+            assert current.observed_at == later and current.discounted_price == Decimal("1549.80")
+
+            result = await get_price_monitoring(session, user_id=user.id,
+                                                scope=DashboardAccountScope((token.id,)), now=later)
+            assert result["summary"]["changes_30d"] == 1
+            assert result["products"][0]["discounted_price"] == {"min": 1549.80, "max": 1549.80}
+            assert result["recent_changes"][0]["changed_at"] == change.isoformat()
+            assert "previous_observed_at" not in result["recent_changes"][0]
+            await session.rollback()
+    finally:
+        await engine.dispose()
