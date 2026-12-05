@@ -1,4 +1,5 @@
 import hashlib
+import math
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from uuid import UUID
@@ -38,6 +39,7 @@ from services.token_services import (
 )
 from services.user_identity import normalize_email
 from services.user_service import (
+    effective_tax_rate,
     get_user_by_email,
     get_user_by_uuid,
     get_user_by_uuid_for_update,
@@ -110,7 +112,7 @@ def _public_user(user) -> dict:
         "pending_email": getattr(user, "pending_email", None),
         "phone": user.phone,
         "entity_type": user.entity_type,
-        "tax_rate": float(user.tax_rate or 0),
+        "tax_rate": effective_tax_rate(user.tax_rate),
         "timezone": user.timezone,
         "is_active": user.is_active,
         "roles": role_codes,
@@ -228,16 +230,19 @@ async def update_profile(
             message="Укажите имя или название компании",
         )
 
-    try:
-        tax_rate = float(payload.get("tax_rate", current_user.tax_rate or 0))
-    except (TypeError, ValueError):
-        tax_rate = -1
-    if tax_rate < 0 or tax_rate > 1:
-        response.status_code = status.HTTP_400_BAD_REQUEST
-        return response_error(
-            code="VALIDATION_ERROR",
-            message="Налоговая ставка должна быть от 0 до 100%",
-        )
+    tax_rate = current_user.tax_rate
+    if "tax_rate" in payload:
+        value = payload["tax_rate"]
+        try:
+            tax_rate = float(value) if not isinstance(value, bool) else -1
+        except (TypeError, ValueError, OverflowError):
+            tax_rate = -1
+        if not math.isfinite(tax_rate) or not 0 <= tax_rate <= 1:
+            response.status_code = status.HTTP_400_BAD_REQUEST
+            return response_error(
+                code="VALIDATION_ERROR",
+                message="Налоговая ставка должна быть от 0 до 100%",
+            )
 
     timezone_name = str(payload.get("timezone", current_user.timezone) or "").strip()
     try:

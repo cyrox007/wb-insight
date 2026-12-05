@@ -196,6 +196,12 @@ async def delete_role_association(
     return True
 
 
+def effective_tax_rate(saved_rate: float | None) -> float:
+    # Старые записи без значения сохраняют прежнюю ставку по умолчанию.
+    # Явные 0% являются настройкой, а не отсутствием настройки.
+    return 0.2 if saved_rate is None else float(saved_rate)
+
+
 async def get_user_tax_rate(session: AsyncSession, user_id: UUID) -> float:
     result = await session.execute(select(User.tax_rate).where(User.id == user_id))
-    return result.scalar_one_or_none() or 0.2
+    return effective_tax_rate(result.scalar_one_or_none())

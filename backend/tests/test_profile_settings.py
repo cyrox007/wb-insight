@@ -532,3 +532,80 @@ async def test_cancel_email_change_is_idempotent_without_pending(monkeypatch):
     assert result["status"] == "success"
     assert result["pending_email"] is None
     assert "Ожидающей смены email нет" in result["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rate", [0.0, 0.06, 0.08, 0.13, 0.21, 0.07375])
+async def test_profile_tax_rate_drives_profit_without_changing_sales(monkeypatch, rate):
+    import pandas as pd
+
+    from services.dashboard.unit_economy_metrics import UnitEconomyMetricsService
+    from services.user_service import get_user_tax_rate
+
+    user = make_user(uuid4())
+
+    class CalculationSession(FakeSession):
+        async def execute(self, query):
+            assert user.id in query.compile().params.values()
+            return SimpleNamespace(scalar_one_or_none=lambda: user.tax_rate)
+
+    async def get_owner(_session, user_id):
+        assert user_id == user.id
+        return user
+
+    monkeypatch.setattr(profile_handler, "get_user_by_uuid", get_owner)
+    session = CalculationSession()
+    response = Response()
+    result = await profile_handler.update_profile(
+        make_request(user.id, {"tax_rate": rate}), response, session,
+    )
+
+    assert result["user"]["tax_rate"] == pytest.approx(rate)
+    assert session.flush_count == 1
+    frame = pd.DataFrame([{
+        "nm_id": 101, "supplier_oper_name": "Продажа", "doc_type_name": "Продажа",
+        "quantity": 1, "retail_amount": 1000, "retail_price_with_disc_rub": 1100,
+        "ppvz_sales_commission": 100, "product_cost": 400,
+    }])
+    effective = await get_user_tax_rate(session, user.id)
+    metrics = UnitEconomyMetricsService(tax_rate=effective).calculate_all_metrics(frame).iloc[0]
+    assert metrics["sales_with_spp"] == 1000
+    assert metrics["sales_without_spp"] == 1100
+    assert metrics["tax"] == pytest.approx(1000 * rate)
+    assert metrics["profit"] == pytest.approx(600 - 1000 * rate)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rate", ["NaN", "Infinity", "", None, True, -0.01, 1.01])
+async def test_profile_rejects_invalid_tax_without_changing_saved_rate(monkeypatch, rate):
+    user = make_user(uuid4())
+
+    async def get_owner(_session, _user_id):
+        return user
+
+    monkeypatch.setattr(profile_handler, "get_user_by_uuid", get_owner)
+    response = Response()
+    session = FakeSession()
+    result = await profile_handler.update_profile(
+        make_request(user.id, {"tax_rate": rate}), response, session,
+    )
+    assert response.status_code == 400
+    assert result["error"]["code"] == "VALIDATION_ERROR"
+    assert user.tax_rate == 0.2
+    assert session.flush_count == 0
+
+
+@pytest.mark.asyncio
+async def test_profile_without_tax_preserves_legacy_setting(monkeypatch):
+    user = make_user(uuid4())
+    user.tax_rate = None
+
+    async def get_owner(_session, _user_id):
+        return user
+
+    monkeypatch.setattr(profile_handler, "get_user_by_uuid", get_owner)
+    result = await profile_handler.update_profile(
+        make_request(user.id, {"full_name": "Changed Seller"}), Response(), FakeSession(),
+    )
+    assert user.tax_rate is None
+    assert result["user"]["tax_rate"] == 0.2
