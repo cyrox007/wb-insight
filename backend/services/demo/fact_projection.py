@@ -194,6 +194,34 @@ def weekly_report_id(day: date) -> int:
     return WEEKLY_REPORT_ID_START + year * 100 + week
 
 
+def project_advertising_spend(fixture: dict) -> tuple[dict, ...]:
+    """Только расходы по исходной связи «кампания → SKU»; не данные атрибуции."""
+    products = {p["demo_nm_id"]: p for p in fixture["products"]}
+    campaigns = {}
+    campaign_ids = set()
+    for campaign in fixture["campaigns"]:
+        seed_id = 2_020_000_000 + int(campaign["campaign_id"].removeprefix("DEMO-ADS-"))
+        campaign_ids.add(seed_id)
+        for nm_id in campaign["product_ids"]:
+            if nm_id in campaigns:
+                raise ValueError("Товар демо-рекламы входит в несколько кампаний")
+            campaigns[nm_id] = (seed_id, campaign["name"])
+    if campaigns.keys() != products.keys() or len(campaign_ids) != 3:
+        raise ValueError("Неполная карта демо-рекламы")
+    rows = []
+    for daily in fixture["daily_product_metrics"]:
+        nm_id = daily["demo_nm_id"]
+        seed_id, name = campaigns[nm_id]
+        rows.append({
+            "campaign_id": seed_id, "nm_id": nm_id, "date": date.fromisoformat(daily["date"]),
+            "platform_type": 0, "currency": products[nm_id]["currency"],
+            "product_name": products[nm_id]["name"], "company": name, "amount": Decimal(daily["advertising_spend"]),
+            **dict.fromkeys(("views", "clicks", "ctr", "cpc", "added_to_cart", "orders", "canceled", "cr",
+                            "shks", "orders_amount", "avg_position")),
+        })
+    return tuple(rows)
+
+
 def project_weekly_summaries(fixture: dict) -> tuple[dict, ...]:
     """Утверждённые недельные суммы и реально покрытые даты, без нулей за неизвестное."""
     covered: dict[str, set[date]] = {}

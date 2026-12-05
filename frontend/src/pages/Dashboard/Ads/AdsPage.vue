@@ -58,6 +58,7 @@
             <div>
               <p class="eyebrow">Воронка рекламы</p>
               <h2>От показа до заказа</h2>
+              <small v-if="spendOnly">В демо доступны расходы, атрибуции заказов нет.</small>
             </div>
           </div>
 
@@ -102,11 +103,7 @@
         <BaseCarts
           :is-loading="isLoading"
           :chart-data="dynamicsChart"
-          :metrics="[
-            { key: 'views', name: 'Просмотры', color: '#4f86da', visible: true, type: 'number' },
-            { key: 'clicks', name: 'Клики', color: '#d49a2b', visible: true, type: 'number' },
-            { key: 'amount', name: 'Расходы, ₽', color: '#e26478', visible: true, type: 'rub' },
-          ]"
+          :metrics="dynamicsMetrics"
         />
       </section>
 
@@ -172,6 +169,14 @@ const errorMessage = ref('')
 const funnel = ref({})
 const conversions = ref({})
 const acquisitionCost = ref({})
+const spendOnly = ref(false)
+const dynamicsMetrics = computed(() => [
+  ...(spendOnly.value ? [] : [
+    { key: 'views', name: 'Просмотры', color: '#4f86da', visible: true, type: 'number' },
+    { key: 'clicks', name: 'Клики', color: '#d49a2b', visible: true, type: 'number' },
+  ]),
+  { key: 'amount', name: 'Расходы, ₽', color: '#e26478', visible: true, type: 'rub' },
+])
 const dynamicsChart = ref([])
 const articlesTable = ref([])
 
@@ -237,7 +242,7 @@ const summaryKpis = computed(() => [
 ])
 
 const formatNumber = (value, maximumFractionDigits = 2) =>
-  formatFiniteNumber(value, { maximumFractionDigits })
+  formatFiniteNumber(value, { maximumFractionDigits, fallback: '—' })
 
 const formatMetric = (value, type = 'number') => {
   if (value === null || value === undefined || Number.isNaN(Number(value))) return '—'
@@ -271,6 +276,7 @@ const loadData = async () => {
       return
     }
 
+    spendOnly.value = result.data?.spend_only === true
     funnel.value = result.data?.funnel || {}
     conversions.value = result.data?.conversions || {}
     acquisitionCost.value = result.data?.acquisition_cost || {}

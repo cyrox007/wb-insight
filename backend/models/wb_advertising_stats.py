@@ -41,18 +41,18 @@ class WbAdvertisingStats(Database.Base):
     product_name: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     company: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
 
-    views: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    clicks: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    views: Mapped[Optional[int]] = mapped_column(Integer, default=0, nullable=True)
+    clicks: Mapped[Optional[int]] = mapped_column(Integer, default=0, nullable=True)
     ctr: Mapped[float] = mapped_column(Numeric(10, 4), default=0, nullable=True)
     cpc: Mapped[float] = mapped_column(Numeric(10, 4), default=0, nullable=True)
     amount: Mapped[float] = mapped_column(Numeric(15, 2), default=0, nullable=False)
-    added_to_cart: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    orders: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    canceled: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    added_to_cart: Mapped[Optional[int]] = mapped_column(Integer, default=0, nullable=True)
+    orders: Mapped[Optional[int]] = mapped_column(Integer, default=0, nullable=True)
+    canceled: Mapped[Optional[int]] = mapped_column(Integer, default=0, nullable=True)
     cr: Mapped[float] = mapped_column(Numeric(10, 4), default=0, nullable=True)
-    shks: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    orders_amount: Mapped[float] = mapped_column(
-        Numeric(15, 2), default=0, nullable=False
+    shks: Mapped[Optional[int]] = mapped_column(Integer, default=0, nullable=True)
+    orders_amount: Mapped[Optional[float]] = mapped_column(
+        Numeric(15, 2), default=0, nullable=True
     )
     avg_position: Mapped[Optional[float]] = mapped_column(
         Numeric(10, 2), default=0, nullable=True

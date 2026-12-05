@@ -486,6 +486,8 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
     from models.manual_expense import ManualExpense
     from models.monthly_revenue_plan import MonthlyRevenuePlan
     from models.product_cost_price_model import ProductCostPrice
+    from handlers.dashboard import ads_handler
+    from models.wb_advertising_stats import WbAdvertisingStats
     from models.wb_finance_summary import WbFinanceReportSummary
     from models.wb_operational import WbOrder
     from models.wb_price import WbPriceChange, WbPriceCurrent
@@ -500,7 +502,7 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
     from services.dashboard.price_monitoring import get_price_monitoring
     from services.dashboard.monthly_plan_service import get_monthly_plan_summary
     from services.demo import fact_import
-    from services.demo.fact_projection import project_catalog, project_fixture, project_prices, project_stock_history, project_monthly_plans, project_seller_expenses, project_weekly_summaries
+    from services.demo.fact_projection import project_catalog, project_fixture, project_prices, project_stock_history, project_monthly_plans, project_seller_expenses, project_weekly_summaries, project_advertising_spend
     from services.manual_expense_service import get_manual_expense_totals, list_manual_expenses
     from services.demo_provisioning import SHOWCASE_EMAIL, SHOWCASE_FIXTURE_SHA256, load_ready_showcase
 
@@ -517,12 +519,13 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
     plans = project_monthly_plans(fixture)
     expenses = project_seller_expenses(fixture)
     weekly = project_weekly_summaries(fixture)
+    advertising = project_advertising_spend(fixture)
     window = datetime(2026, 10, 9, tzinfo=timezone.utc)
     old_at = datetime(2026, 8, 24, 21, tzinfo=timezone.utc)
     new_at = datetime(2026, 10, 7, 21, tzinfo=timezone.utc)
     result = {"orders": 6089, "sales": 5743, "reports": 1214,
               "products": 8, "cost_versions": 16, "current_costs": 8,
-              "current_prices": 8, "price_changes": 8, "stock_history": 720, "current_stock": 8, "monthly_plans": 4, "seller_expenses": 9, "weekly_summaries": 13}
+              "current_prices": 8, "price_changes": 8, "stock_history": 720, "current_stock": 8, "monthly_plans": 4, "seller_expenses": 9, "weekly_summaries": 13, "advertising_spend": 720}
     no_rows = dict.fromkeys(result, 0)
     live_user_id = uuid4()
     other_demo_id = uuid4()
@@ -541,6 +544,9 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
             live_token_id = live_token.id
             first = days[0].orders[0]
             session.add(WbOrder(**first, user_id=live_user_id, token_id=live_token_id))
+            session.add(WbAdvertisingStats(user_id=live_user_id, token_id=live_token_id,
+                campaign_id=advertising[0]["campaign_id"], nm_id=advertising[0]["nm_id"],
+                date=advertising[0]["date"], amount=Decimal("98.76"), views=19, orders_amount=Decimal("987.65")))
             first_report = next(r for day in days for r in day.reports)
             session.add(WbRealizationReport(**first_report, user_id=live_user_id, token_id=live_token_id,
                                             realization_report_id=407))
@@ -595,7 +601,7 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
                 raise RuntimeError("искусственный отказ после записи заказов")
             return await write_table(session, model, key, projected, user_id, token_id)
 
-        args = {"app_env": "test", "days": days, "catalog": catalog, "costs": costs, "prices": prices, "stock": stock, "plans": plans, "expenses": expenses, "weekly": weekly}
+        args = {"app_env": "test", "days": days, "catalog": catalog, "costs": costs, "prices": prices, "stock": stock, "plans": plans, "expenses": expenses, "weekly": weekly, "advertising": advertising}
         with monkeypatch.context() as inject:
             inject.setattr(fact_import, "_write_table", fail_after_orders)
             with pytest.raises(RuntimeError, match="искусственный отказ"):
@@ -704,6 +710,13 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
         async with AsyncSession(engine) as session:
             assert await session.scalar(select(User.id).where(User.email == SHOWCASE_EMAIL)) is None
             assert await session.scalar(select(func.count()).select_from(WbFinanceReportSummary)) == 0
+
+        bad_ad = advertising[0] | {"amount": Decimal("-0.01")}
+        with pytest.raises(ValueError, match="расходы демо-рекламы"):
+            await fact_import.import_test_facts(url, **(args | {"advertising": (bad_ad, *advertising[1:])}))
+        async with AsyncSession(engine) as session:
+            assert await session.scalar(select(User.id).where(User.email == SHOWCASE_EMAIL)) is None
+            assert await session.scalar(select(func.count()).select_from(WbAdvertisingStats)) == 1
 
         outcomes = await asyncio.gather(
             fact_import.import_test_facts(url, **args),
@@ -898,6 +911,51 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
                 session, live_user_id, start, end, DashboardAccountScope((live_token_id,)),
             )
             assert Decimal(str(other_total)) == Decimal("99.50")
+            demo_ads = (await session.execute(select(WbAdvertisingStats).where(
+                WbAdvertisingStats.token_id == demo_token_id
+            ))).scalars().all()
+            assert len(demo_ads) == 720 and all(
+                row.orders_amount is row.views is row.clicks is row.orders is None for row in demo_ads
+            )
+            assert {(r.campaign_id, r.nm_id, r.date): r.amount for r in demo_ads} == {
+                (r["campaign_id"], r["nm_id"], r["date"]): r["amount"] for r in advertising
+            }
+            assert sum(r.amount for r in demo_ads) == Decimal("213963.57")
+
+            from types import SimpleNamespace
+            async def stand_scope(session, user_id, token_id):
+                if user_id == installation.user_id:
+                    return DashboardAccountScope((demo_token_id,), synthetic_demo=True)
+                return DashboardAccountScope((live_token_id,))
+
+            with monkeypatch.context() as inject:
+                inject.setattr(ads_handler, "resolve_dashboard_scope", stand_scope)
+                demo_request = SimpleNamespace(state=SimpleNamespace(user={"sub": str(installation.user_id)}))
+                ads_demo = (await ads_handler.get_advertising_stats(demo_request, session, start, end, None))["data"]
+                assert ads_demo["spend_only"] and ads_demo["conversions"]["expenses"] == 213963.57
+                assert ads_demo["conversions"]["drr"] is ads_demo["funnel"]["ad_orders_amount"] is None
+                assert all(r["views"] is r["ad_orders_amount"] is None for r in ads_demo["articles_table"])
+                live_request = SimpleNamespace(state=SimpleNamespace(user={"sub": str(live_user_id)}))
+                ads_live = (await ads_handler.get_advertising_stats(live_request, session, start, end, None))["data"]
+                assert "spend_only" not in ads_live and ads_live["funnel"]["views"] == 19
+                assert ads_live["funnel"]["ad_orders_amount"] == 987.65 and ads_live["conversions"]["expenses"] == 98.76
+
+            # Проверка эталонной ставки только на стенде. Импорт рекламы профиль не меняет.
+            ads_probe = await session.begin_nested()
+            try:
+                owner = await session.get(User, installation.user_id)
+                owner.tax_rate = float(fixture["demo_seller"]["tax_rate"])
+                await session.flush()
+                with_ads = await calculate_financial_metrics_scoped(session, installation.user_id, start, end, expense_scope)
+                aggregate = with_ads.metrics.iloc[0]
+                assert Decimal(str(aggregate["advertising_cost"])) == Decimal("213963.57")
+                assert Decimal(str(aggregate["tax"])) == Decimal("755683.07")
+                assert Decimal(str(aggregate["profit"])) == Decimal("3452289.08")
+                await session.execute(delete(WbAdvertisingStats).where(WbAdvertisingStats.token_id == demo_token_id))
+                without_ads = await calculate_financial_metrics_scoped(session, installation.user_id, start, end, expense_scope)
+                assert Decimal(str(without_ads.metrics.iloc[0]["profit"])) - Decimal(str(aggregate["profit"])) == Decimal("213963.57")
+            finally:
+                await ads_probe.rollback()
             pnl = await calculate_financial_metrics_scoped(session, installation.user_id, start, end, expense_scope)
             assert pnl.profit_complete and pnl.metrics.iloc[0]["other_expenses"] == 56700
             assert (pnl.metrics.iloc[1:]["other_expenses"] == 0).all()
