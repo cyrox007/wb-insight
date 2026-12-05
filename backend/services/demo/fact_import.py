@@ -3,6 +3,7 @@
 import re
 from datetime import datetime, timedelta
 from decimal import Decimal
+from uuid import uuid5
 
 from sqlalchemy import func, insert, select
 from sqlalchemy.engine import URL
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 # The CLI does not import web routers; register the mapped User relations explicitly.
 from models import tariffs_model  # noqa: F401
 from models.demo_installation import DemoInstallation, DemoStockDaily
+from models.manual_expense import ManualExpense
 from models.monthly_revenue_plan import MonthlyRevenuePlan
 from models.product_cost_price_history import ProductCostPriceHistory
 from models.product_cost_price_model import ProductCostPrice
@@ -30,6 +32,7 @@ from services.demo_provisioning import (
 )
 
 
+from services.manual_expense_service import parse_expense_amount
 from services.wb_price_service import PRICE_FIELDS, normalize_price_goods, save_price_snapshot
 from services.wb_stock_service import save_stocks
 
@@ -282,10 +285,28 @@ async def _write_monthly_plans(
     return len(expected)
 
 
+async def _write_seller_expenses(
+    session: AsyncSession, installation: DemoInstallation, catalog: dict, rows: tuple[dict, ...],
+) -> int:
+    if len(rows) != 9:
+        raise ValueError("Неполный набор расходов демопродавца")
+    expected = {}
+    for position, row in enumerate(rows):
+        if (row["currency"] != "RUB" or not 1 <= len(row["category"]) <= 100
+                or not installation.period_from <= row["date"] <= installation.period_to
+                or (row["nm_id"] is not None and row["nm_id"] not in catalog)
+                or row["description"] is not None or parse_expense_amount(row["amount"]) != row["amount"]):
+            raise ValueError("Некорректный расход демопродавца")
+        # Порядок строк зафиксирован хэшем набора; ключ ограничен демо-кабинетом.
+        key = uuid5(installation.token_id, f"showcase-expense:{installation.fixture_sha256}:{position}")
+        expected[key] = row | {"id": key}
+    return await _write_table(session, ManualExpense, "id", expected, installation.user_id, installation.token_id)
+
+
 async def import_test_facts(
     url: URL, *, app_env: str, days: tuple[DayFacts, ...], catalog: dict, costs: tuple[dict, ...],
     prices: tuple[tuple[datetime, list[dict]], ...], stock: tuple[dict, ...],
-    plans: tuple[dict, ...],
+    plans: tuple[dict, ...], expenses: tuple[dict, ...],
 ) -> dict[str, int]:
     """Блокирует конкурирующий запуск, проверяет владельца и пишет всё либо ничего."""
     require_test_target(url, app_env)
@@ -323,6 +344,7 @@ async def import_test_facts(
             counts["stock_history"] = await _write_stock_history(session, installation, catalog, stock)
             counts["current_stock"] = await _write_current_stock(session, installation)
             counts["monthly_plans"] = await _write_monthly_plans(session, installation, plans)
+            counts["seller_expenses"] = await _write_seller_expenses(session, installation, catalog, expenses)
             return counts
     finally:
         await engine.dispose()
