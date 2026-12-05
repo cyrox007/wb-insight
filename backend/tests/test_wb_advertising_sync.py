@@ -148,6 +148,10 @@ async def test_promotion_permission_error_does_not_deactivate_wb_account(monkeyp
             status_code=403,
         )
 
+    async def accept_credential(*args):
+        return None
+
+    monkeypatch.setattr(job_processor, "sync_credential_rejection", accept_credential)
     monkeypatch.setattr(job_processor, "get_token_by_id", fake_get_token_by_id)
     monkeypatch.setattr(job_processor, "get_allowed_wb_tokens", fake_get_allowed_wb_tokens)
     monkeypatch.setattr(job_processor, "get_state", fake_get_state)

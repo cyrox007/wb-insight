@@ -70,6 +70,8 @@ async def function_sheduler(session: AsyncSession) -> int:
         for state in states:
             now = datetime.now(timezone.utc)
             user = state.user
+            if user.account_kind != "seller":
+                continue
             subscription = _current_subscription(user, now)
             if subscription is None or subscription.tariff is None:
                 continue

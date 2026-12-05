@@ -167,7 +167,7 @@ async def get_allowed_wb_tokens(
     valid_tokens = [
         token
         for token in tokens
-        if token.marketplace == Marketplace.WILDBERRIES and token.is_valid
+        if token.data_origin == "live" and token.marketplace == Marketplace.WILDBERRIES and token.is_valid
     ]
     valid_tokens.sort(
         key=lambda token: (
@@ -315,7 +315,7 @@ async def get_wb_account_quota(
     valid_tokens = [
         token
         for token in tokens
-        if token.marketplace == Marketplace.WILDBERRIES and token.is_valid
+        if token.data_origin == "live" and token.marketplace == Marketplace.WILDBERRIES and token.is_valid
     ]
     used = len(valid_tokens)
 

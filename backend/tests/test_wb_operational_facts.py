@@ -278,6 +278,11 @@ async def test_successful_operational_job_promotes_job_cursor_to_sync_state(monk
     async def fake_api(**kwargs):
         kwargs["job"].payload["dateFrom"] = "2026-09-14T10:30:00"
 
+    async def accept_credential(_session, actual_user, actual_token):
+        assert actual_user == user_id and actual_token == token_id
+        return None
+
+    monkeypatch.setattr(job_processor, "sync_credential_rejection", accept_credential)
     monkeypatch.setattr(job_processor, "get_token_by_id", fake_get_token_by_id)
     monkeypatch.setattr(job_processor, "get_allowed_wb_tokens", fake_allowed)
     monkeypatch.setattr(job_processor, "get_state", fake_state)

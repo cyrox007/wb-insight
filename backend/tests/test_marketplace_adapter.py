@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -33,8 +34,19 @@ async def test_generic_router_dispatches_by_token_marketplace(monkeypatch):
 
     adapter = FakeAdapter()
     session = object()
-    job = SimpleNamespace(entity="stocks")
-    token = SimpleNamespace(marketplace=Marketplace.WILDBERRIES)
+    user_id, token_id = uuid4(), uuid4()
+    job = SimpleNamespace(entity="stocks", user_id=user_id, token_id=token_id)
+    token = SimpleNamespace(
+        id=token_id, user_id=user_id, marketplace=Marketplace.WILDBERRIES,
+        data_origin="live", is_valid=True,
+    )
+
+    async def accept_credential(actual_session, actual_user, actual_token, *, marketplace):
+        assert actual_session is session and actual_user == user_id and actual_token == token_id
+        assert marketplace == Marketplace.WILDBERRIES
+        return None
+
+    monkeypatch.setattr(router, "sync_credential_rejection", accept_credential)
 
     def fake_get_marketplace_adapter(marketplace):
         assert marketplace == Marketplace.WILDBERRIES

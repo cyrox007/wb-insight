@@ -276,3 +276,137 @@ async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
         if Database._engine is not None:
             await Database._engine.dispose()
             Database._engine = Database._engine_loop = Database._async_session_maker = None
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.getenv("WB_TEST_DEMO_POSTGRES") != "1", reason="isolated migrated PostgreSQL required")
+async def test_demo_job_isolation_preserves_ordinary_seller_trial(monkeypatch):
+    from datetime import date, datetime, timedelta, timezone
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from sqlalchemy import func
+
+    from handlers.dashboard import biling_handler
+    from models.payments_model import PaymentProvider
+    from models.subscription_model import Subscription, SubscriptionStatus
+    from models.sync_job_model import SyncJob
+    from models.tariffs_model import TariffLimit, TariffPlan
+    from models.user_sync_state_model import UserSyncState
+    from services.demo_provisioning import provision_showcase
+    from services.mail_campaign_service import campaign_audience
+    from services.mail_service import queue_transactional_email
+    from services.payment_service import create_payment, is_payment_user_active
+    from services.sync_job_service import create_sync_job
+    from services.sync_onboarding_service import bootstrap_token_sync
+    from services.token_services import DEMO_SYNC_FORBIDDEN, SyncCredentialRejected
+    from sync import router
+    from tasks.processors import job_processor
+    from tasks.schedulers import create_state_scheduler, state_scheduler
+
+    url = make_url(config.database_url(async_mode=True))
+    assert url.host == "127.0.0.1" and url.database.endswith("_test"), "disposable database required"
+    engine = create_async_engine(url)
+    try:
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            async with AsyncSession(bind=connection, expire_on_commit=False, join_transaction_mode="create_savepoint") as session:
+                now = datetime.now(timezone.utc)
+                demo = await provision_showcase(
+                    session, fixture_version="test-only", fixture_sha256="c" * 64,
+                    period_from=date(2026, 1, 1), period_to=date(2026, 1, 2),
+                )
+                demo_account = await session.get(User, demo.user_id)
+                demo_token = await session.get(APIToken, demo.token_id)
+                seller = User(email=f"{uuid4()}@example.invalid", phone="00000000401",
+                    hashed_password="synthetic", full_name="Seller fixture", entity_type="individual", is_active=True)
+                tariff = TariffPlan(code="test-trial-250", name="Trial fixture", description="Synthetic")
+                session.add_all([seller, tariff])
+                await session.flush()
+                seller_token = APIToken(user_id=seller.id, marketplace=Marketplace.WILDBERRIES,
+                    data_origin="live", encrypted_token="synthetic-stand-placeholder",
+                    expires_at=now + timedelta(days=6))
+                session.add_all([
+                    seller_token,
+                    TariffLimit(tariff_id=tariff.id, limit_type="wb_accounts", limit_value=1),
+                    TariffLimit(tariff_id=tariff.id, limit_type="sync_frequency_hours", limit_value=1),
+                ])
+                for account in [seller, demo_account]:
+                    session.add(Subscription(user_id=account.id, tariff_id=tariff.id,
+                        status=SubscriptionStatus.DEMO, current_period_start=now - timedelta(days=1),
+                        current_period_end=now + timedelta(days=6)))
+                await session.flush()
+
+                assert await bootstrap_token_sync(session, demo.user_id, demo.token_id) == (0, 0)
+                assert not await create_sync_job(session, seller.id, demo.token_id, "orders")
+                assert not await create_sync_job(session, demo.user_id, seller_token.id, "orders")
+
+                async def get_session():
+                    # Run the actual bootstrap with the disposable transaction.
+                    return AsyncSession(bind=connection, expire_on_commit=False, join_transaction_mode="create_savepoint")
+
+                await session.commit()
+                monkeypatch.setattr(create_state_scheduler, "get_session", get_session)
+                await create_state_scheduler.ensure_states_exist()
+                assert await state_scheduler.function_sheduler(session) > 0
+
+                async def count(model, owner):
+                    return await session.scalar(select(func.count()).select_from(model).where(model.user_id == owner))
+
+                assert await count(UserSyncState, demo.user_id) == await count(SyncJob, demo.user_id) == 0
+                assert await count(UserSyncState, seller.id) > 0
+                assert await count(SyncJob, seller.id) > 0
+
+                calls = []
+
+                class AdapterSpy:
+                    async def sync_entity(self, _session, job, token):
+                        assert job.user_id == seller.id and token.id == seller_token.id
+                        calls.append("ordinary_seller")
+
+                monkeypatch.setattr(router, "get_marketplace_adapter", lambda *_: AdapterSpy())
+                legacy = SyncJob(user_id=demo.user_id, token_id=demo.token_id, entity="sales",
+                    payload={}, available_at=now - timedelta(minutes=10))
+                stale = SyncJob(user_id=demo.user_id, token_id=demo.token_id, entity="orders",
+                    status="processing", payload={}, attempt_count=1,
+                    lease_expires_at=now - timedelta(minutes=10))
+                session.add_all([legacy, stale])
+                await session.flush()
+                with pytest.raises(SyncCredentialRejected, match=DEMO_SYNC_FORBIDDEN):
+                    await router.call_marketplace_api(session, legacy, demo_token)
+                with pytest.raises(SyncCredentialRejected, match=DEMO_SYNC_FORBIDDEN):
+                    await job_processor.process_job(session, legacy)
+                assert calls == []
+
+                await session.commit()
+                await job_processor.worker_loop(session, limit=1)
+                assert calls == ["ordinary_seller"]
+                assert legacy.status == stale.status == "failed"
+                assert legacy.error == stale.error == DEMO_SYNC_FORBIDDEN
+                assert legacy.attempt_count == 0 and stale.attempt_count == 1
+                assert await count(UserSyncState, demo.user_id) == 0
+
+                audience = await campaign_audience(session, {"verified_only": False})
+                assert demo.user_id not in {account.id for account in audience}
+                with pytest.raises(ValueError, match="не получает почту"):
+                    await queue_transactional_email(session, user=demo_account, template_code="verify_email")
+                def unexpected_provider(*args, **kwargs):
+                    pytest.fail("demo owner must not reach Sber adapter")
+
+                monkeypatch.setattr(biling_handler, "_sber_client", unexpected_provider)
+                stored_payment = SimpleNamespace(
+                    provider=PaymentProvider.SBER, user_id=demo.user_id,
+                    external_payment_id="synthetic-stand-order", mode="test",
+                )
+                with pytest.raises(ValueError, match="Платежи недоступны"):
+                    await biling_handler._confirm_sber_payment(session, stored_payment, event_type="fixture")
+                with pytest.raises(ValueError, match="Платежи недоступны"):
+                    await create_payment(
+                        session, user_id=demo.user_id, tariff_id=tariff.id,
+                        amount=Decimal("1"), provider=PaymentProvider.FAKE,
+                    )
+                assert not await is_payment_user_active(session, demo.user_id)
+                assert await is_payment_user_active(session, seller.id)
+            await transaction.rollback()
+    finally:
+        await engine.dispose()

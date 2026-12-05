@@ -20,6 +20,7 @@ def disable_operation_trace(monkeypatch):
         return None
 
     monkeypatch.setattr(job_processor, "_trace_job_event", noop_trace)
+    monkeypatch.setattr(job_processor, "sync_credential_rejection", noop_trace)
 
 
 def test_active_sync_job_uniqueness_is_account_scoped():
@@ -228,7 +229,7 @@ async def test_scheduler_creates_token_scoped_job_from_last_success(monkeypatch)
         current_period_end=now + timedelta(days=10),
         tariff=tariff,
     )
-    user = SimpleNamespace(id=user_id, subscriptions=[subscription])
+    user = SimpleNamespace(id=user_id, subscriptions=[subscription], account_kind="seller")
     state = SimpleNamespace(
         id=uuid4(),
         user=user,

@@ -30,7 +30,12 @@ from services.sync_job_service import (
     recover_stale_jobs,
     retry_job,
 )
-from services.token_services import get_token_by_id
+from services.token_services import (
+    DEMO_SYNC_FORBIDDEN,
+    SyncCredentialRejected,
+    get_token_by_id,
+    sync_credential_rejection,
+)
 from services.user_sync_state_service import get_state
 from settings import config
 from sync.router import call_wb_api
@@ -193,6 +198,11 @@ async def worker_loop(session: AsyncSession, limit: int = 10) -> int:
 
 async def process_job(session: AsyncSession, job: SyncJob) -> None:
     """Обрабатывает ровно тот кабинет маркетплейса, который записан в задаче."""
+    rejection = await sync_credential_rejection(session, job.user_id, job.token_id)
+    if rejection == DEMO_SYNC_FORBIDDEN:
+        raise SyncCredentialRejected(rejection)
+    if rejection is not None:
+        raise PermanentSyncJobError("Кабинет синхронизации не найден или недоступен")
     token = await get_token_by_id(session, job.token_id)
     if token is None or token.user_id != job.user_id:
         raise PermanentSyncJobError("Кабинет синхронизации не найден")
@@ -271,6 +281,9 @@ async def _record_failure(
 ) -> None:
     now = datetime.now(timezone.utc)
     error_text = str(exc)[:1000] or type(exc).__name__
+    if isinstance(exc, SyncCredentialRejected) and exc.code == DEMO_SYNC_FORBIDDEN:
+        await fail_job(session, job, DEMO_SYNC_FORBIDDEN, now=now)
+        return
 
     try:
         state = await get_state(

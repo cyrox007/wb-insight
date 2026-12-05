@@ -93,6 +93,13 @@ async def _trace_payment_created(
     )
 
 
+async def payment_owner_is_seller(session: AsyncSession, user_id: UUID) -> bool:
+    result = await session.execute(
+        select(User.id).where(User.id == user_id, User.account_kind == "seller")
+    )
+    return result.scalar_one_or_none() is not None
+
+
 async def create_payment(
     session: AsyncSession,
     *,
@@ -102,6 +109,8 @@ async def create_payment(
     provider: PaymentProvider,
     idempotency_key: str | None = None,
 ) -> Payment:
+    if not await payment_owner_is_seller(session, user_id):
+        raise ValueError("Платежи недоступны для демонстрационной учётной записи.")
     payment = Payment(
         user_id=user_id,
         tariff_id=tariff_id,
@@ -130,6 +139,8 @@ async def create_or_get_payment(
     provider: PaymentProvider,
     idempotency_key: str,
 ) -> tuple[Payment, bool]:
+    if not await payment_owner_is_seller(session, user_id):
+        raise ValueError("Платежи недоступны для демонстрационной учётной записи.")
     existing = await get_payment_by_idempotency_key(
         session,
         user_id=user_id,
@@ -201,7 +212,8 @@ async def get_payment_by_external_id(
     external_payment_id: str,
 ) -> Optional[Payment]:
     result = await session.execute(
-        select(Payment).where(
+        select(Payment).join(User, User.id == Payment.user_id).where(
+            User.account_kind == "seller",
             Payment.provider == provider,
             Payment.external_payment_id == external_payment_id,
         )
@@ -233,7 +245,7 @@ async def is_payment_user_active(
     """Блокирует состояние аккаунта на время решения об активации подписки."""
     result = await session.execute(
         select(User.is_active)
-        .where(User.id == user_id)
+        .where(User.id == user_id, User.account_kind == "seller")
         .with_for_update()
     )
     return bool(result.scalar_one_or_none())
@@ -454,6 +466,8 @@ async def fake_pay(session: AsyncSession, payment_id: UUID) -> Payment:
         raise ValueError("Платёж не найден")
     if payment.provider != PaymentProvider.FAKE:
         raise ValueError("Этот платёж нельзя подтвердить fake-провайдером")
+    if not await payment_owner_is_seller(session, payment.user_id):
+        raise ValueError("Платежи недоступны для демонстрационной учётной записи.")
     payment = await mark_payment_succeeded(
         session,
         payment,

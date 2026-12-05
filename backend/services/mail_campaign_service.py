@@ -24,6 +24,7 @@ class CampaignStateConflict(RuntimeError):
 
 def apply_segment(query, segment: dict):
     """Apply the supported campaign audience contract to a User query."""
+    query = query.where(User.account_kind == "seller")
     verified_only = segment.get("verified_only", True) is not False
     if verified_only:
         query = query.where(User.email_verified_at.is_not(None))

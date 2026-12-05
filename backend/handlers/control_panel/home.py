@@ -140,7 +140,9 @@ async def _attention_summary(
             db_session,
             select(func.count())
             .select_from(Payment)
+            .join(User, User.id == Payment.user_id)
             .where(
+                User.account_kind == "seller",
                 Payment.status == PaymentStatus.FAILED,
                 Payment.updated_at >= payment_cutoff,
             ),
@@ -149,7 +151,9 @@ async def _attention_summary(
             db_session,
             select(func.count())
             .select_from(Payment)
+            .join(User, User.id == Payment.user_id)
             .where(
+                User.account_kind == "seller",
                 Payment.status == PaymentStatus.PENDING,
                 Payment.created_at <= payment_cutoff,
             ),
