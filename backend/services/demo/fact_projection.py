@@ -76,6 +76,14 @@ def project_stock_history(fixture: dict) -> tuple[dict, ...]:
     )
 
 
+def project_monthly_plans(fixture: dict) -> tuple[dict, ...]:
+    """Денежные цели по месяцам без расчётных планов заказов или прибыли."""
+    return tuple(
+        {"month": date.fromisoformat(row["month"] + "-01"), "revenue_target": Decimal(row["revenue_target"])}
+        for row in fixture["monthly_plans"]
+    )
+
+
 def split_cents(amount: Decimal, count: int) -> tuple[Decimal, ...]:
     """Распределить точную сумму; остаток раздаётся первым позициям."""
     if not amount.is_finite() or amount != amount.quantize(CENT) or count < 0:

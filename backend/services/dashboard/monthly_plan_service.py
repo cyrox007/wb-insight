@@ -131,7 +131,9 @@ async def upsert_monthly_revenue_plan(
     token_id: UUID,
     month: date,
     revenue_target: Decimal,
+    commit: bool = True,
 ) -> None:
+    """Write the regular plan; an offline transaction can own the commit."""
     month = normalize_month(month)
     now = datetime.now(timezone.utc)
     stmt = insert(MonthlyRevenuePlan).values(
@@ -150,7 +152,8 @@ async def upsert_monthly_revenue_plan(
         },
     )
     await session.execute(stmt)
-    await session.commit()
+    if commit:
+        await session.commit()
 
 
 async def delete_monthly_revenue_plan(
