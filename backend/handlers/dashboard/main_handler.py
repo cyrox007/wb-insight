@@ -14,6 +14,7 @@ from services.dashboard.account_scope import (
     DashboardAccountScope,
     DashboardAccountUnavailableError,
     resolve_dashboard_request_scope,
+    resolve_dashboard_scope,
 )
 from services.dashboard.finance_metrics import (
     get_abc_analysis,
@@ -274,13 +275,16 @@ async def _calculate_stats(
 
 
 async def _resolve_scope_or_error(
-    request: Request,
     session: AsyncSession,
     user_id: UUID,
     token_id: UUID | None,
+    *,
+    request: Request | None = None,
 ):
     try:
-        return await resolve_dashboard_request_scope(request, session, user_id, token_id), None
+        if request is not None:
+            return await resolve_dashboard_request_scope(request, session, user_id, token_id), None
+        return await resolve_dashboard_scope(session, user_id, token_id), None
     except DashboardAccountUnavailableError as exc:
         return None, response_error(code="ACCOUNT_NOT_AVAILABLE", message=str(exc))
 
@@ -320,7 +324,8 @@ async def dashboard(
         return response_error(message="Некорректный период", code="INVALID_PERIOD")
 
     user_id = UUID(str(request.state.user["sub"]))
-    scope, scope_error = await _resolve_scope_or_error(request, db_session, user_id, token_id)
+    scope_options = {"request": request} if installation is not None else {}
+    scope, scope_error = await _resolve_scope_or_error(db_session, user_id, token_id, **scope_options)
     if scope_error is not None:
         return scope_error
 
@@ -425,7 +430,7 @@ async def dashboard_sync_status(
     token_id: Optional[UUID] = None,
 ):
     user_id = UUID(str(request.state.user["sub"]))
-    scope, scope_error = await _resolve_scope_or_error(request, db_session, user_id, token_id)
+    scope, scope_error = await _resolve_scope_or_error(db_session, user_id, token_id)
     if scope_error is not None:
         return scope_error
     if not scope.token_ids:
@@ -462,7 +467,7 @@ async def set_monthly_plan(
     token_id: Optional[UUID] = None,
 ):
     user_id = UUID(str(request.state.user["sub"]))
-    scope, scope_error = await _resolve_scope_or_error(request, db_session, user_id, token_id)
+    scope, scope_error = await _resolve_scope_or_error(db_session, user_id, token_id)
     if scope_error is not None:
         return scope_error
     if scope.selected_token_id is None:
@@ -502,7 +507,7 @@ async def remove_monthly_plan(
     month: Optional[date] = None,
 ):
     user_id = UUID(str(request.state.user["sub"]))
-    scope, scope_error = await _resolve_scope_or_error(request, db_session, user_id, token_id)
+    scope, scope_error = await _resolve_scope_or_error(db_session, user_id, token_id)
     if scope_error is not None:
         return scope_error
     if scope.selected_token_id is None:
@@ -537,7 +542,8 @@ async def dashboard_charts(
         return response_error(message="Некорректный период", code="INVALID_PERIOD")
 
     user_id = UUID(str(request.state.user["sub"]))
-    scope, scope_error = await _resolve_scope_or_error(request, db_session, user_id, token_id)
+    scope_options = {"request": request} if installation is not None else {}
+    scope, scope_error = await _resolve_scope_or_error(db_session, user_id, token_id, **scope_options)
     if scope_error is not None:
         return scope_error
     if not scope.token_ids:

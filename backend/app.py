@@ -109,7 +109,7 @@ def _register_routers(app: FastAPI) -> None:
 
 
 async def _handle_unexpected_exception(request: Request, exc: Exception) -> JSONResponse:
-    if getattr(request.state, "demo_request", False):
+    if getattr(getattr(request, "state", None), "demo_request", False):
         return JSONResponse(
             status_code=503,
             headers={"Cache-Control": "no-store"},
