@@ -8,6 +8,7 @@ from fastapi.staticfiles import StaticFiles
 import models
 from core.audit import AuditMiddleware
 from core.auth_security import PublicAuthSecurityMiddleware
+from core.demo_access import DemoAccessMiddleware, router as demo_router
 from core.http_metrics import HTTPMetricsMiddleware
 from core.logger import setup_logger
 from core.operation_trace import OperationTraceMiddleware
@@ -75,6 +76,7 @@ def _register_routers(app: FastAPI) -> None:
         health_router,
         legal_router,
         auth_router,
+        demo_router,
         account_auth_router,
         email_verification_router,
         account_router,
@@ -107,6 +109,12 @@ def _register_routers(app: FastAPI) -> None:
 
 
 async def _handle_unexpected_exception(request: Request, exc: Exception) -> JSONResponse:
+    if getattr(request.state, "demo_request", False):
+        return JSONResponse(
+            status_code=503,
+            headers={"Cache-Control": "no-store"},
+            content=response_error(code="DEMO_UNAVAILABLE", message="Демонстрация пока недоступна."),
+        )
     logger.error(
         "Необработанная ошибка HTTP-запроса %s %s",
         request.method,
@@ -135,6 +143,7 @@ def create_app() -> FastAPI:
     app.add_middleware(AuditMiddleware)
     _setup_cors(app)
     app.add_middleware(OperationTraceMiddleware)
+    app.add_middleware(DemoAccessMiddleware)
     _setup_static_files(app)
     _register_routers(app)
     return app

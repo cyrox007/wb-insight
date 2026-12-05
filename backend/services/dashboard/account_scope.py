@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from uuid import UUID
 
+from fastapi import HTTPException, Request
 from sqlalchemy import false, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -112,7 +113,35 @@ async def resolve_confirmed_demo_scope(
             DemoInstallation.state == "ready",
         )
     )
-    demo_token_id = result.scalar_one_or_none()
-    if demo_token_id is None or (token_id is not None and token_id != demo_token_id):
+    return _checked_demo_scope(result.scalar_one_or_none(), token_id)
+
+
+def _checked_demo_scope(
+    demo_token_id: UUID | None, requested_token_id: UUID | None,
+) -> DashboardAccountScope:
+    if demo_token_id is None or (requested_token_id is not None and requested_token_id != demo_token_id):
         raise DashboardAccountUnavailableError("Демонстрационный кабинет недоступен")
-    return DashboardAccountScope(token_ids=(demo_token_id,), selected_token_id=token_id)
+    return DashboardAccountScope(
+        token_ids=(demo_token_id,),
+        selected_token_id=requested_token_id,
+    )
+
+async def resolve_dashboard_request_scope(
+    request: Request,
+    session: AsyncSession,
+    user_id: UUID,
+    token_id: UUID | None,
+) -> DashboardAccountScope:
+    """Решение об источнике demo принимает сервер, а не параметры клиента."""
+    installation = getattr(request.state, "demo_installation", None)
+    if installation is None:
+        return await resolve_dashboard_scope(session, user_id, token_id)
+
+    try:
+        confirmed = installation.token_id if user_id == installation.user_id else None
+        return _checked_demo_scope(confirmed, token_id or confirmed)
+    except DashboardAccountUnavailableError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "ACCOUNT_NOT_AVAILABLE", "message": "Кабинет недоступен."},
+        ) from exc

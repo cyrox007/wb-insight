@@ -4,12 +4,14 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.demo_access import with_demo_metadata
 from core.dependencies import get_db_session
 from core.middleware import auth_middle
 from models.manual_expense import ManualExpense
 from services.dashboard.account_scope import (
     DashboardAccountUnavailableError,
     resolve_dashboard_scope,
+    resolve_dashboard_request_scope,
 )
 from services.manual_expense_service import (
     get_manual_expense,
@@ -57,6 +59,7 @@ async def _specific_scope(
         raise ValueError(str(exc)) from exc
 
 
+@router.head("/", dependencies=[Depends(auth_middle)], include_in_schema=False)
 @router.get("/", dependencies=[Depends(auth_middle)])
 async def get_expenses(
     request: Request,
@@ -65,14 +68,15 @@ async def get_expenses(
     end_date: date | None = None,
     token_id: UUID | None = None,
 ):
-    end_date = end_date or date.today()
-    start_date = start_date or (end_date - timedelta(days=29))
+    installation = getattr(request.state, "demo_installation", None)
+    end_date = end_date or (installation.period_to if installation else date.today())
+    start_date = start_date or (installation.period_from if installation else end_date - timedelta(days=29))
     if end_date < start_date:
         return response_error(message="Некорректный период", code="INVALID_PERIOD")
 
     user_id = UUID(str(request.state.user["sub"]))
     try:
-        scope = await resolve_dashboard_scope(db_session, user_id, token_id)
+        scope = await resolve_dashboard_request_scope(request, db_session, user_id, token_id)
     except DashboardAccountUnavailableError as exc:
         return response_error(message=str(exc), code="ACCOUNT_NOT_AVAILABLE")
 
@@ -83,14 +87,14 @@ async def get_expenses(
         end_date,
         scope,
     )
-    return response_success(
+    return with_demo_metadata(request, response_success(
         data={
             "items": [_serialize(item) for item in items],
             "total": len(items),
             "start_date": start_date.isoformat(),
             "end_date": end_date.isoformat(),
         }
-    )
+    ))
 
 
 @router.post("/", dependencies=[Depends(auth_middle)])

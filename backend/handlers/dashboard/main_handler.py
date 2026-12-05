@@ -6,13 +6,14 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.demo_access import with_demo_metadata
 from core.dependencies import get_db_session
 from core.logger import setup_logger
 from core.middleware import auth_middle
 from services.dashboard.account_scope import (
     DashboardAccountScope,
     DashboardAccountUnavailableError,
-    resolve_dashboard_scope,
+    resolve_dashboard_request_scope,
 )
 from services.dashboard.finance_metrics import (
     get_abc_analysis,
@@ -273,12 +274,13 @@ async def _calculate_stats(
 
 
 async def _resolve_scope_or_error(
+    request: Request,
     session: AsyncSession,
     user_id: UUID,
     token_id: UUID | None,
 ):
     try:
-        return await resolve_dashboard_scope(session, user_id, token_id), None
+        return await resolve_dashboard_request_scope(request, session, user_id, token_id), None
     except DashboardAccountUnavailableError as exc:
         return None, response_error(code="ACCOUNT_NOT_AVAILABLE", message=str(exc))
 
@@ -302,6 +304,7 @@ def _parse_revenue_target(raw_value: object) -> Decimal:
     return value.quantize(Decimal("0.01"))
 
 
+@router.head("/", dependencies=[Depends(auth_middle)], include_in_schema=False)
 @router.get("/", dependencies=[Depends(auth_middle)])
 async def dashboard(
     request: Request,
@@ -310,15 +313,27 @@ async def dashboard(
     end_date: Optional[date] = None,
     token_id: Optional[UUID] = None,
 ):
-    end_date = end_date or datetime.now(timezone.utc).date()
-    start_date = start_date or end_date - timedelta(days=29)
+    installation = getattr(request.state, "demo_installation", None)
+    end_date = end_date or (installation.period_to if installation else datetime.now(timezone.utc).date())
+    start_date = start_date or (installation.period_from if installation else end_date - timedelta(days=29))
     if end_date < start_date:
         return response_error(message="Некорректный период", code="INVALID_PERIOD")
 
     user_id = UUID(str(request.state.user["sub"]))
-    scope, scope_error = await _resolve_scope_or_error(db_session, user_id, token_id)
+    scope, scope_error = await _resolve_scope_or_error(request, db_session, user_id, token_id)
     if scope_error is not None:
         return scope_error
+
+    if installation is not None:
+        stats_data = await _calculate_stats(
+            db_session, user_id, start_date, end_date, scope, today=installation.period_to,
+        )
+        return with_demo_metadata(request, response_success(
+            is_synced=True, is_syncing=False, initial_sync=False, message="",
+            stats=stats_data["stats"], baseStats=stats_data["base_stats"],
+            chartData=[], abcAnalysis=[], warehouseData=[], sizeChart=[], categoryData=[],
+            sync_status=None, partial=True, selected_token_id=str(scope.selected_token_id),
+        ))
 
     states = await get_user_sync_states(session=db_session, user_id=user_id)
     scoped_states = [state for state in states if scope.contains(state.token_id)]
@@ -410,7 +425,7 @@ async def dashboard_sync_status(
     token_id: Optional[UUID] = None,
 ):
     user_id = UUID(str(request.state.user["sub"]))
-    scope, scope_error = await _resolve_scope_or_error(db_session, user_id, token_id)
+    scope, scope_error = await _resolve_scope_or_error(request, db_session, user_id, token_id)
     if scope_error is not None:
         return scope_error
     if not scope.token_ids:
@@ -447,7 +462,7 @@ async def set_monthly_plan(
     token_id: Optional[UUID] = None,
 ):
     user_id = UUID(str(request.state.user["sub"]))
-    scope, scope_error = await _resolve_scope_or_error(db_session, user_id, token_id)
+    scope, scope_error = await _resolve_scope_or_error(request, db_session, user_id, token_id)
     if scope_error is not None:
         return scope_error
     if scope.selected_token_id is None:
@@ -487,7 +502,7 @@ async def remove_monthly_plan(
     month: Optional[date] = None,
 ):
     user_id = UUID(str(request.state.user["sub"]))
-    scope, scope_error = await _resolve_scope_or_error(db_session, user_id, token_id)
+    scope, scope_error = await _resolve_scope_or_error(request, db_session, user_id, token_id)
     if scope_error is not None:
         return scope_error
     if scope.selected_token_id is None:
@@ -506,6 +521,7 @@ async def remove_monthly_plan(
     return response_success(deleted=bool(deleted), month=target_month.isoformat())
 
 
+@router.head("/charts", dependencies=[Depends(auth_middle)], include_in_schema=False)
 @router.get("/charts", dependencies=[Depends(auth_middle)])
 async def dashboard_charts(
     request: Request,
@@ -514,13 +530,14 @@ async def dashboard_charts(
     end_date: Optional[date] = None,
     token_id: Optional[UUID] = None,
 ):
-    end_date = end_date or datetime.now(timezone.utc).date()
-    start_date = start_date or end_date - timedelta(days=29)
+    installation = getattr(request.state, "demo_installation", None)
+    end_date = end_date or (installation.period_to if installation else datetime.now(timezone.utc).date())
+    start_date = start_date or (installation.period_from if installation else end_date - timedelta(days=29))
     if end_date < start_date:
         return response_error(message="Некорректный период", code="INVALID_PERIOD")
 
     user_id = UUID(str(request.state.user["sub"]))
-    scope, scope_error = await _resolve_scope_or_error(db_session, user_id, token_id)
+    scope, scope_error = await _resolve_scope_or_error(request, db_session, user_id, token_id)
     if scope_error is not None:
         return scope_error
     if not scope.token_ids:
@@ -543,7 +560,7 @@ async def dashboard_charts(
         db_session, user_id, start_date, end_date, scope
     )
 
-    return response_success(
+    return with_demo_metadata(request, response_success(
         chartData=chart_data,
         warehouseData=warehouse_data,
         abcAnalysis=abc_analysis,
@@ -552,4 +569,4 @@ async def dashboard_charts(
         selected_token_id=(
             str(scope.selected_token_id) if scope.selected_token_id else None
         ),
-    )
+    ))

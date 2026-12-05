@@ -2,6 +2,7 @@
 import re
 from datetime import date
 from secrets import token_urlsafe
+from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -65,3 +66,41 @@ async def provision_showcase(
         session.add(installation)
         await session.flush()
         return installation
+
+# Канонический набор DATA-01 из плана #244. Импортёр #251 выставляет ready
+# только после сверки фактов; маршруты чтения не запускают и не чинят импорт.
+SHOWCASE_FIXTURE_VERSION = "1.0"
+SHOWCASE_FIXTURE_SHA256 = "16e4a5464fccc13704431c511d579deef614fddee2ab6fc9c55f4bd8228a5958"
+SHOWCASE_FIXTURE_PERIOD = (date(2026, 8, 25), date(2026, 11, 22))
+
+
+async def load_ready_showcase(
+    session: AsyncSession, *, user_id: UUID | None = None,
+) -> DemoInstallation | None:
+    """Находит только готовую, сверенную синтетическую витрину."""
+    query = (
+        select(DemoInstallation)
+        .join(User, User.id == DemoInstallation.user_id)
+        .join(APIToken, APIToken.id == DemoInstallation.token_id)
+        .where(
+            User.email == SHOWCASE_EMAIL,
+            User.phone == SHOWCASE_PHONE,
+            User.account_kind == "showcase_demo",
+            User.is_active.is_(False),
+            User.is_staff.is_(False),
+            APIToken.user_id == User.id,
+            APIToken.marketplace == Marketplace.WILDBERRIES,
+            APIToken.data_origin == "synthetic_demo",
+            APIToken.is_active.is_(False),
+            APIToken.is_revoked.is_(True),
+            APIToken.encrypted_token.is_(None),
+            DemoInstallation.state == "ready",
+            DemoInstallation.fixture_version == SHOWCASE_FIXTURE_VERSION,
+            DemoInstallation.fixture_sha256 == SHOWCASE_FIXTURE_SHA256,
+            DemoInstallation.period_from == SHOWCASE_FIXTURE_PERIOD[0],
+            DemoInstallation.period_to == SHOWCASE_FIXTURE_PERIOD[1],
+        )
+    )
+    if user_id is not None:
+        query = query.where(User.id == user_id)
+    return await session.scalar(query)

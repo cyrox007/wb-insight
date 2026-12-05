@@ -74,6 +74,8 @@ class HTTPMetricsMiddleware(BaseHTTPMiddleware):
     """Record minute-bucket request and 5xx counters in shared Redis."""
 
     async def dispatch(self, request: Request, call_next) -> Response:
+        if getattr(request.state, "demo_request", False):
+            return await call_next(request)
         try:
             response = await call_next(request)
         except Exception:

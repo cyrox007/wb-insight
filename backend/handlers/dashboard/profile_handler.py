@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.access_control import permissions_for_roles
+from core.demo_access import with_demo_metadata
 from core.dependencies import get_db_session
 from core.lifecycle_config import lifecycle_config
 from core.middleware import auth_middle
@@ -118,12 +119,25 @@ def _public_user(user) -> dict:
     }
 
 
+@router.head("/", dependencies=[Depends(auth_middle)], include_in_schema=False)
 @router.get("/", dependencies=[Depends(auth_middle)])
 async def get_profile(
     request: Request,
     response: Response,
     db_session: AsyncSession = Depends(get_db_session),
 ):
+    installation = getattr(request.state, "demo_installation", None)
+    if installation is not None:
+        return with_demo_metadata(request, response_success(
+            tokens=[{
+                "id": str(installation.token_id),
+                "label": "Демонстрационные данные",
+                "dashboard_available": True,
+            }],
+            user={"id": str(installation.user_id), "full_name": "Демо WB Insight",
+                  "roles": [], "permissions": []},
+            subscription=None,
+        ))
     user_id = _current_user_id(request)
     current_user = await get_user_by_uuid(db_session, user_id)
     if current_user is None:

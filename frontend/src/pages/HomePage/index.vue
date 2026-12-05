@@ -1,4 +1,51 @@
 <script setup>
+import { computed, onBeforeUnmount, ref } from 'vue'
+import { useDemoStore } from '@/stores/demo'
+
+const demo = useDemoStore()
+const demoBusy = ref(false)
+const demoError = ref('')
+const demoOverview = ref(null)
+const demoOpened = ref(false)
+let expiryTimer
+let mounted = true
+const demoAmount = computed(() => {
+  const value = demoOverview.value?.stats?.revenue?.value
+  if (!Number.isFinite(value)) return null
+  return new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB' }).format(value)
+})
+
+async function openDemo() {
+  if (demoBusy.value) return
+  demoBusy.value = true
+  demoError.value = ''
+  demoOverview.value = null
+  clearTimeout(expiryTimer)
+  try {
+    const meta = await demo.start()
+    if (!meta || !mounted) return
+    demoOpened.value = true
+    expiryTimer = setTimeout(() => {
+      demo.end()
+      demoOverview.value = null
+      demoError.value = 'Демонстрационная сессия истекла.'
+    }, Math.max(0, demo.expiresAt - Date.now()))
+    demoOverview.value = await demo.read('overview')
+  } catch (error) {
+    if (mounted) demoError.value = error?.message === 'Failed to fetch'
+      ? 'Не удалось подключиться к демонстрации.'
+      : error?.message || 'Демонстрация пока недоступна.'
+  } finally {
+    demoBusy.value = false
+  }
+}
+
+onBeforeUnmount(() => {
+  mounted = false
+  clearTimeout(expiryTimer)
+  demo.end()
+})
+
 const openRegister = () => window.dispatchEvent(new CustomEvent('wb:open-register'))
 const openLogin = () => window.dispatchEvent(new CustomEvent('wb:open-login'))
 
@@ -54,8 +101,17 @@ const faqs = [
             <button type="button" class="cta cta--primary" @click="openRegister">
               Попробовать бесплатно <span>→</span>
             </button>
+            <button type="button" class="cta cta--secondary" :disabled="demoBusy" @click="openDemo">
+              {{ demoBusy ? 'Открываем…' : demoOpened && !demo.accessToken ? 'Продолжить демо' : 'Открыть демо' }}
+            </button>
             <a class="cta cta--secondary" href="#product">Посмотреть возможности</a>
           </div>
+          <p v-if="demoError" role="alert">{{ demoError }}</p>
+          <p v-else-if="demoOverview?.meta?.demo" role="status">
+            Демонстрационные данные, только чтение.
+            Период: {{ demoOverview.meta.date_from }} — {{ demoOverview.meta.date_to }}.
+            <span v-if="demoAmount">Выручка: {{ demoAmount }}.</span>
+          </p>
           <div class="hero__meta">
             <span>✓ Быстрый старт</span>
             <span>✓ Без ручной загрузки отчётов</span>
