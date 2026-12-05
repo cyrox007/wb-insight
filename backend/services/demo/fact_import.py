@@ -2,6 +2,7 @@
 
 import re
 from datetime import datetime, timedelta
+from decimal import Decimal
 
 from sqlalchemy import func, insert, select
 from sqlalchemy.engine import URL
@@ -10,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 # The CLI does not import web routers; register the mapped User relations explicitly.
 from models import tariffs_model  # noqa: F401
 from models.demo_installation import DemoInstallation, DemoStockDaily
+from models.monthly_revenue_plan import MonthlyRevenuePlan
 from models.product_cost_price_history import ProductCostPriceHistory
 from models.product_cost_price_model import ProductCostPrice
 from models.tokens_model import APIToken, Marketplace
@@ -20,6 +22,7 @@ from models.wb_product import WbProduct
 from models.wb_report import WbRealizationReport
 from models.wb_stock import WbStock
 from services.cost_price_service import upsert_cost_prices
+from services.dashboard.monthly_plan_service import normalize_month, upsert_monthly_revenue_plan
 from services.demo.fact_projection import DayFacts
 from services.demo_provisioning import (
     SHOWCASE_EMAIL, SHOWCASE_FIXTURE_PERIOD, SHOWCASE_FIXTURE_SHA256, SHOWCASE_FIXTURE_VERSION,
@@ -244,9 +247,45 @@ async def _write_current_stock(session: AsyncSession, installation: DemoInstalla
     return len(expected)
 
 
+async def _write_monthly_plans(
+    session: AsyncSession, installation: DemoInstallation, rows: tuple[dict, ...],
+) -> int:
+    days = (installation.period_to - installation.period_from).days + 1
+    months = {normalize_month(installation.period_from + timedelta(days=i)) for i in range(days)}
+    expected = {row["month"]: row["revenue_target"] for row in rows}
+    if (len(rows) != 4 or len(expected) != len(rows) or expected.keys() != months
+            or any(not isinstance(value, Decimal) or not value.is_finite() or value <= 0
+                   for value in expected.values())):
+        raise ValueError("Неполный или некорректный набор месячных демо-планов")
+
+    model = MonthlyRevenuePlan
+    query = select(model.user_id, model.month, model.revenue_target).where(model.token_id == installation.token_id)
+
+    async def read():
+        return (await session.execute(query)).all()
+
+    def verify(actual):
+        if (len(actual) != len(expected) or {row.month: row.revenue_target for row in actual} != expected
+                or any(row.user_id != installation.user_id for row in actual)):
+            raise ValueError("Существующие месячные демо-планы отличаются от проверенного набора")
+
+    actual = await read()
+    if actual:
+        verify(actual)
+        return 0
+    for month, target in sorted(expected.items()):
+        await upsert_monthly_revenue_plan(
+            session, user_id=installation.user_id, token_id=installation.token_id,
+            month=month, revenue_target=target, commit=False,
+        )
+    verify(await read())
+    return len(expected)
+
+
 async def import_test_facts(
     url: URL, *, app_env: str, days: tuple[DayFacts, ...], catalog: dict, costs: tuple[dict, ...],
     prices: tuple[tuple[datetime, list[dict]], ...], stock: tuple[dict, ...],
+    plans: tuple[dict, ...],
 ) -> dict[str, int]:
     """Блокирует конкурирующий запуск, проверяет владельца и пишет всё либо ничего."""
     require_test_target(url, app_env)
@@ -283,6 +322,7 @@ async def import_test_facts(
             counts.update(await _write_prices(session, account.id, token.id, catalog, prices))
             counts["stock_history"] = await _write_stock_history(session, installation, catalog, stock)
             counts["current_stock"] = await _write_current_stock(session, installation)
+            counts["monthly_plans"] = await _write_monthly_plans(session, installation, plans)
             return counts
     finally:
         await engine.dispose()
