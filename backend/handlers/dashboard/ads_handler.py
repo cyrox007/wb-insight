@@ -187,6 +187,22 @@ async def _get_articles_table(
     return data
 
 
+def _mark_demo_spend_only(payload: dict) -> None:
+    """У синтетического кабинета есть расходы, но нет атрибуции по рекламе."""
+    def only(row: dict, known: set[str]) -> None:
+        for field in row.keys() - known:
+            row[field] = None
+
+    only(payload["funnel"], {"total_orders", "total_orders_amount"})
+    only(payload["conversions"], {"expenses"})
+    only(payload["acquisition_cost"], {"avg_order_value"})
+    for day in payload["dynamics_chart"] + payload["promotion_dynamics"]:
+        only(day, {"date", "amount"})
+    for product in payload["articles_table"]:
+        only(product, {"nm_id", "product_name", "expenses", "total_orders", "total_orders_amount", "drr_from_orders"})
+    payload["spend_only"] = True
+
+
 @router.get("/", dependencies=[Depends(auth_middle)])
 async def get_advertising_stats(
     request: Request,
@@ -221,7 +237,7 @@ async def get_advertising_stats(
     promotion_dynamics = await _get_promotion_dynamics(db_session, user_id, start_date, end_date, scope)
     articles_table = await _get_articles_table(db_session, user_id, start_date, end_date, orders_by_nm, scope)
 
-    return response_success(data={
+    payload = {
         "funnel": _get_funnel_data(advertising, orders),
         "conversions": _get_conversion_data(advertising),
         "acquisition_cost": _get_acquisition_cost_data(advertising, orders),
@@ -230,4 +246,7 @@ async def get_advertising_stats(
         "articles_table": articles_table,
         "period": {"start_date": start_date.isoformat(), "end_date": end_date.isoformat()},
         "selected_token_id": str(scope.selected_token_id) if scope.selected_token_id else None,
-    })
+    }
+    if scope.synthetic_demo:
+        _mark_demo_spend_only(payload)
+    return response_success(data=payload)

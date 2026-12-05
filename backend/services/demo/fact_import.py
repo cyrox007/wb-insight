@@ -18,6 +18,7 @@ from models.product_cost_price_history import ProductCostPriceHistory
 from models.product_cost_price_model import ProductCostPrice
 from models.tokens_model import APIToken, Marketplace
 from models.users_model import User
+from models.wb_advertising_stats import WbAdvertisingStats
 from models.wb_finance_summary import WbFinanceReportSummary
 from models.wb_operational import WbOrder, WbSale
 from models.wb_price import WbPriceChange, WbPriceCurrent
@@ -87,7 +88,7 @@ async def _write_table(session: AsyncSession, model, key, projected: dict, user_
     if existing:
         verify(existing)
         return 0
-    stmt = insert(model).execution_options(render_nulls=True) if model is WbFinanceReportSummary else insert(model)
+    stmt = insert(model).execution_options(render_nulls=True) if model in (WbFinanceReportSummary, WbAdvertisingStats) else insert(model)
     await session.execute(stmt, [
         {**defaults, **row, "user_id": user_id, "token_id": token_id}
         for row in projected.values()
@@ -355,10 +356,25 @@ async def _write_seller_expenses(
     return await _write_table(session, ManualExpense, "id", expected, installation.user_id, installation.token_id)
 
 
+async def _write_advertising_spend(session: AsyncSession, installation: DemoInstallation, catalog: dict, rows: tuple[dict, ...]) -> int:
+    days = (installation.period_to - installation.period_from).days + 1
+    keys = {(installation.period_from + timedelta(days=offset), nm_id) for offset in range(days) for nm_id in catalog}
+    if (len(rows) != len(keys) or {(r["date"], r["nm_id"]) for r in rows} != keys
+            or any(r["currency"] != "RUB" or not r["amount"].is_finite()
+                   or not 0 <= r["amount"] < Decimal("1e13") or r["amount"].quantize(Decimal("0.01")) != r["amount"]
+                   for r in rows)):
+        raise ValueError("Неполные или некорректные расходы демо-рекламы")
+    expected = {}
+    for row in rows:
+        key = uuid5(installation.token_id, f'demo-ad-spend:{row["date"]}:{row["nm_id"]}:{row["campaign_id"]}')
+        expected[key] = row | {"id": key}
+    return await _write_table(session, WbAdvertisingStats, "id", expected, installation.user_id, installation.token_id)
+
+
 async def import_test_facts(
     url: URL, *, app_env: str, days: tuple[DayFacts, ...], catalog: dict, costs: tuple[dict, ...],
     prices: tuple[tuple[datetime, list[dict]], ...], stock: tuple[dict, ...],
-    plans: tuple[dict, ...], expenses: tuple[dict, ...], weekly: tuple[dict, ...],
+    plans: tuple[dict, ...], expenses: tuple[dict, ...], weekly: tuple[dict, ...], advertising: tuple[dict, ...],
 ) -> dict[str, int]:
     """Блокирует конкурирующий запуск, проверяет владельца и пишет всё либо ничего."""
     require_test_target(url, app_env)
@@ -399,6 +415,7 @@ async def import_test_facts(
             counts["monthly_plans"] = await _write_monthly_plans(session, installation, plans)
             counts["seller_expenses"] = await _write_seller_expenses(session, installation, catalog, expenses)
             counts["weekly_summaries"] = await _write_weekly_summaries(session, installation, projected["reports"], weekly)
+            counts["advertising_spend"] = await _write_advertising_spend(session, installation, catalog, advertising)
             return counts
     finally:
         await engine.dispose()

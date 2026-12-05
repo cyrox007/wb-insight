@@ -31,7 +31,7 @@
 					<div class="stats-label">Клики</div>
 					<div class="stats-value">
 						<span>{{ formatValue(stats.clicks) }}</span>
-						<span class="stats-percentage">{{ formatPercentage(stats.clicksPercentage) }}%</span>
+						<span class="stats-percentage">{{ stats.clicksPercentage == null ? '—' : formatPercentage(stats.clicksPercentage) + '%' }}</span>
 					</div>
 				</div>
 
@@ -39,7 +39,7 @@
 					<div class="stats-label">Добавлено в корзину</div>
 					<div class="stats-value">
 						<span>{{ formatValue(stats.addToCart) }}</span>
-						<span class="stats-percentage">{{ formatPercentage(stats.addToCartPercentage) }}%</span>
+						<span class="stats-percentage">{{ stats.addToCartPercentage == null ? '—' : formatPercentage(stats.addToCartPercentage) + '%' }}</span>
 					</div>
 				</div>
 			</div>
