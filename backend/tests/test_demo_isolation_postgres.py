@@ -36,7 +36,12 @@ async def test_demo_cannot_reach_stored_credential_decryption(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.getenv("WB_TEST_DEMO_POSTGRES") != "1", reason="isolated migrated PostgreSQL required")
 async def test_demo_owner_scope_and_db_invariants(monkeypatch):
-    from datetime import date
+    from datetime import date, datetime, timezone
+    from decimal import Decimal
+
+    from models.wb_finance_summary import WbFinanceReportSummary
+    from services.dashboard.finance_reconciliation import get_finance_reconciliation
+    from services.wb_finance_summary_service import save_finance_report_summaries
 
     async def allow_test_quota(*args, **kwargs):
         return 10
@@ -101,6 +106,42 @@ async def test_demo_owner_scope_and_db_invariants(monkeypatch):
                     await resolve_confirmed_demo_scope(session, ids[2], demo_id)
                 scope = await resolve_confirmed_demo_scope(session, ids[1], demo_id)
                 assert scope.token_ids == (demo_id,)
+                assert scope.synthetic_demo
+                observed_at = datetime(2026, 8, 24, tzinfo=timezone.utc)
+                base_report = {"reportId": 752, "dateFrom": "2026-01-01", "dateTo": "2026-01-02",
+                               "forPaySum": "100.25"}
+                later = base_report | {"reportId": 753, "dateFrom": "2026-01-08", "dateTo": "2026-01-09",
+                                       "bankPaymentSum": "0.00", "paymentSchedule": "0.00"}
+                assert await save_finance_report_summaries(
+                    session, user_id=ids[1], token_id=demo_id, items=[base_report, later],
+                    observed_at=observed_at, preserve_unknown_settlement=True,
+                ) == 2
+                assert await save_finance_report_summaries(
+                    session, user_id=ids[0], token_id=live_id,
+                    items=[base_report | {"bankPaymentSum": "0.00", "paymentSchedule": "0.00"}],
+                    observed_at=observed_at,
+                ) == 1
+                stored = (await session.execute(select(WbFinanceReportSummary).where(
+                    WbFinanceReportSummary.token_id == demo_id, WbFinanceReportSummary.report_id == 752,
+                ))).scalar_one()
+                assert stored.bank_payment_sum is stored.payment_schedule is None
+                assert stored.for_pay_sum == Decimal("100.25")
+                demo_finance = await get_finance_reconciliation(
+                    session, user_id=ids[1], scope=scope, start_date=date(2026, 1, 1), end_date=date(2026, 1, 9),
+                )
+                assert demo_finance["summary"]["bank_payment"] is None
+                reports = {r["report_id"]: r for r in demo_finance["reports"]}
+                assert len(reports) == 2 and reports[752]["for_pay"] == 100.25
+                assert reports[752]["bank_payment"] is reports[752]["payment_schedule"] is None
+                assert reports[752]["bank_minus_for_pay"] is None
+                assert reports[753]["bank_payment"] == reports[753]["payment_schedule"] == 0
+                assert reports[753]["bank_minus_for_pay"] == -100.25
+                live_finance = await get_finance_reconciliation(
+                    session, user_id=ids[0], scope=await resolve_dashboard_scope(session, ids[0], live_id),
+                    start_date=date(2026, 1, 1), end_date=date(2026, 1, 9),
+                )
+                assert len(live_finance["reports"]) == 1 and live_finance["summary"]["bank_payment"] == 0
+                assert live_finance["reports"][0]["bank_minus_for_pay"] == -100.25
                 assert (await session.scalars(scope.apply(select(APIToken.id), APIToken.id))).all() == [demo_id]
                 async with session.begin_nested() as nested:
                     for obj, field, value in [(fixture, "encrypted_token", "synthetic-placeholder"),

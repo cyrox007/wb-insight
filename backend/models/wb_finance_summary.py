@@ -41,8 +41,8 @@ class WbFinanceReportSummary(Database.Base):
     cashback_amount_sum: Mapped[float] = mapped_column(Numeric(18, 2), nullable=False, default=0)
     cashback_discount_sum: Mapped[float] = mapped_column(Numeric(18, 2), nullable=False, default=0)
     cashback_commission_change_sum: Mapped[float] = mapped_column(Numeric(18, 2), nullable=False, default=0)
-    payment_schedule: Mapped[float] = mapped_column(Numeric(18, 2), nullable=False, default=0)
-    bank_payment_sum: Mapped[float] = mapped_column(Numeric(18, 2), nullable=False, default=0)
+    payment_schedule: Mapped[Optional[float]] = mapped_column(Numeric(18, 2), nullable=True, default=0)
+    bank_payment_sum: Mapped[Optional[float]] = mapped_column(Numeric(18, 2), nullable=True, default=0)
 
     observed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc), index=True

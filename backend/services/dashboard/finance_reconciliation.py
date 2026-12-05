@@ -124,7 +124,13 @@ async def get_finance_reconciliation(
     mismatch_count = 0
     not_synced_count = 0
 
-    for report in reports:
+    def settlement(value) -> float | None:
+        # Keep the existing live contract; only the authenticated demo scope can expose missing fixture fields.
+        return None if scope.synthetic_demo and value is None else _money(value)
+
+    bank_payments = [settlement(report.bank_payment_sum) for report in reports]
+
+    for report, bank_payment in zip(reports, bank_payments, strict=True):
         detail = detail_by_key.get((report.token_id, report.report_id))
         if detail is None:
             status = "not_synced"
@@ -189,10 +195,10 @@ async def get_finance_reconciliation(
                 "cashback_amount": _money(report.cashback_amount_sum),
                 "cashback_discount": _money(report.cashback_discount_sum),
                 "cashback_commission_change": _money(report.cashback_commission_change_sum),
-                "payment_schedule": _money(report.payment_schedule),
-                "bank_payment": _money(report.bank_payment_sum),
-                "bank_minus_for_pay": round(
-                    _money(report.bank_payment_sum) - _money(report.for_pay_sum), 2
+                "payment_schedule": settlement(report.payment_schedule),
+                "bank_payment": bank_payment,
+                "bank_minus_for_pay": (
+                    None if bank_payment is None else round(bank_payment - _money(report.for_pay_sum), 2)
                 ),
                 "observed_at": report.observed_at.isoformat(),
                 "reconciliation_status": status,
@@ -211,7 +217,10 @@ async def get_finance_reconciliation(
         "deduction": round(sum(_money(r.deduction_sum) for r in reports), 2),
         "penalty": round(sum(_money(r.penalty_sum) for r in reports), 2),
         "additional_payment": round(sum(_money(r.additional_payment_sum) for r in reports), 2),
-        "bank_payment": round(sum(_money(r.bank_payment_sum) for r in reports), 2),
+        "bank_payment": (
+            None if scope.synthetic_demo and (not bank_payments or None in bank_payments)
+            else round(sum(value for value in bank_payments if value is not None), 2)
+        ),
         "matched_reports": matched_count,
         "mismatch_reports": mismatch_count,
         "not_synced_reports": not_synced_count,

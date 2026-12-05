@@ -62,6 +62,7 @@ def normalize_finance_report_summary(
     user_id: UUID,
     token_id: UUID,
     observed_at: datetime,
+    preserve_unknown_settlement: bool = False,
 ) -> dict[str, Any]:
     report_id = item.get("reportId")
     date_from = report_date(item.get("dateFrom"))
@@ -83,7 +84,11 @@ def normalize_finance_report_summary(
         "observed_at": observed_at,
     }
     for target, source in MONEY_FIELDS.items():
-        row[target] = money(item.get(source))
+        value = item.get(source)
+        if preserve_unknown_settlement and target in {"payment_schedule", "bank_payment_sum"} and value in (None, ""):
+            row[target] = None
+        else:
+            row[target] = money(value)
     return row
 
 
@@ -94,6 +99,7 @@ async def save_finance_report_summaries(
     token_id: UUID,
     items: list[dict[str, Any]],
     observed_at: datetime,
+    preserve_unknown_settlement: bool = False,
 ) -> int:
     rows = [
         normalize_finance_report_summary(
@@ -101,6 +107,7 @@ async def save_finance_report_summaries(
             user_id=user_id,
             token_id=token_id,
             observed_at=observed_at,
+            preserve_unknown_settlement=preserve_unknown_settlement,
         )
         for item in items
     ]

@@ -44,7 +44,7 @@
     <div v-if="!errorMessage && (!isLoading || hasLoaded)" class="kpi-grid" aria-label="Сводка финансов">
       <article class="kpi-card kpi-card--accent">
         <span>Итого к оплате WB</span>
-        <strong>{{ money(summary.bank_payment) }}</strong>
+        <strong>{{ settlementMoney(summary.bank_payment) }}</strong>
         <small>{{ number(summary.report_count) }} отчётов в выбранном периоде</small>
       </article>
       <article class="kpi-card">
@@ -160,7 +160,7 @@
               <td class="number-cell">{{ money(report.storage, report.currency) }}</td>
               <td class="number-cell">{{ money(report.deduction, report.currency) }}</td>
               <td class="number-cell">{{ money(report.penalty, report.currency) }}</td>
-              <td class="number-cell total-cell">{{ money(report.bank_payment, report.currency) }}</td>
+              <td class="number-cell total-cell">{{ settlementMoney(report.bank_payment, report.currency) }}</td>
               <td>
                 <span class="status-pill" :class="statusClass(report.reconciliation_status)">
                   {{ statusLabel(report.reconciliation_status) }}
@@ -239,6 +239,8 @@ const number = (value) => formatFiniteNumber(value, {
   maximumFractionDigits: 0,
   fallback: '0',
 })
+
+const settlementMoney = (value, currency) => value == null ? '—' : money(value, currency)
 
 const money = (value, currency = 'RUB') => {
   const numeric = toFiniteNumber(value)

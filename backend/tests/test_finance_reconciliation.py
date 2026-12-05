@@ -75,6 +75,18 @@ def test_finance_summary_normalizes_current_wb_money_contract():
     assert percentage("6") == Decimal("6.0000")
 
 
+def test_finance_summary_preserves_unobserved_settlement_only_on_explicit_path():
+    item = _report(307401554)
+    del item["bankPaymentSum"]
+    item["paymentSchedule"] = ""
+    args = {"user_id": uuid4(), "token_id": uuid4(), "observed_at": datetime(2026, 9, 15, tzinfo=timezone.utc)}
+    live = normalize_finance_report_summary(item, **args)
+    demo = normalize_finance_report_summary(item, **args, preserve_unknown_settlement=True)
+    assert live["bank_payment_sum"] == live["payment_schedule"] == Decimal("0.00")
+    assert demo["bank_payment_sum"] is demo["payment_schedule"] is None
+    assert demo["for_pay_sum"] == live["for_pay_sum"]
+
+
 def test_finance_summary_identity_is_account_scoped():
     assert _unique_columns(
         WbFinanceReportSummary,
