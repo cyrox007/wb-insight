@@ -23,7 +23,7 @@ def main() -> int:
         parser.exit(2, "Ожидаемый SHA-256 не совпадает с закреплённым набором.\n")
     try:
         # Import using the normal backend module path, but do not load database configuration.
-        from services.demo.fact_projection import project_catalog, project_fixture, project_prices, project_stock_history, project_monthly_plans, project_seller_expenses, project_weekly_summaries, project_advertising_spend, project_product_funnel
+        from services.demo.fact_projection import project_catalog, project_fixture, project_prices, project_stock_history, project_monthly_plans, project_seller_expenses, project_weekly_summaries, project_advertising_spend, project_product_funnel, demo_financial_expectations
 
         fixture = load_verified(args.fixture)
         days = project_fixture(fixture)
@@ -35,6 +35,7 @@ def main() -> int:
         weekly = project_weekly_summaries(fixture)
         advertising = project_advertising_spend(fixture)
         funnel = project_product_funnel(fixture)
+        financial = demo_financial_expectations(fixture)
     except (OSError, ValueError) as error:
         parser.exit(1, f"Демо-набор отклонён: {error}.\n")
     counts = {kind: sum(len(getattr(day, kind)) for day in days) for kind in ("orders", "sales", "reports")}
@@ -53,13 +54,13 @@ def main() -> int:
         try:
             url = URL.create("postgresql+asyncpg", username=config.DB_USER, password=config.DB_PASSWORD,
                              host=config.DB_HOST, port=int(config.DB_PORT), database=config.DB_NAME)
-            inserted = asyncio.run(import_test_facts(url, app_env=config.APP_ENV, days=days, catalog=catalog, costs=costs, prices=prices, stock=stock, plans=plans, expenses=expenses, weekly=weekly, advertising=advertising, funnel=funnel))
+            inserted = asyncio.run(import_test_facts(url, app_env=config.APP_ENV, days=days, catalog=catalog, costs=costs, prices=prices, stock=stock, plans=plans, expenses=expenses, weekly=weekly, advertising=advertising, funnel=funnel, financial=financial))
         except ValueError as error:
             parser.exit(1, f"Демо-импорт отклонён: {error}.\n")
         except SQLAlchemyError:
             parser.exit(1, "Ошибка тестовой базы; изменения не зафиксированы.\n")
         print(json.dumps({"mode": "apply-test", "sha256": EXPECTED_SHA256,
-                          "inserted_rows": inserted, "installation_state": "installing"}, ensure_ascii=False))
+                          "inserted_rows": inserted, "financial_readback": "verified", "installation_state": "installing"}, ensure_ascii=False))
         return 0
     print(json.dumps({"mode": "dry-run", "sha256": EXPECTED_SHA256, "daily_rows": len(days),
                       "projected_rows": counts, "db_writes": 0}, ensure_ascii=False))

@@ -263,6 +263,20 @@ def project_weekly_summaries(fixture: dict) -> tuple[dict, ...]:
     } for row in fixture["weekly_finance"])
 
 
+def demo_financial_expectations(fixture: dict) -> tuple[Decimal, dict[str, Decimal]]:
+    """Эталон закреплённого 90-дневного набора, не формула расчёта прибыли."""
+    fields = {
+        "sales_with_spp": "net_sales_with_spp", "sales_without_spp": "net_sales_without_spp",
+        "ppvz_sales_commission": "wb_commission", "delivery_rub": "logistics", "storage_fee": "storage",
+        "product_cost": "cogs", "advertising_cost": "advertising_spend", "ppvz_for_pay": "payout",
+        "other_expenses": "seller_expenses",
+    }
+    expected = {key: Decimal(fixture["summary"][source]) for key, source in fields.items()}
+    # Утверждённый DEMO-05 агрегат: в источнике округлены дневные строки, а в API — общая база.
+    expected.update(tax=Decimal("755683.07"), profit=Decimal("3452289.08"))
+    return Decimal(fixture["demo_seller"]["tax_rate"]), expected
+
+
 def project_fixture(fixture: dict) -> tuple[DayFacts, ...]:
     skus = {row["demo_nm_id"]: row["demo_sku"] for row in fixture["products"]}
     daily = sorted(fixture["daily_product_metrics"], key=lambda row: (row["date"], row["demo_nm_id"]))

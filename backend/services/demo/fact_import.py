@@ -27,6 +27,8 @@ from models.wb_report import WbRealizationReport
 from models.wb_sales_funnel import WbSalesFunnelDaily
 from models.wb_stock import WbStock
 from services.cost_price_service import upsert_cost_prices
+from services.dashboard.account_scope import DashboardAccountScope
+from services.dashboard.financial_semantics import calculate_financial_metrics_scoped
 from services.dashboard.monthly_plan_service import normalize_month, upsert_monthly_revenue_plan
 from services.demo.fact_projection import DayFacts, weekly_report_id
 from services.demo_provisioning import (
@@ -388,14 +390,31 @@ async def _write_product_funnel(session: AsyncSession, installation: DemoInstall
     return await _write_table(session, WbSalesFunnelDaily, "id", expected, installation.user_id, installation.token_id)
 
 
+async def _verify_financial_readback(session: AsyncSession, installation: DemoInstallation, expected: dict[str, Decimal]) -> None:
+    result = await calculate_financial_metrics_scoped(
+        session, installation.user_id, installation.period_from, installation.period_to,
+        DashboardAccountScope((installation.token_id,), synthetic_demo=True),
+    )
+    if not result.profit_complete or len(result.metrics.index) != 9 or not expected.keys() <= set(result.metrics.columns):
+        raise ValueError("Неполная финансовая сверка демо")
+    aggregate = result.metrics.iloc[0]
+    differences = [field for field, value in expected.items() if Decimal(str(aggregate[field])) != value]
+    if differences:
+        raise ValueError("Финансовая сверка демо не сошлась: " + ", ".join(sorted(differences)))
+
+
 async def import_test_facts(
     url: URL, *, app_env: str, days: tuple[DayFacts, ...], catalog: dict, costs: tuple[dict, ...],
     prices: tuple[tuple[datetime, list[dict]], ...], stock: tuple[dict, ...],
     plans: tuple[dict, ...], expenses: tuple[dict, ...], weekly: tuple[dict, ...], advertising: tuple[dict, ...], funnel: tuple[dict, ...],
+    financial: tuple[Decimal, dict[str, Decimal]],
 ) -> dict[str, int]:
     """Блокирует конкурирующий запуск, проверяет владельца и пишет всё либо ничего."""
     require_test_target(url, app_env)
     projected = _prepare(days)
+    rate, expected = financial
+    if not rate.is_finite() or not 0 <= rate <= 1 or not expected:
+        raise ValueError("Некорректный эталон финансов демо")
     engine = create_async_engine(url, hide_parameters=True, connect_args={"timeout": 5, "command_timeout": 60})
     try:
         async with AsyncSession(engine) as session, session.begin():
@@ -419,6 +438,7 @@ async def import_test_facts(
                 or token.is_active or not token.is_revoked or token.encrypted_token is not None
             ):
                 raise ValueError("Изменения разрешены только для отключённой непубличной демоустановки")
+            account.tax_rate = float(rate)
             counts = {
                 kind: await _write_table(session, model, key, projected[kind], account.id, token.id)
                 for kind, model, key in TABLES
@@ -434,6 +454,7 @@ async def import_test_facts(
             counts["weekly_summaries"] = await _write_weekly_summaries(session, installation, projected["reports"], weekly)
             counts["advertising_spend"] = await _write_advertising_spend(session, installation, catalog, advertising)
             counts["product_funnel"] = await _write_product_funnel(session, installation, catalog, funnel)
+            await _verify_financial_readback(session, installation, expected)
             return counts
     finally:
         await engine.dispose()
