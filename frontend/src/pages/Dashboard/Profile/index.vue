@@ -196,7 +196,7 @@ function tokenLabel(tokenId) {
 
 function syncProfileForm() {
   profileForm.full_name = user.value.full_name || ''
-  profileForm.tax_percent = Math.round(Number(user.value.tax_rate || 0) * 10000) / 100
+  profileForm.tax_percent = Number((Number(user.value.tax_rate ?? 0) * 100).toPrecision(15))
   profileForm.timezone = user.value.timezone || 'Europe/Moscow'
 }
 
@@ -242,7 +242,8 @@ async function loadProfile() {
 }
 
 async function saveProfile() {
-  const taxPercent = Number(profileForm.tax_percent)
+  const rawTaxPercent = String(profileForm.tax_percent ?? '').trim()
+  const taxPercent = rawTaxPercent === '' ? NaN : Number(rawTaxPercent)
   if (!profileForm.full_name.trim()) {
     notify.error(isStaff.value ? 'Укажите имя' : 'Укажите имя или название компании')
     return
@@ -735,8 +736,8 @@ onMounted(async () => {
 
           <label v-if="!isStaff" class="field">
             <span>Налоговая ставка, %</span>
-            <input v-model="profileForm.tax_percent" type="number" min="0" max="100" step="0.01" />
-            <small>Используется в юнит-экономике и прибыли.</small>
+            <input v-model="profileForm.tax_percent" type="number" min="0" max="100" step="any" inputmode="decimal" />
+            <small>Введите свой процент. Ставка применяется к чистым продажам с СПП; налог вычитается при расчёте прибыли.</small>
           </label>
 
           <label class="field">
