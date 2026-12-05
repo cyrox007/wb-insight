@@ -68,6 +68,14 @@ def project_prices(fixture: dict) -> tuple[tuple[datetime, list[dict]], ...]:
     return tuple((at, [page[key] for key in sorted(page)]) for at, page in sorted(snapshots.items()))
 
 
+def project_stock_history(fixture: dict) -> tuple[dict, ...]:
+    """Сохранить только известные дату, товар и остаток на конец дня."""
+    return tuple(
+        {"snapshot_date": date.fromisoformat(row["date"]), "nm_id": row["demo_nm_id"], "stock_end": row["stock_end"]}
+        for row in fixture["stock_snapshots"]
+    )
+
+
 def split_cents(amount: Decimal, count: int) -> tuple[Decimal, ...]:
     """Распределить точную сумму; остаток раздаётся первым позициям."""
     if not amount.is_finite() or amount != amount.quantize(CENT) or count < 0:
