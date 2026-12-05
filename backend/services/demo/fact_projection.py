@@ -1,0 +1,125 @@
+"""Детерминированное разложение синтетического дня, без сессии БД и сети."""
+
+from dataclasses import dataclass
+from datetime import date, datetime, time
+from decimal import Decimal, ROUND_HALF_EVEN
+from zoneinfo import ZoneInfo
+
+
+CENT = Decimal("0.01")
+ZERO = Decimal("0.00")
+MOSCOW = ZoneInfo("Europe/Moscow")
+REPORT_ID_START = 2_000_000_000
+COMMERCIAL_FIELDS = {
+    "net_sales_with_spp": "retail_amount",
+    "net_sales_without_spp": "retail_price_with_disc_rub",
+    "payout": "ppvz_for_pay",
+}
+FEE_FIELDS = {"wb_commission": "ppvz_sales_commission", "logistics": "delivery_rub", "storage": "storage_fee"}
+
+
+@dataclass(frozen=True)
+class DayFacts:
+    orders: tuple[dict, ...]
+    sales: tuple[dict, ...]
+    reports: tuple[dict, ...]
+
+
+def split_cents(amount: Decimal, count: int) -> tuple[Decimal, ...]:
+    """Распределить точную сумму; остаток раздаётся первым позициям."""
+    if not amount.is_finite() or amount != amount.quantize(CENT) or count < 0:
+        raise ValueError("Невозможно разложить сумму на целые копейки")
+    if not count:
+        if amount:
+            raise ValueError("Ненулевая сумма без операций")
+        return ()
+    cents = int(amount / CENT)
+    share, remainder = divmod(abs(cents), count)
+    sign = -1 if cents < 0 else 1
+    return tuple(CENT * sign * (share + (i < remainder)) for i in range(count))
+
+
+def _gross(net: Decimal, sold: int, returns: int) -> tuple[Decimal, Decimal]:
+    if not sold:
+        if net:
+            raise ValueError("Торговый оборот при нулевых чистых продажах")
+        return ZERO, ZERO
+    if net < 0:
+        raise ValueError("Отрицательный торговый оборот не поддерживается")
+    refund = (net * returns / sold).quantize(CENT, rounding=ROUND_HALF_EVEN)
+    return net + refund, -refund
+
+
+def project_day(row: dict, sku: str, position: int) -> DayFacts:
+    """Сформировать поля WbOrder, WbSale и WbRealizationReport для проверенной строки."""
+    day = date.fromisoformat(row["date"])
+    moment = datetime.combine(day, time(12), MOSCOW)
+    nm_id = row["demo_nm_id"]
+    ordered, shipped, returned = (row[k] for k in ("ordered_units", "shipped_units", "returned_units"))
+    sold = row["sold_units_net"]
+    if not (ordered >= shipped >= returned >= 0 and sold == shipped - returned):
+        raise ValueError("Некорректное соотношение заказов, продаж и возвратов")
+    prefix = f"{day:%Y%m%d}-{nm_id}"
+    common = {"nm_id": nm_id, "supplier_article": sku, "last_change_date": moment}
+    orders = tuple(
+        {**common, "srid": f"DEMO-ORDER-{prefix}-{i}", "order_date": moment,
+         "price_with_disc": money, "is_cancel": False}
+        for i, money in enumerate(split_cents(Decimal(row["ordered_amount"]), ordered))
+    )
+
+    fees = {target: Decimal(row[source]) for source, target in FEE_FIELDS.items()}
+    if any(v < 0 for v in fees.values()):
+        raise ValueError("Отрицательное удержание не поддерживается")
+    values = {target: Decimal(row[source]) for source, target in COMMERCIAL_FIELDS.items()}
+    # На днях с нулевым нетто отрицательная выплата относится к удержаниям, не к продаже.
+    noncommercial = not sold and bool(sum(fees.values()))
+    if noncommercial and values["ppvz_for_pay"] != -sum(fees.values()):
+        raise ValueError("Не сходится выплата без чистых продаж")
+    gross = {
+        field: _gross(ZERO if noncommercial and field == "ppvz_for_pay" else net, sold, returned)
+        for field, net in values.items()
+    }
+
+    reports, sales = [], []
+    base_id = REPORT_ID_START + position * 3
+    if position < 0 or base_id + 2 >= 2**31:
+        raise ValueError("Демо-ID вышел из выделенного диапазона")
+    for kind, operation, count, rank in (("SALE", "Продажа", shipped, 0), ("RETURN", "Возврат", returned, 1)):
+        amounts = {field: pair[rank] for field, pair in gross.items()}
+        if not count:
+            if any(amounts.values()):
+                raise ValueError("Сумма при отсутствующей операции")
+            continue
+        reports.append({
+            **amounts, "rrd_id": base_id + rank, "rr_dt": day, "nm_id": nm_id, "sa_name": sku,
+            "supplier_oper_name": operation, "doc_type_name": operation, "quantity": count,
+            "delivery_amount": count if rank == 0 else 0,
+            **(fees if rank == 0 and not noncommercial else dict.fromkeys(fees, ZERO)),
+        })
+        parts = {
+            field: split_cents(amounts[report_field], count)
+            for field, report_field in (("finished_price", "retail_amount"),
+                                         ("price_with_disc", "retail_price_with_disc_rub"),
+                                         ("for_pay", "ppvz_for_pay"))
+        }
+        sales.extend(
+            {**common, "sale_id": f"DEMO-{kind}-{prefix}-{i}", "sale_date": moment,
+             **{field: amounts[i] for field, amounts in parts.items()}}
+            for i in range(count)
+        )
+    if noncommercial:
+        reports.append({
+            "rrd_id": base_id + 2, "rr_dt": day, "nm_id": nm_id, "sa_name": sku,
+            "supplier_oper_name": "Удержания без чистых продаж", "doc_type_name": "",
+            "quantity": 0, "delivery_amount": 0, "retail_amount": ZERO,
+            "retail_price_with_disc_rub": ZERO, "ppvz_for_pay": values["ppvz_for_pay"], **fees,
+        })
+    if any(sum((r[f] for r in reports), ZERO) != v for f, v in (values | fees).items()):
+        raise ValueError("Не сходятся суточные денежные факты")
+    return DayFacts(orders, tuple(sales), tuple(reports))
+
+
+def project_fixture(fixture: dict) -> tuple[DayFacts, ...]:
+    skus = {row["demo_nm_id"]: row["demo_sku"] for row in fixture["products"]}
+    daily = sorted(fixture["daily_product_metrics"], key=lambda row: (row["date"], row["demo_nm_id"]))
+    return tuple(project_day(row, skus[row["demo_nm_id"]], position) for position, row in enumerate(daily))

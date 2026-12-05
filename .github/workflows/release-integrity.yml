@@ -80,7 +80,7 @@ jobs:
       - name: Проверить синтетический набор демонстрации
         run: |
           python3 ops/acceptance/demo_fixture.py
-          python3 -m unittest ops.acceptance.test_demo_fixture
+          PYTHONPATH=backend python3 -m unittest ops.acceptance.test_demo_fixture
       - name: Verify data accuracy completeness and tolerance contracts
         shell: bash
         run: |
