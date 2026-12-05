@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from uuid import uuid5
 
-from sqlalchemy import func, insert, select
+from sqlalchemy import func, insert, select, update
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
@@ -25,7 +25,7 @@ from models.wb_report import WbRealizationReport
 from models.wb_stock import WbStock
 from services.cost_price_service import upsert_cost_prices
 from services.dashboard.monthly_plan_service import normalize_month, upsert_monthly_revenue_plan
-from services.demo.fact_projection import DayFacts
+from services.demo.fact_projection import DayFacts, weekly_report_id
 from services.demo_provisioning import (
     SHOWCASE_EMAIL, SHOWCASE_FIXTURE_PERIOD, SHOWCASE_FIXTURE_SHA256, SHOWCASE_FIXTURE_VERSION,
     SHOWCASE_PHONE, provision_showcase,
@@ -92,6 +92,35 @@ async def _write_table(session: AsyncSession, model, key, projected: dict, user_
     ])
     verify((await session.execute(selected)).mappings().all())
     return len(projected)
+
+
+async def _link_weekly_reports(session: AsyncSession, installation: DemoInstallation, reports: dict) -> None:
+    """Дополнить только пустую связь у уже проверенных строк, не меняя деньги."""
+    expected = {key: weekly_report_id(row["rr_dt"]) for key, row in reports.items()}
+    if (len(set(expected.values())) != 13
+            or any(not installation.period_from <= row["rr_dt"] <= installation.period_to for row in reports.values())):
+        raise ValueError("Неполный недельный диапазон демодетализации")
+
+    model = WbRealizationReport
+    owned = (model.token_id == installation.token_id, model.user_id == installation.user_id)
+    actual = dict((await session.execute(
+        select(model.rrd_id, model.realization_report_id).where(*owned).with_for_update()
+    )).tuples().all())
+    if actual.keys() != expected.keys() or any(
+        current is not None and current != expected[key] for key, current in actual.items()
+    ):
+        raise ValueError("Существующая недельная связь демодетализации отличается от проверенного набора")
+
+    pending: dict[int, list[int]] = {}
+    for key, current in actual.items():
+        if current is None:
+            pending.setdefault(expected[key], []).append(key)
+    for report_id, keys in sorted(pending.items()):
+        changed = await session.execute(update(model).where(
+            *owned, model.rrd_id.in_(keys), model.realization_report_id.is_(None)
+        ).values(realization_report_id=report_id))
+        if changed.rowcount != len(keys):
+            raise ValueError("Неполная запись недельной связи демодетализации")
 
 
 async def _write_costs(session: AsyncSession, user_id, catalog: dict, costs: tuple[dict, ...]) -> dict[str, int]:
@@ -338,6 +367,7 @@ async def import_test_facts(
                 kind: await _write_table(session, model, key, projected[kind], account.id, token.id)
                 for kind, model, key in TABLES
             }
+            await _link_weekly_reports(session, installation, projected["reports"])
             counts["products"] = await _write_table(session, WbProduct, "nm_id", catalog, account.id, token.id)
             counts.update(await _write_costs(session, account.id, catalog, costs))
             counts.update(await _write_prices(session, account.id, token.id, catalog, prices))
