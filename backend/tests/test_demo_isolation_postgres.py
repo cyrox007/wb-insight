@@ -410,3 +410,120 @@ async def test_demo_job_isolation_preserves_ordinary_seller_trial(monkeypatch):
             await transaction.rollback()
     finally:
         await engine.dispose()
+
+
+def test_demo_import_refuses_every_nonlocal_or_production_target():
+    from sqlalchemy.engine import URL
+    from services.demo.fact_import import require_test_target
+
+    local = URL.create("postgresql+asyncpg", host="127.0.0.1", database="wb_fixture_test")
+    require_test_target(local, "test")
+    for url, mode in (
+        (local, "production"),
+        (local.set(database="work"), "test"),
+        (local.set(host="192.0.2.1"), "test"),
+        (local.set(query={"host": "other.invalid"}), "test"),
+    ):
+        with pytest.raises(ValueError, match="локальная PostgreSQL"):
+            require_test_target(url, mode)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.getenv("WB_TEST_DEMO_POSTGRES") != "1", reason="isolated migrated PostgreSQL required")
+async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
+    import asyncio
+    from hashlib import sha256
+    import json
+    from pathlib import Path
+    import sys
+
+    from sqlalchemy import delete, func, update
+
+    from models.wb_operational import WbOrder
+    from services.demo import fact_import
+    from services.demo.fact_projection import project_fixture
+    from services.demo_provisioning import SHOWCASE_EMAIL, SHOWCASE_FIXTURE_SHA256, load_ready_showcase
+
+    url = make_url(config.database_url(async_mode=True))
+    fact_import.require_test_target(url, "test")
+    path = Path(__file__).resolve().parents[2] / "fixtures/demo/wb_insight_demo_fixture_2026.json"
+    raw = path.read_bytes()
+    assert sha256(raw).hexdigest() == SHOWCASE_FIXTURE_SHA256
+    days = project_fixture(json.loads(raw))
+    result = {"orders": 6089, "sales": 5743, "reports": 1214}
+    no_rows = dict.fromkeys(result, 0)
+    live_user_id = uuid4()
+    engine = create_async_engine(url)
+    try:
+        async with AsyncSession(engine) as session, session.begin():
+            assert await session.scalar(select(User.id).where(User.email == SHOWCASE_EMAIL)) is None
+            seller = User(id=live_user_id, email=f"{live_user_id}@example.invalid", phone="00000000663",
+                          hashed_password="synthetic", full_name="Тест продавца", entity_type="individual")
+            session.add(seller)
+            await session.flush()
+            live_token = APIToken(user_id=live_user_id, marketplace=Marketplace.WILDBERRIES,
+                                  encrypted_token="synthetic-ciphertext-placeholder")
+            session.add(live_token)
+            await session.flush()
+            live_token_id = live_token.id
+            first = days[0].orders[0]
+            session.add(WbOrder(**first, user_id=live_user_id, token_id=live_token_id))
+
+        write_table = fact_import._write_table
+
+        async def fail_after_orders(session, model, key, projected, user_id, token_id):
+            if model is not WbOrder:
+                raise RuntimeError("искусственный отказ после записи заказов")
+            return await write_table(session, model, key, projected, user_id, token_id)
+
+        args = {"app_env": "test", "days": days}
+        with monkeypatch.context() as inject:
+            inject.setattr(fact_import, "_write_table", fail_after_orders)
+            with pytest.raises(RuntimeError, match="искусственный отказ"):
+                await fact_import.import_test_facts(url, **args)
+        async with AsyncSession(engine) as session:
+            assert await session.scalar(select(User.id).where(User.email == SHOWCASE_EMAIL)) is None
+            assert await session.scalar(select(func.count()).select_from(WbOrder)
+                                        .where(WbOrder.user_id != live_user_id)) == 0
+
+        outcomes = await asyncio.gather(
+            fact_import.import_test_facts(url, **args),
+            fact_import.import_test_facts(url, **args),
+        )
+        assert sorted(outcomes, key=lambda row: row["orders"]) == [no_rows, result]
+        assert await fact_import.import_test_facts(url, **args) == no_rows
+        # Fresh process proves the offline tool does not depend on imports from web/tests.
+        root = path.parents[2]
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "ops.seed_demo", "--apply-test", "--fixture", str(path),
+            "--expected-sha", SHOWCASE_FIXTURE_SHA256, cwd=root,
+            env={**os.environ, "PYTHONPATH": str(root / "backend"), "APP_ENV": "test", "ALLOW_DEMO_SEED": "true"},
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(child.communicate(), timeout=20)
+        assert child.returncode == 0, stderr.decode()
+        assert json.loads(stdout)["inserted_rows"] == no_rows
+        async with AsyncSession(engine) as session, session.begin():
+            installation = await session.scalar(select(DemoInstallation).join(User, User.id == DemoInstallation.user_id).where(User.email == SHOWCASE_EMAIL))
+            assert installation.state == "installing"
+            assert await load_ready_showcase(session) is None
+            demo_token = await session.get(APIToken, installation.token_id)
+            assert demo_token.encrypted_token is None and not demo_token.is_valid
+            demo_token_id = demo_token.id
+            assert await session.scalar(select(func.count()).select_from(WbOrder)
+                                        .where(WbOrder.token_id == live_token_id)) == 1
+            live_order = await session.scalar(select(WbOrder).where(WbOrder.token_id == live_token_id))
+            assert live_order.srid == first["srid"] and live_order.price_with_disc == first["price_with_disc"]
+            await session.execute(update(WbOrder).where(WbOrder.token_id == demo_token_id, WbOrder.srid == first["srid"])
+                                  .values(price_with_disc=first["price_with_disc"] + 1))
+        with pytest.raises(ValueError, match="отличаются"):
+            await fact_import.import_test_facts(url, **args)
+        async with AsyncSession(engine) as session:
+            changed = await session.scalar(select(WbOrder.price_with_disc).where(
+                WbOrder.token_id == demo_token_id, WbOrder.srid == first["srid"]
+            ))
+            assert changed == first["price_with_disc"] + 1
+    finally:
+        async with AsyncSession(engine) as session, session.begin():
+            await session.execute(delete(User).where((User.id == live_user_id) | (User.email == SHOWCASE_EMAIL)))
+        await engine.dispose()
