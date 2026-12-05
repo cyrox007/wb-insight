@@ -23,7 +23,7 @@ def main() -> int:
         parser.exit(2, "Ожидаемый SHA-256 не совпадает с закреплённым набором.\n")
     try:
         # Import using the normal backend module path, but do not load database configuration.
-        from services.demo.fact_projection import project_catalog, project_fixture, project_prices, project_stock_history, project_monthly_plans, project_seller_expenses, project_weekly_summaries, project_advertising_spend
+        from services.demo.fact_projection import project_catalog, project_fixture, project_prices, project_stock_history, project_monthly_plans, project_seller_expenses, project_weekly_summaries, project_advertising_spend, project_product_funnel
 
         fixture = load_verified(args.fixture)
         days = project_fixture(fixture)
@@ -34,12 +34,13 @@ def main() -> int:
         expenses = project_seller_expenses(fixture)
         weekly = project_weekly_summaries(fixture)
         advertising = project_advertising_spend(fixture)
+        funnel = project_product_funnel(fixture)
     except (OSError, ValueError) as error:
         parser.exit(1, f"Демо-набор отклонён: {error}.\n")
     counts = {kind: sum(len(getattr(day, kind)) for day in days) for kind in ("orders", "sales", "reports")}
     counts.update(products=len(catalog), cost_versions=len(costs), current_costs=len(catalog),
                   current_prices=len(prices[-1][1]), price_changes=len(prices[-1][1]), stock_history=len(stock),
-                  current_stock=len(catalog), monthly_plans=len(plans), seller_expenses=len(expenses), weekly_summaries=len(weekly), advertising_spend=len(advertising))
+                  current_stock=len(catalog), monthly_plans=len(plans), seller_expenses=len(expenses), weekly_summaries=len(weekly), advertising_spend=len(advertising), product_funnel=len(funnel))
     if args.apply_test:
         if os.environ.get("APP_ENV") != "test":
             parser.exit(2, "Для записи требуется APP_ENV=test.\n")
@@ -52,7 +53,7 @@ def main() -> int:
         try:
             url = URL.create("postgresql+asyncpg", username=config.DB_USER, password=config.DB_PASSWORD,
                              host=config.DB_HOST, port=int(config.DB_PORT), database=config.DB_NAME)
-            inserted = asyncio.run(import_test_facts(url, app_env=config.APP_ENV, days=days, catalog=catalog, costs=costs, prices=prices, stock=stock, plans=plans, expenses=expenses, weekly=weekly, advertising=advertising))
+            inserted = asyncio.run(import_test_facts(url, app_env=config.APP_ENV, days=days, catalog=catalog, costs=costs, prices=prices, stock=stock, plans=plans, expenses=expenses, weekly=weekly, advertising=advertising, funnel=funnel))
         except ValueError as error:
             parser.exit(1, f"Демо-импорт отклонён: {error}.\n")
         except SQLAlchemyError:

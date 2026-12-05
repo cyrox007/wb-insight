@@ -24,6 +24,7 @@ from models.wb_operational import WbOrder, WbSale
 from models.wb_price import WbPriceChange, WbPriceCurrent
 from models.wb_product import WbProduct
 from models.wb_report import WbRealizationReport
+from models.wb_sales_funnel import WbSalesFunnelDaily
 from models.wb_stock import WbStock
 from services.cost_price_service import upsert_cost_prices
 from services.dashboard.monthly_plan_service import normalize_month, upsert_monthly_revenue_plan
@@ -88,7 +89,7 @@ async def _write_table(session: AsyncSession, model, key, projected: dict, user_
     if existing:
         verify(existing)
         return 0
-    stmt = insert(model).execution_options(render_nulls=True) if model in (WbFinanceReportSummary, WbAdvertisingStats) else insert(model)
+    stmt = insert(model).execution_options(render_nulls=True) if model in (WbFinanceReportSummary, WbAdvertisingStats, WbSalesFunnelDaily) else insert(model)
     await session.execute(stmt, [
         {**defaults, **row, "user_id": user_id, "token_id": token_id}
         for row in projected.values()
@@ -371,10 +372,26 @@ async def _write_advertising_spend(session: AsyncSession, installation: DemoInst
     return await _write_table(session, WbAdvertisingStats, "id", expected, installation.user_id, installation.token_id)
 
 
+async def _write_product_funnel(session: AsyncSession, installation: DemoInstallation, catalog: dict, rows: tuple[dict, ...]) -> int:
+    days = (installation.period_to - installation.period_from).days + 1
+    keys = {(installation.period_from + timedelta(days=offset), nm_id) for offset in range(days) for nm_id in catalog}
+    if (len(rows) != len(keys) or {(r["date"], r["nm_id"]) for r in rows} != keys
+            or any(r["currency"] != "RUB" or not r["order_sum"].is_finite()
+                   or r["order_sum"] < 0 or r["order_sum"].quantize(Decimal("0.01")) != r["order_sum"]
+                   or any(type(r[k]) is not int or r[k] < 0 for k in ("open_count", "cart_count", "order_count"))
+                   for r in rows)):
+        raise ValueError("Неполная или некорректная воронка карточек демо")
+    expected = {}
+    for row in rows:
+        key = uuid5(installation.token_id, f'demo-product-funnel:{row["date"]}:{row["nm_id"]}')
+        expected[key] = row | {"id": key}
+    return await _write_table(session, WbSalesFunnelDaily, "id", expected, installation.user_id, installation.token_id)
+
+
 async def import_test_facts(
     url: URL, *, app_env: str, days: tuple[DayFacts, ...], catalog: dict, costs: tuple[dict, ...],
     prices: tuple[tuple[datetime, list[dict]], ...], stock: tuple[dict, ...],
-    plans: tuple[dict, ...], expenses: tuple[dict, ...], weekly: tuple[dict, ...], advertising: tuple[dict, ...],
+    plans: tuple[dict, ...], expenses: tuple[dict, ...], weekly: tuple[dict, ...], advertising: tuple[dict, ...], funnel: tuple[dict, ...],
 ) -> dict[str, int]:
     """Блокирует конкурирующий запуск, проверяет владельца и пишет всё либо ничего."""
     require_test_target(url, app_env)
@@ -416,6 +433,7 @@ async def import_test_facts(
             counts["seller_expenses"] = await _write_seller_expenses(session, installation, catalog, expenses)
             counts["weekly_summaries"] = await _write_weekly_summaries(session, installation, projected["reports"], weekly)
             counts["advertising_spend"] = await _write_advertising_spend(session, installation, catalog, advertising)
+            counts["product_funnel"] = await _write_product_funnel(session, installation, catalog, funnel)
             return counts
     finally:
         await engine.dispose()

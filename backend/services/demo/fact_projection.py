@@ -194,6 +194,24 @@ def weekly_report_id(day: date) -> int:
     return WEEKLY_REPORT_ID_START + year * 100 + week
 
 
+def project_product_funnel(fixture: dict) -> tuple[dict, ...]:
+    """Общая активность по карточкам, не воронка рекламной атрибуции."""
+    products = {p["demo_nm_id"]: p for p in fixture["products"]}
+    rows = []
+    for day in fixture["daily_product_metrics"]:
+        nm_id = day["demo_nm_id"]
+        product = products[nm_id]
+        rows.append({
+            "nm_id": nm_id, "date": date.fromisoformat(day["date"]), "title": product["name"],
+            "vendor_code": product["demo_sku"], "currency": product["currency"],
+            "open_count": day["views"], "cart_count": day["cart_adds"],
+            "order_count": day["ordered_units"], "order_sum": Decimal(day["ordered_amount"]),
+            **dict.fromkeys(("buyout_count", "buyout_sum", "buyout_percent", "add_to_cart_conversion",
+                            "cart_to_order_conversion", "add_to_wishlist_count")),
+        })
+    return tuple(rows)
+
+
 def project_advertising_spend(fixture: dict) -> tuple[dict, ...]:
     """Только расходы по исходной связи «кампания → SKU»; не данные атрибуции."""
     products = {p["demo_nm_id"]: p for p in fixture["products"]}
