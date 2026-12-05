@@ -55,7 +55,7 @@
       </article>
       <article class="kpi-card">
         <span>В пути к клиенту</span>
-        <strong>{{ formatNumber(summary.in_way_to_client) }}</strong>
+        <strong>{{ formatTransit(summary.in_way_to_client) }}</strong>
         <small>информационно, вне покрытия</small>
       </article>
       <article class="kpi-card">
@@ -127,8 +127,8 @@
                 </span>
               </td>
               <td class="number-cell">{{ formatNumber(item.stock_units) }}</td>
-              <td class="number-cell muted-cell">{{ formatNumber(item.in_way_to_client) }}</td>
-              <td class="number-cell muted-cell">{{ formatNumber(item.in_way_from_client) }}</td>
+              <td class="number-cell muted-cell">{{ formatTransit(item.in_way_to_client) }}</td>
+              <td class="number-cell muted-cell">{{ formatTransit(item.in_way_from_client) }}</td>
               <td class="number-cell">{{ formatNumber(item.orders_30d) }}</td>
               <td class="number-cell">{{ formatDecimal(item.orders_per_day) }}</td>
               <td class="number-cell">
@@ -200,6 +200,8 @@ const formatNumber = (value) => formatFiniteNumber(value, {
   maximumFractionDigits: 0,
   fallback: '0',
 })
+
+const formatTransit = (value) => value == null ? '—' : formatNumber(value)
 
 const formatDecimal = (value) => formatFiniteNumber(value, {
   minimumFractionDigits: 0,

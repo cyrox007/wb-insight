@@ -449,6 +449,7 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
     from models.wb_stock import WbStock
     from services.cost_price_service import calculate_unit_economy, upsert_cost_prices
     from services.dashboard.account_scope import DashboardAccountScope
+    from services.dashboard.inventory_replenishment import get_inventory_replenishment
     from services.dashboard.price_monitoring import get_price_monitoring
     from services.demo import fact_import
     from services.demo.fact_projection import project_catalog, project_fixture, project_prices, project_stock_history
@@ -469,7 +470,7 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
     new_at = datetime(2026, 10, 7, 21, tzinfo=timezone.utc)
     result = {"orders": 6089, "sales": 5743, "reports": 1214,
               "products": 8, "cost_versions": 16, "current_costs": 8,
-              "current_prices": 8, "price_changes": 8, "stock_history": 720}
+              "current_prices": 8, "price_changes": 8, "stock_history": 720, "current_stock": 8}
     no_rows = dict.fromkeys(result, 0)
     live_user_id = uuid4()
     other_demo_id = uuid4()
@@ -517,6 +518,11 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
             sample_day = stock[0]
             other_key = (other_installation_id, sample_day["snapshot_date"], sample_day["nm_id"])
             session.add(DemoStockDaily(installation_id=other_installation_id, **(sample_day | {"stock_end": 999})))
+
+            await fact_import.save_stocks(session, live_user_id, live_token_id, [{
+                "nmId": sample_day["nm_id"], "chrtId": 1, "warehouseId": 1, "warehouseName": "Чужой склад",
+                "quantity": 1001, "inWayToClient": 4,
+            }])
 
         write_table = fact_import._write_table
 
@@ -583,6 +589,21 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
             assert await session.scalar(select(User.id).where(User.email == SHOWCASE_EMAIL)) is None
             assert await session.scalar(select(func.count()).select_from(DemoStockDaily)) == 1
 
+        writer = fact_import.save_stocks
+
+        async def fail_after_current_stock(session, *args, **kwargs):
+            await writer(session, *args, **kwargs)
+            raise RuntimeError("искусственный отказ после записи текущих остатков")
+
+        with monkeypatch.context() as inject:
+            inject.setattr(fact_import, "save_stocks", fail_after_current_stock)
+            with pytest.raises(RuntimeError, match="после записи текущих остатков"):
+                await fact_import.import_test_facts(url, **args)
+        async with AsyncSession(engine) as session:
+            assert await session.scalar(select(User.id).where(User.email == SHOWCASE_EMAIL)) is None
+            assert await session.scalar(select(func.count()).select_from(DemoStockDaily)) == 1
+            assert await session.scalar(select(func.count()).select_from(WbStock)) == 1
+
         outcomes = await asyncio.gather(
             fact_import.import_test_facts(url, **args),
             fact_import.import_test_facts(url, **args),
@@ -612,7 +633,28 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
             }
             assert sum(q for d, _, q in actual_history if d == date(2026, 11, 22)) == 910
             assert (await session.get(DemoStockDaily, other_key)).stock_end == 999
-            assert await session.scalar(select(func.count()).select_from(WbStock)) == 0
+            current = (await session.execute(select(WbStock).where(
+                WbStock.token_id == installation.token_id
+            ))).scalars().all()
+            assert len(current) == 8
+            latest = {n: q for d, n, q in actual_history if d == date(2026, 11, 22)}
+            assert {row.nm_id: row.quantity for row in current} == latest
+            assert all(row.warehouse_name == "Демо — склад" and row.user_id == installation.user_id
+                       and row.in_way_to_client is row.in_way_from_client is None for row in current)
+            inventory = await get_inventory_replenishment(
+                session, user_id=installation.user_id, today=date(2026, 11, 23),
+                scope=DashboardAccountScope((installation.token_id, live_token_id), synthetic_demo=True),
+            )
+            assert inventory["summary"]["products"] == 8 and inventory["summary"]["stock_units"] == 910
+            assert inventory["summary"]["in_way_to_client"] is inventory["summary"]["in_way_from_client"] is None
+            assert {r["nm_id"]: r["stock_units"] for r in inventory["items"]} == latest
+            assert all(r["in_way_to_client"] is r["in_way_from_client"] is None for r in inventory["items"])
+            live = await get_inventory_replenishment(
+                session, user_id=live_user_id, today=date(2026, 11, 23),
+                scope=DashboardAccountScope((live_token_id,)),
+            )
+            assert live["summary"]["stock_units"] == 1001
+            assert live["summary"]["in_way_to_client"] == 4 and live["summary"]["in_way_from_client"] == 0
             stock_key = (installation.id, sample_day["snapshot_date"], sample_day["nm_id"])
             async with session.begin_nested():
                 with pytest.raises(IntegrityError):
@@ -627,6 +669,7 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
                         await session.flush()
             stock_row = await session.get(DemoStockDaily, stock_key)
             stock_row.stock_end += 1
+            current_stock_id = current[0].id
             assert await load_ready_showcase(session) is None
             demo_token = await session.get(APIToken, installation.token_id)
             assert demo_token.encrypted_token is None and not demo_token.is_valid
@@ -682,6 +725,13 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
             damaged_stock = await session.get(DemoStockDaily, stock_key)
             assert damaged_stock.stock_end == sample_day["stock_end"] + 1
             damaged_stock.stock_end = sample_day["stock_end"]
+            (await session.get(WbStock, current_stock_id)).in_way_from_client = 0
+        with pytest.raises(ValueError, match="Текущие демо-остатки отличаются"):
+            await fact_import.import_test_facts(url, **args)
+        async with AsyncSession(engine) as session, session.begin():
+            damaged_current = await session.get(WbStock, current_stock_id)
+            assert damaged_current.in_way_from_client == 0
+            damaged_current.in_way_from_client = None
             (await session.get(WbPriceChange, damaged_price)).previous_observed_at = None
         with pytest.raises(ValueError, match="история демо-цен отличается"):
             await fact_import.import_test_facts(url, **args)

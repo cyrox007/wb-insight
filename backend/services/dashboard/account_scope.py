@@ -19,6 +19,7 @@ class DashboardAccountUnavailableError(ValueError):
 class DashboardAccountScope:
     token_ids: tuple[UUID, ...]
     selected_token_id: UUID | None = None
+    synthetic_demo: bool = False
 
     def apply(self, query, token_column):
         if not self.token_ids:
@@ -124,6 +125,7 @@ def _checked_demo_scope(
     return DashboardAccountScope(
         token_ids=(demo_token_id,),
         selected_token_id=requested_token_id,
+        synthetic_demo=True,
     )
 
 async def resolve_dashboard_request_scope(

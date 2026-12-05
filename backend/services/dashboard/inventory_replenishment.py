@@ -26,8 +26,8 @@ class InventoryRecommendation:
     nm_id: int
     product_name: str | None
     stock_units: int
-    in_way_to_client: int
-    in_way_from_client: int
+    in_way_to_client: int | None
+    in_way_from_client: int | None
     orders_30d: int
     orders_per_day: float
     coverage_days: float | None
@@ -43,8 +43,8 @@ class InventoryRecommendation:
 class InventorySummary:
     products: int
     stock_units: int
-    in_way_to_client: int
-    in_way_from_client: int
+    in_way_to_client: int | None
+    in_way_from_client: int | None
     critical_products: int
     replenish_products: int
     no_demand_products: int
@@ -60,8 +60,8 @@ def calculate_inventory_recommendation(
     stock_units: int,
     orders_count: int,
     product_name: str | None = None,
-    in_way_to_client: int = 0,
-    in_way_from_client: int = 0,
+    in_way_to_client: int | None = 0,
+    in_way_from_client: int | None = 0,
     lookback_days: int = DEFAULT_LOOKBACK_DAYS,
     critical_days: int = DEFAULT_CRITICAL_DAYS,
     target_days: int = DEFAULT_TARGET_DAYS,
@@ -109,8 +109,8 @@ def calculate_inventory_recommendation(
         nm_id=nm_id,
         product_name=product_name,
         stock_units=stock,
-        in_way_to_client=max(int(in_way_to_client or 0), 0),
-        in_way_from_client=max(int(in_way_from_client or 0), 0),
+        in_way_to_client=None if in_way_to_client is None else max(int(in_way_to_client), 0),
+        in_way_from_client=None if in_way_from_client is None else max(int(in_way_from_client), 0),
         orders_30d=orders,
         orders_per_day=round(daily_orders, 2),
         coverage_days=None if coverage is None else round(coverage, 1),
@@ -223,8 +223,8 @@ async def get_inventory_replenishment(
                 nm_id=nm_id,
                 product_name=titles_by_nm.get(nm_id),
                 stock_units=stock.get("stock_units", 0),
-                in_way_to_client=stock.get("in_way_to_client", 0),
-                in_way_from_client=stock.get("in_way_from_client", 0),
+                in_way_to_client=None if scope.synthetic_demo else stock.get("in_way_to_client", 0),
+                in_way_from_client=None if scope.synthetic_demo else stock.get("in_way_from_client", 0),
                 orders_count=orders_by_nm.get(nm_id, 0),
                 lookback_days=lookback_days,
                 critical_days=critical_days,
@@ -252,8 +252,8 @@ async def get_inventory_replenishment(
     summary = InventorySummary(
         products=len(items),
         stock_units=sum(item.stock_units for item in items),
-        in_way_to_client=sum(item.in_way_to_client for item in items),
-        in_way_from_client=sum(item.in_way_from_client for item in items),
+        in_way_to_client=None if scope.synthetic_demo else sum(item.in_way_to_client or 0 for item in items),
+        in_way_from_client=None if scope.synthetic_demo else sum(item.in_way_from_client or 0 for item in items),
         critical_products=sum(
             item.status in {"out_of_stock", "critical"} for item in items
         ),

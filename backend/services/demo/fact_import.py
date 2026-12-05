@@ -18,6 +18,7 @@ from models.wb_operational import WbOrder, WbSale
 from models.wb_price import WbPriceChange, WbPriceCurrent
 from models.wb_product import WbProduct
 from models.wb_report import WbRealizationReport
+from models.wb_stock import WbStock
 from services.cost_price_service import upsert_cost_prices
 from services.demo.fact_projection import DayFacts
 from services.demo_provisioning import (
@@ -27,6 +28,7 @@ from services.demo_provisioning import (
 
 
 from services.wb_price_service import PRICE_FIELDS, normalize_price_goods, save_price_snapshot
+from services.wb_stock_service import save_stocks
 
 
 # Stable transaction-wide lock for the one reserved showcase identity.
@@ -205,6 +207,43 @@ async def _write_stock_history(
     return len(expected)
 
 
+async def _write_current_stock(session: AsyncSession, installation: DemoInstallation) -> int:
+    daily = DemoStockDaily
+    latest = (await session.execute(select(daily.nm_id, daily.stock_end).where(
+        daily.installation_id == installation.id, daily.snapshot_date == installation.period_to,
+    ).order_by(daily.nm_id))).all()
+    if len(latest) != 8:
+        raise ValueError("Неполный последний снимок демо-остатков")
+
+    model = WbStock
+    # Идентификаторы склада и размера нужны только как технический ключ отдельного демо-кабинета.
+    demo_bucket = 1
+    warehouse_label = "Демо — склад"
+    expected = {(nm_id, demo_bucket, demo_bucket, warehouse_label, stock_end) for nm_id, stock_end in latest}
+    query = select(
+        model.nm_id, model.chrt_id, model.warehouse_id, model.warehouse_name, model.quantity,
+        model.user_id, model.region_name, model.in_way_to_client, model.in_way_from_client,
+        model.price, model.last_change_date,
+    ).where(model.token_id == installation.token_id)
+
+    def verify(rows):
+        if (len(rows) != len(expected) or {tuple(row[:5]) for row in rows} != expected
+                or any(row.user_id != installation.user_id or any(v is not None for v in row[6:]) for row in rows)):
+            raise ValueError("Текущие демо-остатки отличаются от проверенного набора")
+
+    actual = (await session.execute(query)).all()
+    if actual:
+        verify(actual)
+        return 0
+    await save_stocks(session, installation.user_id, installation.token_id, [
+        {"nmId": nm_id, "chrtId": demo_bucket, "warehouseId": demo_bucket,
+         "warehouseName": warehouse_label, "quantity": stock_end}
+        for nm_id, stock_end in latest
+    ], preserve_unknown_transit=True)
+    verify((await session.execute(query)).all())
+    return len(expected)
+
+
 async def import_test_facts(
     url: URL, *, app_env: str, days: tuple[DayFacts, ...], catalog: dict, costs: tuple[dict, ...],
     prices: tuple[tuple[datetime, list[dict]], ...], stock: tuple[dict, ...],
@@ -243,6 +282,7 @@ async def import_test_facts(
             counts.update(await _write_costs(session, account.id, catalog, costs))
             counts.update(await _write_prices(session, account.id, token.id, catalog, prices))
             counts["stock_history"] = await _write_stock_history(session, installation, catalog, stock)
+            counts["current_stock"] = await _write_current_stock(session, installation)
             return counts
     finally:
         await engine.dispose()
