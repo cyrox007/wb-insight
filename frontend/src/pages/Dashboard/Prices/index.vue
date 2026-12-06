@@ -187,7 +187,7 @@
 import { computed, onMounted, ref } from 'vue'
 import PriceService from '@/API/Dashboard/PriceService.js'
 import DashboardState from '@/components/DashboardState.vue'
-import { formatFiniteNumber, toFiniteNumber } from '@/utils/safeNumber'
+import { formatFiniteNumber, formatMoney, formatPriceRange } from '@/utils/safeNumber'
 
 const isLoading = ref(false)
 const hasLoadedOnce = ref(false)
@@ -233,28 +233,6 @@ const formatPercent = (value) => `${formatFiniteNumber(value, {
   maximumFractionDigits: 2,
   fallback: '0',
 })}%`
-
-const currencySymbol = (currency) => currency === 'RUB' || !currency ? '₽' : currency
-
-const formatMoney = (value, currency) => {
-  const numeric = toFiniteNumber(value)
-  if (numeric === null) return '—'
-  return `${formatFiniteNumber(numeric, {
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 2,
-  })} ${currencySymbol(currency)}`
-}
-
-const formatPriceRange = (range, currency) => {
-  if (!range || range.min == null) return '—'
-  const minValue = toFiniteNumber(range.min)
-  const maxValue = toFiniteNumber(range.max)
-  if (minValue === null) return '—'
-  if (maxValue === null || minValue === maxValue) {
-    return formatMoney(minValue, currency)
-  }
-  return `${formatMoney(minValue, currency)} – ${formatMoney(maxValue, currency)}`
-}
 
 const formatDateTime = (value) => {
   if (!value) return '—'

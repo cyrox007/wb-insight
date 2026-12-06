@@ -27,3 +27,25 @@ export function formatFiniteNumber(
 export function finiteOrZero(value) {
   return toFiniteNumber(value, 0)
 }
+
+const currencySymbol = (currency) => currency === 'RUB' || !currency ? '₽' : currency
+
+export const formatMoney = (value, currency) => {
+  const numeric = toFiniteNumber(value)
+  if (numeric === null) return '—'
+  return `${formatFiniteNumber(numeric, {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  })} ${currencySymbol(currency)}`
+}
+
+export const formatPriceRange = (range, currency) => {
+  if (!range || range.min == null) return '—'
+  const minValue = toFiniteNumber(range.min)
+  const maxValue = toFiniteNumber(range.max)
+  if (minValue === null) return '—'
+  if (maxValue === null || minValue === maxValue) {
+    return formatMoney(minValue, currency)
+  }
+  return `${formatMoney(minValue, currency)} – ${formatMoney(maxValue, currency)}`
+}

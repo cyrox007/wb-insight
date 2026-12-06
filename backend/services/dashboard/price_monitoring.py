@@ -66,11 +66,15 @@ async def get_price_monitoring(
     user_id: UUID,
     scope: DashboardAccountScope,
     now: datetime | None = None,
+    history_start: datetime | None = None,
 ) -> dict:
     current_time = now or datetime.now(timezone.utc)
-    history_from = current_time - timedelta(days=HISTORY_WINDOW_DAYS)
+    rolling_from = current_time - timedelta(days=HISTORY_WINDOW_DAYS)
+    history_from = history_start if history_start is not None else rolling_from
 
     current_query = select(WbPriceCurrent).where(WbPriceCurrent.user_id == user_id)
+    if history_start is not None:
+        current_query = current_query.where(WbPriceCurrent.observed_at <= current_time)
     current_rows = list(
         (
             await session.execute(scope.apply(current_query, WbPriceCurrent.token_id))
@@ -85,6 +89,8 @@ async def get_price_monitoring(
         )
         .order_by(WbPriceChange.changed_at.desc(), WbPriceChange.id.desc())
     )
+    if history_start is not None:
+        history_query = history_query.where(WbPriceChange.changed_at <= current_time)
     history_rows = list(
         (
             await session.execute(scope.apply(history_query, WbPriceChange.token_id))
@@ -110,8 +116,12 @@ async def get_price_monitoring(
         row.id: (row.label or "Wildberries") for row in token_rows
     }
 
+    # Полная история демо не меняет смысл прежних полей *_30d.
+    rolling_rows = history_rows if history_start is None else [
+        row for row in history_rows if row.changed_at >= rolling_from
+    ]
     history_by_product: dict[tuple[UUID, int], list[WbPriceChange]] = defaultdict(list)
-    for change in history_rows:
+    for change in rolling_rows:
         history_by_product[(change.token_id, change.nm_id)].append(change)
 
     current_by_product: dict[tuple[UUID, int], list[WbPriceCurrent]] = defaultdict(list)
@@ -165,12 +175,12 @@ async def get_price_monitoring(
 
     product_discounts = [row["discount"] for row in products]
     changed_products = {
-        (row.token_id, row.nm_id) for row in history_rows
+        (row.token_id, row.nm_id) for row in rolling_rows
     }
     summary = {
         "products": len(products),
         "sizes": len(current_rows),
-        "changes_30d": len(history_rows),
+        "changes_30d": len(rolling_rows),
         "changed_products_30d": len(changed_products),
         "avg_discount": (
             round(sum(product_discounts) / len(product_discounts), 2)
@@ -194,5 +204,8 @@ async def get_price_monitoring(
         "summary": summary,
         "products": products,
         "recent_changes": recent_changes,
-        "history_window_days": HISTORY_WINDOW_DAYS,
+        "history_window_days": (
+            (current_time.date() - history_start.astimezone(current_time.tzinfo).date()).days + 1
+            if history_start is not None else HISTORY_WINDOW_DAYS
+        ),
     }
