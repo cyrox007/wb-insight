@@ -23,6 +23,7 @@ _READ_PATHS = frozenset({
     "/dashboard/",
     "/dashboard/charts",
     "/dashboard/prices/",
+    "/dashboard/stocks/",
     "/dashboard/expenses/",
     "/dashboard/unity/",
     "/dashboard/profile/",
