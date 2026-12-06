@@ -15,19 +15,25 @@ const demoHeading = ref(null)
 let expiryTimer
 let mounted = true
 
-const demoViews = { overview: 'Обзор', economy: 'Юнит-экономика', prices: 'Цены' }
+const demoViews = { overview: 'Обзор', economy: 'Юнит-экономика', prices: 'Цены', stocks: 'Остатки' }
 const sectionContracts = {
   economy: { requiredArrays: ['table'], usePeriod: true, error: 'Не удалось загрузить юнит-экономику.' },
   prices: { requiredArrays: ['products', 'recent_changes'], error: 'Не удалось загрузить цены.' },
+  stocks: {
+    requiredArrays: ['items'],
+    validate: (data, meta) => data.period?.end_date === meta.date_to && Boolean(data.period.start_date),
+    error: 'Не удалось загрузить остатки.',
+  },
 }
 const period = computed(() => demoOverview.value?.meta)
 const demoEconomy = computed(() => sectionData.value.economy)
 const demoPrices = computed(() => sectionData.value.prices)
+const demoStocks = computed(() => sectionData.value.stocks)
 const economySummary = computed(() => demoEconomy.value?.summary)
 const formatDemoDate = new Intl.DateTimeFormat('ru-RU', {
   timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', year: 'numeric',
 })
-function priceChangeDate(value) {
+function demoDate(value) {
   const date = new Date(value)
   return value && Number.isFinite(date.getTime()) ? formatDemoDate.format(date) : '—'
 }
@@ -48,6 +54,18 @@ const economyStats = computed(() => {
     { label: 'Себестоимость', value: d?.cost_price, unit: ' ₽' },
     { label: 'Прибыль на единицу', value: d?.profit_per_unit, unit: ' ₽' },
   ]
+})
+const demoMetrics = computed(() => {
+  if (demoView.value === 'overview') return overviewStats.value
+  if (demoView.value === 'economy' && economySummary.value) return economyStats.value
+  if (demoView.value === 'stocks' && demoStocks.value?.items.length) {
+    const stats = demoStocks.value.summary
+    return [
+      { label: 'На складах WB', value: stats.stock_units, unit: ' шт.' },
+      { label: 'Рекомендовано поставить', value: stats.recommended_supply_units, unit: ' шт.' },
+    ]
+  }
+  return []
 })
 const formatMetric = (value, unit = '') => {
   const formatted = formatFiniteNumber(value, { minimumFractionDigits: unit === ' ₽' ? 2 : 0, fallback: '' })
@@ -114,7 +132,8 @@ async function selectDemoView(view) {
     const response = await demo.read(view, params)
     if (!mounted || period.value !== expected || !response) return
     if (!matchesDemoPeriod(response.meta, expected) || !response.data?.summary ||
-        !contract.requiredArrays.every((key) => Array.isArray(response.data[key]))) {
+        !contract.requiredArrays.every((key) => Array.isArray(response.data[key])) ||
+        (contract.validate && !contract.validate(response.data, expected))) {
       throw new Error(contract.error)
     }
     sectionData.value[view] = response.data
@@ -208,7 +227,7 @@ const faqs = [
           <div class="preview-main">
             <template v-if="!demoOverview">
               <h2>Посмотрите на прибыль и расходы</h2>
-              <p>Откройте обзор, юнит-экономику и цены на примере магазина. Регистрация и подключение кабинета WB не нужны.</p>
+              <p>Откройте обзор, юнит-экономику, цены и остатки на примере магазина. Регистрация и подключение кабинета WB не нужны.</p>
               <button type="button" class="cta cta--secondary" :disabled="demoBusy" @click="openDemo">
                 {{ demoBusy ? 'Открываем…' : 'Открыть демо' }}
               </button>
@@ -222,8 +241,8 @@ const faqs = [
                   :aria-pressed="demoView === view" @click="selectDemoView(view)">{{ label }}</button>
               </nav>
               <h2 ref="demoHeading" tabindex="-1">{{ demoViews[demoView] }}</h2>
-              <dl v-if="demoView === 'overview' || (demoView === 'economy' && economySummary)" class="demo-metrics">
-                <div v-for="metric in demoView === 'overview' ? overviewStats : economyStats" :key="metric.label">
+              <dl v-if="demoMetrics.length" class="demo-metrics">
+                <div v-for="metric in demoMetrics" :key="metric.label">
                   <dt>{{ metric.label }}</dt>
                   <dd>{{ formatMetric(metric.value, metric.unit) }}</dd>
                 </div>
@@ -281,11 +300,36 @@ const faqs = [
                         {{ formatMoney(change.previous_discounted_price, change.currency) }}
                         → {{ formatMoney(change.discounted_price, change.currency) }}
                       </span>
-                      <time :datetime="change.changed_at" class="demo-caption">{{ priceChangeDate(change.changed_at) }}</time>
+                      <time :datetime="change.changed_at" class="demo-caption">{{ demoDate(change.changed_at) }}</time>
                     </li>
                   </ul>
                 </details>
                 <p v-else>За демонстрационный период изменений цен нет.</p>
+              </template>
+              <template v-else-if="demoView === 'stocks' && demoStocks">
+                <p>
+                  Снимок на {{ demoDate(demoStocks.period.end_date) }}.
+                  Рекомендации рассчитаны по заказам
+                  с {{ demoDate(demoStocks.period.start_date) }} по {{ demoDate(demoStocks.period.end_date) }}.
+                </p>
+                <p v-if="demoStocks.summary.in_way_to_client == null && demoStocks.summary.in_way_from_client == null">
+                  Данных о товарах в пути нет.
+                </p>
+                <table v-if="demoStocks.items.length" class="demo-products">
+                  <caption>Остатки по товарам</caption>
+                  <thead><tr><th scope="col">Товар</th><th scope="col">На складе</th><th scope="col">Поставить</th></tr></thead>
+                  <tbody>
+                    <tr v-for="item in demoStocks.items" :key="item.nm_id">
+                      <th scope="row">
+                        {{ item.product_name || 'Без названия' }}
+                        <small class="demo-caption">Артикул WB: {{ item.nm_id }}</small>
+                      </th>
+                      <td>{{ formatMetric(item.stock_units) }}</td>
+                      <td>{{ formatMetric(item.recommended_supply_units) }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+                <p v-else>В демонстрационных данных пока нет остатков.</p>
               </template>
             </template>
           </div>
