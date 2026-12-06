@@ -226,7 +226,7 @@ async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
     from app import create_app
     from core import demo_access
     from core.database import Database
-    from handlers.dashboard import main_handler, prices_handler
+    from handlers.dashboard import inventory_handler, main_handler, prices_handler
     from services.demo_provisioning import (
         SHOWCASE_FIXTURE_PERIOD, SHOWCASE_FIXTURE_SHA256, SHOWCASE_FIXTURE_VERSION,
         load_ready_showcase, provision_showcase,
@@ -290,14 +290,30 @@ async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
                         route_calls.append("overview")
                         return {"stats": {}, "base_stats": {}}
 
+                    async def stocks(session, *, user_id, scope, today):
+                        assert user_id == installation.user_id
+                        assert scope.token_ids == (installation.token_id,)
+                        assert scope.synthetic_demo
+                        assert today == date(2026, 11, 23)
+                        assert await session.scalar(text("SHOW transaction_read_only")) == "on"
+                        route_calls.append("stocks")
+                        return {"items": []}
+
                     monkeypatch.setattr(prices_handler, "get_price_monitoring", prices)
+                    monkeypatch.setattr(inventory_handler, "get_inventory_replenishment", stocks)
                     monkeypatch.setattr(main_handler, "_calculate_stats", statistics)
                     assert (await client.get("/dashboard/", headers=headers)).json()["meta"]["demo"] is True
                     assert (await client.get("/dashboard/prices/", headers=headers)).json()["meta"]["demo"] is True
                     assert (await client.get(
                         "/dashboard/prices/", params={"token_id": str(uuid4())}, headers=headers,
                     )).status_code == 403
-                    assert route_calls == ["overview", "prices"]
+                    stock_result = await client.get("/dashboard/stocks/", headers=headers)
+                    assert stock_result.status_code == 200 and stock_result.json()["meta"]["demo"] is True
+                    assert stock_result.headers["cache-control"] == "no-store"
+                    assert (await client.get(
+                        "/dashboard/stocks/", params={"token_id": str(uuid4())}, headers=headers,
+                    )).status_code == 403
+                    assert route_calls == ["overview", "prices", "stocks"]
                     profile = (await client.get("/dashboard/profile/", headers=headers)).json()
                     assert profile["user"]["permissions"] == []
                     assert "email" not in profile["user"]
