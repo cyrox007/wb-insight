@@ -273,10 +273,11 @@ async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
 
                     route_calls = []
 
-                    async def prices(session, *, user_id, scope, now):
+                    async def prices(session, *, user_id, scope, now, history_start):
                         assert user_id == installation.user_id
                         assert scope.token_ids == (installation.token_id,)
                         assert now.date() == date(2026, 11, 22)
+                        assert history_start.date() == date(2026, 8, 25)
                         assert await session.scalar(text("SHOW transaction_read_only")) == "on"
                         route_calls.append("prices")
                         return {"products": []}
@@ -473,7 +474,7 @@ def test_demo_import_refuses_every_nonlocal_or_production_target():
 @pytest.mark.skipif(os.getenv("WB_TEST_DEMO_POSTGRES") != "1", reason="isolated migrated PostgreSQL required")
 async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
     import asyncio
-    from datetime import date, datetime, timezone
+    from datetime import date, datetime, timedelta, timezone
     from decimal import Decimal
     from hashlib import sha256
     import json
@@ -1033,6 +1034,18 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
                 now=datetime(2026, 11, 22, tzinfo=timezone.utc),
             )
             assert old_report["summary"]["products"] == 8 and old_report["recent_changes"] == []
+            demo_period = await get_price_monitoring(
+                session, user_id=demo_user_id, scope=scope,
+                now=datetime(2026, 11, 22, 23, 59, tzinfo=prices[0][0].tzinfo), history_start=old_at,
+            )
+            assert demo_period["history_window_days"] == 90
+            assert demo_period["summary"]["changes_30d"] == 0
+            assert demo_period["recent_changes"] == report["recent_changes"]
+            earlier = await get_price_monitoring(
+                session, user_id=demo_user_id, scope=scope, now=new_at - timedelta(seconds=1),
+                history_start=old_at,
+            )
+            assert earlier["products"] == earlier["recent_changes"] == []
             assert {r["token_id"] for r in report["products"]} == {str(demo_token_id)}
             expected_changes = {r["demo_nm_id"]: Decimal(r["price"]) for r in fixture["products"]}
             for item in report["recent_changes"]:

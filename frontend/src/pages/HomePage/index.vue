@@ -1,23 +1,36 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
 import { useDemoStore } from '@/stores/demo'
-import { formatFiniteNumber } from '@/utils/safeNumber'
+import { formatFiniteNumber, formatMoney, formatPriceRange } from '@/utils/safeNumber'
 
 const demo = useDemoStore()
 const demoBusy = ref(false)
 const demoError = ref('')
 const demoOverview = ref(null)
-const demoEconomy = ref(null)
-const economyBusy = ref(false)
-const economyError = ref('')
+const sectionData = ref({})
+const sectionBusy = ref({})
+const sectionError = ref({})
 const demoView = ref('overview')
 const demoHeading = ref(null)
 let expiryTimer
 let mounted = true
 
-const demoViews = { overview: 'Обзор', economy: 'Юнит-экономика' }
+const demoViews = { overview: 'Обзор', economy: 'Юнит-экономика', prices: 'Цены' }
+const sectionContracts = {
+  economy: { requiredArrays: ['table'], usePeriod: true, error: 'Не удалось загрузить юнит-экономику.' },
+  prices: { requiredArrays: ['products', 'recent_changes'], error: 'Не удалось загрузить цены.' },
+}
 const period = computed(() => demoOverview.value?.meta)
+const demoEconomy = computed(() => sectionData.value.economy)
+const demoPrices = computed(() => sectionData.value.prices)
 const economySummary = computed(() => demoEconomy.value?.summary)
+const formatDemoDate = new Intl.DateTimeFormat('ru-RU', {
+  timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', year: 'numeric',
+})
+function priceChangeDate(value) {
+  const date = new Date(value)
+  return value && Number.isFinite(date.getTime()) ? formatDemoDate.format(date) : '—'
+}
 const overviewStats = computed(() => {
   const d = demoOverview.value?.stats
   return [
@@ -52,9 +65,9 @@ function clearDemo() {
   clearTimeout(expiryTimer)
   demo.end()
   demoOverview.value = null
-  demoEconomy.value = null
-  economyError.value = ''
-  economyBusy.value = false
+  sectionData.value = {}
+  sectionError.value = {}
+  sectionBusy.value = {}
   demoView.value = 'overview'
 }
 
@@ -92,26 +105,29 @@ async function openDemo() {
 async function selectDemoView(view) {
   demoView.value = view
   const expected = period.value
-  if (view !== 'economy' || !expected || demoEconomy.value || economyBusy.value) return
-  economyBusy.value = true
-  economyError.value = ''
+  const contract = sectionContracts[view]
+  if (!contract || !expected || sectionData.value[view] || sectionBusy.value[view]) return
+  sectionBusy.value[view] = true
+  sectionError.value[view] = ''
   try {
-    const response = await demo.read('economy', { start_date: expected.date_from, end_date: expected.date_to })
+    const params = contract.usePeriod ? { start_date: expected.date_from, end_date: expected.date_to } : {}
+    const response = await demo.read(view, params)
     if (!mounted || period.value !== expected || !response) return
-    if (!matchesDemoPeriod(response.meta, expected) || !response.data?.summary || !Array.isArray(response.data.table)) {
-      throw new Error('Данные юнит-экономики не готовы.')
+    if (!matchesDemoPeriod(response.meta, expected) || !response.data?.summary ||
+        !contract.requiredArrays.every((key) => Array.isArray(response.data[key]))) {
+      throw new Error(contract.error)
     }
-    demoEconomy.value = response.data
+    sectionData.value[view] = response.data
   } catch {
     if (!mounted || period.value !== expected) return
     if (!demo.accessToken) {
       clearDemo()
       demoError.value = 'Демонстрационная сессия завершилась. Откройте демо ещё раз.'
     } else {
-      economyError.value = 'Не удалось загрузить юнит-экономику.'
+      sectionError.value[view] = contract.error
     }
   } finally {
-    if (period.value === expected) economyBusy.value = false
+    if (period.value === expected) sectionBusy.value[view] = false
   }
 }
 
@@ -192,7 +208,7 @@ const faqs = [
           <div class="preview-main">
             <template v-if="!demoOverview">
               <h2>Посмотрите на прибыль и расходы</h2>
-              <p>Откройте обзор и юнит-экономику на примере магазина. Регистрация и подключение кабинета WB не нужны.</p>
+              <p>Откройте обзор, юнит-экономику и цены на примере магазина. Регистрация и подключение кабинета WB не нужны.</p>
               <button type="button" class="cta cta--secondary" :disabled="demoBusy" @click="openDemo">
                 {{ demoBusy ? 'Открываем…' : 'Открыть демо' }}
               </button>
@@ -206,7 +222,7 @@ const faqs = [
                   :aria-pressed="demoView === view" @click="selectDemoView(view)">{{ label }}</button>
               </nav>
               <h2 ref="demoHeading" tabindex="-1">{{ demoViews[demoView] }}</h2>
-              <dl v-if="demoView === 'overview' || economySummary" class="demo-metrics">
+              <dl v-if="demoView === 'overview' || (demoView === 'economy' && economySummary)" class="demo-metrics">
                 <div v-for="metric in demoView === 'overview' ? overviewStats : economyStats" :key="metric.label">
                   <dt>{{ metric.label }}</dt>
                   <dd>{{ formatMetric(metric.value, metric.unit) }}</dd>
@@ -215,26 +231,61 @@ const faqs = [
               <p v-if="demoView === 'overview' && demoOverview.stats.profit?.complete === false">
                 {{ demoOverview.stats.profit.warning || 'Не все расходы учтены.' }}
               </p>
-              <template v-if="demoView === 'economy'">
-                <p v-if="economyBusy" role="status">Загружаем юнит-экономику…</p>
-                <div v-else-if="economyError">
-                  <p role="alert">{{ economyError }}</p>
-                  <button type="button" class="cta cta--secondary" @click="selectDemoView('economy')">Повторить</button>
-                </div>
-                <template v-else-if="demoEconomy">
-                  <p v-if="economySummary.profit_complete === false">{{ economySummary.profit_warning || 'Не все расходы учтены.' }}</p>
-                  <table v-if="demoEconomy.table.length" class="demo-products">
-                    <caption>Прибыль по товарам</caption>
-                    <thead><tr><th scope="col">Артикул WB</th><th scope="col">Прибыль</th></tr></thead>
-                    <tbody>
-                      <tr v-for="row in demoEconomy.table" :key="row.wb_article">
-                        <th scope="row">{{ row.wb_article ?? 'Без артикула' }}</th>
-                        <td>{{ formatMetric(row.profit, ' ₽') }}</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                  <p v-else>За этот период данных по товарам нет.</p>
-                </template>
+              <p v-if="sectionBusy[demoView]" role="status">Загружаем раздел…</p>
+              <div v-else-if="sectionError[demoView]">
+                <p role="alert">{{ sectionError[demoView] }}</p>
+                <button type="button" class="cta cta--secondary" @click="selectDemoView(demoView)">Повторить</button>
+              </div>
+              <template v-else-if="demoView === 'economy' && demoEconomy">
+                <p v-if="economySummary.profit_complete === false">{{ economySummary.profit_warning || 'Не все расходы учтены.' }}</p>
+                <table v-if="demoEconomy.table.length" class="demo-products">
+                  <caption>Прибыль по товарам</caption>
+                  <thead><tr><th scope="col">Артикул WB</th><th scope="col">Прибыль</th></tr></thead>
+                  <tbody>
+                    <tr v-for="row in demoEconomy.table" :key="row.wb_article">
+                      <th scope="row">{{ row.wb_article ?? 'Без артикула' }}</th>
+                      <td>{{ formatMetric(row.profit, ' ₽') }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+                <p v-else>За этот период данных по товарам нет.</p>
+              </template>
+              <template v-else-if="demoView === 'prices' && demoPrices">
+                <p>Последние цены в демонстрационном периоде. У товара с несколькими размерами цены могут различаться.</p>
+                <table v-if="demoPrices.products.length" class="demo-products">
+                  <caption>Цены товаров</caption>
+                  <thead><tr><th scope="col">Товар</th><th scope="col">Со скидкой</th></tr></thead>
+                  <tbody>
+                    <tr v-for="item in demoPrices.products" :key="item.nm_id">
+                      <th scope="row">
+                        {{ item.product_name || item.vendor_code || 'Без названия' }}
+                        <small class="demo-caption">Артикул WB: {{ item.nm_id }}</small>
+                      </th>
+                      <td>
+                        {{ formatPriceRange(item.discounted_price, item.currency) }}
+                        <small class="demo-caption">Без скидки: {{ formatPriceRange(item.base_price, item.currency) }}</small>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+                <p v-else>В демонстрационных данных пока нет цен.</p>
+                <details v-if="demoPrices.recent_changes.length" class="demo-price-history">
+                  <summary>Последние изменения цен ({{ demoPrices.recent_changes.length }})</summary>
+                  <p>За демонстрационный период ({{ demoPrices.history_window_days }} дней).</p>
+                  <ul>
+                    <li v-for="change in demoPrices.recent_changes"
+                      :key="[change.nm_id, change.size_id, change.changed_at].join(':')">
+                      <strong>{{ change.product_name || change.vendor_code || change.nm_id }}</strong>
+                      <small v-if="change.tech_size_name" class="demo-caption">Размер: {{ change.tech_size_name }}</small>
+                      <span>
+                        {{ formatMoney(change.previous_discounted_price, change.currency) }}
+                        → {{ formatMoney(change.discounted_price, change.currency) }}
+                      </span>
+                      <time :datetime="change.changed_at" class="demo-caption">{{ priceChangeDate(change.changed_at) }}</time>
+                    </li>
+                  </ul>
+                </details>
+                <p v-else>За демонстрационный период изменений цен нет.</p>
               </template>
             </template>
           </div>
@@ -427,6 +478,12 @@ const faqs = [
 .demo-products caption { font-weight:700; text-align:left; margin:0 0 6px; }
 .demo-products th,.demo-products td { padding:7px 5px; border-bottom:1px solid var(--line); text-align:left; }
 .demo-products tr > :last-child { text-align:right; }
+.demo-caption { display:block; font-size:11px; color:var(--muted); font-weight:400; margin-top:3px; }
+.demo-price-history { margin-top:18px; font-size:13px; }
+.demo-price-history summary { cursor:pointer; font-weight:700; padding:8px 0; }
+.demo-price-history p { margin:6px 0 0; }
+.demo-price-history ul { padding:0; margin:4px 0 0; list-style:none; }
+.demo-price-history li { display:grid; gap:4px; padding:8px 0; border-top:1px solid var(--line); }
 
 .section { padding: 96px 0; }
 .section--soft { background: var(--soft); border-top:1px solid var(--line); border-bottom:1px solid var(--line); }

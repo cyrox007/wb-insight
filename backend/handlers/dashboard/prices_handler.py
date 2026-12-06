@@ -1,4 +1,4 @@
-from datetime import datetime, time, timezone
+from datetime import datetime, time
 from typing import Optional
 from uuid import UUID
 
@@ -13,6 +13,7 @@ from services.dashboard.account_scope import (
     resolve_dashboard_request_scope,
 )
 from services.dashboard.price_monitoring import get_price_monitoring
+from services.demo.fact_projection import MOSCOW
 from utils.responce_helps import response_error, response_success
 
 
@@ -39,7 +40,10 @@ async def get_prices_dashboard(
         )
 
     installation = getattr(request.state, "demo_installation", None)
-    options = {"now": datetime.combine(installation.period_to, time.max, tzinfo=timezone.utc)} if installation else {}
+    options = {
+        "now": datetime.combine(installation.period_to, time.max, tzinfo=MOSCOW),
+        "history_start": datetime.combine(installation.period_from, time.min, tzinfo=MOSCOW),
+    } if installation else {}
     data = await get_price_monitoring(
         db_session,
         user_id=user_id,
