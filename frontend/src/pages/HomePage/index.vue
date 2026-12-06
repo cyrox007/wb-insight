@@ -1,38 +1,87 @@
 <script setup>
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
 import { useDemoStore } from '@/stores/demo'
+import { formatFiniteNumber } from '@/utils/safeNumber'
 
 const demo = useDemoStore()
 const demoBusy = ref(false)
 const demoError = ref('')
 const demoOverview = ref(null)
-const demoOpened = ref(false)
+const demoEconomy = ref(null)
+const economyBusy = ref(false)
+const economyError = ref('')
+const demoView = ref('overview')
+const demoHeading = ref(null)
 let expiryTimer
 let mounted = true
-const demoAmount = computed(() => {
-  const value = demoOverview.value?.stats?.revenue?.value
-  if (!Number.isFinite(value)) return null
-  return new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB' }).format(value)
+
+const demoViews = { overview: 'Обзор', economy: 'Юнит-экономика' }
+const period = computed(() => demoOverview.value?.meta)
+const economySummary = computed(() => demoEconomy.value?.summary)
+const overviewStats = computed(() => {
+  const d = demoOverview.value?.stats
+  return [
+    { label: 'Выручка', value: d?.revenue?.value, unit: ' ₽' },
+    { label: 'Прибыль после налога', value: d?.profit?.value, unit: ' ₽' },
+    { label: 'Маржинальность', value: d?.marginality?.value, unit: '%' },
+    { label: 'Заказано, шт.', value: d?.ordered_units?.value },
+  ]
 })
+const economyStats = computed(() => {
+  const d = economySummary.value
+  return [
+    { label: 'Налог', value: d?.tax, unit: ' ₽' },
+    { label: 'Прибыль после налога', value: d?.profit, unit: ' ₽' },
+    { label: 'Себестоимость', value: d?.cost_price, unit: ' ₽' },
+    { label: 'Прибыль на единицу', value: d?.profit_per_unit, unit: ' ₽' },
+  ]
+})
+const formatMetric = (value, unit = '') => {
+  const formatted = formatFiniteNumber(value, { minimumFractionDigits: unit === ' ₽' ? 2 : 0, fallback: '' })
+  return formatted ? formatted + unit : '—'
+}
+
+function matchesDemoPeriod(meta, expected) {
+  return meta?.demo === true && meta.read_only === true &&
+    Boolean(expected?.date_from && expected?.date_to) &&
+    meta.date_from === expected.date_from && meta.date_to === expected.date_to &&
+    meta.fixture_version === expected.fixture_version
+}
+
+function clearDemo() {
+  clearTimeout(expiryTimer)
+  demo.end()
+  demoOverview.value = null
+  demoEconomy.value = null
+  economyError.value = ''
+  economyBusy.value = false
+  demoView.value = 'overview'
+}
 
 async function openDemo() {
-  if (demoBusy.value) return
+  if (demoBusy.value || demoOverview.value) return
+  clearDemo()
   demoBusy.value = true
   demoError.value = ''
-  demoOverview.value = null
-  clearTimeout(expiryTimer)
   try {
     const meta = await demo.start()
     if (!meta || !mounted) return
-    demoOpened.value = true
     expiryTimer = setTimeout(() => {
-      demo.end()
-      demoOverview.value = null
-      demoError.value = 'Демонстрационная сессия истекла.'
+      clearDemo()
+      demoError.value = 'Демонстрационная сессия истекла. Откройте демо ещё раз.'
     }, Math.max(0, demo.expiresAt - Date.now()))
-    demoOverview.value = await demo.read('overview')
+    const response = await demo.read('overview')
+    if (!mounted || !response) return
+    if (!matchesDemoPeriod(response.meta, meta) || !response.stats) {
+      throw new Error('Данные обзора не готовы.')
+    }
+    demoOverview.value = response
+    await nextTick()
+    demoHeading.value?.focus()
   } catch (error) {
-    if (mounted) demoError.value = error?.message === 'Failed to fetch'
+    if (!mounted || demoError.value) return
+    clearDemo()
+    demoError.value = error?.message === 'Failed to fetch'
       ? 'Не удалось подключиться к демонстрации.'
       : error?.message || 'Демонстрация пока недоступна.'
   } finally {
@@ -40,10 +89,35 @@ async function openDemo() {
   }
 }
 
+async function selectDemoView(view) {
+  demoView.value = view
+  const expected = period.value
+  if (view !== 'economy' || !expected || demoEconomy.value || economyBusy.value) return
+  economyBusy.value = true
+  economyError.value = ''
+  try {
+    const response = await demo.read('economy', { start_date: expected.date_from, end_date: expected.date_to })
+    if (!mounted || period.value !== expected || !response) return
+    if (!matchesDemoPeriod(response.meta, expected) || !response.data?.summary || !Array.isArray(response.data.table)) {
+      throw new Error('Данные юнит-экономики не готовы.')
+    }
+    demoEconomy.value = response.data
+  } catch {
+    if (!mounted || period.value !== expected) return
+    if (!demo.accessToken) {
+      clearDemo()
+      demoError.value = 'Демонстрационная сессия завершилась. Откройте демо ещё раз.'
+    } else {
+      economyError.value = 'Не удалось загрузить юнит-экономику.'
+    }
+  } finally {
+    if (period.value === expected) economyBusy.value = false
+  }
+}
+
 onBeforeUnmount(() => {
   mounted = false
-  clearTimeout(expiryTimer)
-  demo.end()
+  clearDemo()
 })
 
 const openRegister = () => window.dispatchEvent(new CustomEvent('wb:open-register'))
@@ -101,17 +175,8 @@ const faqs = [
             <button type="button" class="cta cta--primary" @click="openRegister">
               Попробовать бесплатно <span>→</span>
             </button>
-            <button type="button" class="cta cta--secondary" :disabled="demoBusy" @click="openDemo">
-              {{ demoBusy ? 'Открываем…' : demoOpened && !demo.accessToken ? 'Продолжить демо' : 'Открыть демо' }}
-            </button>
-            <a class="cta cta--secondary" href="#product">Посмотреть возможности</a>
+            <a class="cta cta--secondary" href="#product">Посмотреть демо</a>
           </div>
-          <p v-if="demoError" role="alert">{{ demoError }}</p>
-          <p v-else-if="demoOverview?.meta?.demo" role="status">
-            Демонстрационные данные, только чтение.
-            Период: {{ demoOverview.meta.date_from }} — {{ demoOverview.meta.date_to }}.
-            <span v-if="demoAmount">Выручка: {{ demoAmount }}.</span>
-          </p>
           <div class="hero__meta">
             <span>✓ Быстрый старт</span>
             <span>✓ Без ручной загрузки отчётов</span>
@@ -119,63 +184,61 @@ const faqs = [
           </div>
         </div>
 
-        <div class="product-preview" id="product" aria-label="Демонстрационный интерфейс WB Insight">
+        <section class="product-preview" id="product" aria-label="Демонстрационный интерфейс WB Insight">
           <div class="product-preview__top">
             <div class="preview-brand"><span class="preview-brand__mark">WB</span> Insight</div>
-            <span class="demo-badge">Демо-данные</span>
+            <span class="demo-badge">Демонстрационные данные</span>
           </div>
-          <div class="preview-layout">
-            <aside class="preview-nav">
-              <span class="active">Обзор</span>
-              <span>Юнит-экономика</span>
-              <span>Финансы</span>
-              <span>Остатки</span>
-              <span>Цены</span>
-              <span>Реклама</span>
-            </aside>
-            <div class="preview-main">
-              <div class="preview-title">
-                <div>
-                  <small>Главная</small>
-                  <strong>Обзор бизнеса</strong>
+          <div class="preview-main">
+            <template v-if="!demoOverview">
+              <h2>Посмотрите на прибыль и расходы</h2>
+              <p>Откройте обзор и юнит-экономику на примере магазина. Регистрация и подключение кабинета WB не нужны.</p>
+              <button type="button" class="cta cta--secondary" :disabled="demoBusy" @click="openDemo">
+                {{ demoBusy ? 'Открываем…' : 'Открыть демо' }}
+              </button>
+              <p v-if="demoBusy" role="status">Загружаем обзор…</p>
+              <p v-if="demoError" role="alert">{{ demoError }}</p>
+            </template>
+            <template v-else>
+              <p class="demo-period">Только чтение. Период: {{ period.date_from }} — {{ period.date_to }}.</p>
+              <nav class="demo-nav" aria-label="Разделы демонстрации">
+                <button v-for="(label, view) in demoViews" :key="view" type="button"
+                  :aria-pressed="demoView === view" @click="selectDemoView(view)">{{ label }}</button>
+              </nav>
+              <h2 ref="demoHeading" tabindex="-1">{{ demoViews[demoView] }}</h2>
+              <dl v-if="demoView === 'overview' || economySummary" class="demo-metrics">
+                <div v-for="metric in demoView === 'overview' ? overviewStats : economyStats" :key="metric.label">
+                  <dt>{{ metric.label }}</dt>
+                  <dd>{{ formatMetric(metric.value, metric.unit) }}</dd>
                 </div>
-                <span>Последние 30 дней</span>
-              </div>
-              <div class="metrics">
-                <article><small>Выручка</small><strong>1 428 320 ₽</strong><em>+12,4%</em></article>
-                <article><small>Прибыль</small><strong>312 465 ₽</strong><em>+8,7%</em></article>
-                <article><small>Маржа</small><strong>21,9%</strong><em>+2,1 п.п.</em></article>
-                <article><small>Заказы</small><strong>1 842</strong><em>+6,4%</em></article>
-              </div>
-              <div class="chart-card">
-                <div class="chart-card__head"><strong>Динамика продаж</strong><span>Выручка</span></div>
-                <svg viewBox="0 0 700 210" role="img" aria-label="Демонстрационный график продаж">
-                  <defs>
-                    <linearGradient id="area" x1="0" x2="0" y1="0" y2="1">
-                      <stop offset="0%" stop-color="#6d5dfc" stop-opacity=".25"/>
-                      <stop offset="100%" stop-color="#6d5dfc" stop-opacity="0"/>
-                    </linearGradient>
-                  </defs>
-                  <path d="M10 168 C70 150,90 154,130 131 S210 149,260 112 S330 116,380 89 S455 110,510 69 S600 91,690 38 L690 200 L10 200 Z" fill="url(#area)"/>
-                  <path d="M10 168 C70 150,90 154,130 131 S210 149,260 112 S330 116,380 89 S455 110,510 69 S600 91,690 38" fill="none" stroke="#6d5dfc" stroke-width="5" stroke-linecap="round"/>
-                </svg>
-              </div>
-              <div class="preview-bottom">
-                <div class="profit-card">
-                  <small>Структура расходов</small>
-                  <div class="donut"></div>
-                  <strong>Держите маржу под контролем</strong>
+              </dl>
+              <p v-if="demoView === 'overview' && demoOverview.stats.profit?.complete === false">
+                {{ demoOverview.stats.profit.warning || 'Не все расходы учтены.' }}
+              </p>
+              <template v-if="demoView === 'economy'">
+                <p v-if="economyBusy" role="status">Загружаем юнит-экономику…</p>
+                <div v-else-if="economyError">
+                  <p role="alert">{{ economyError }}</p>
+                  <button type="button" class="cta cta--secondary" @click="selectDemoView('economy')">Повторить</button>
                 </div>
-                <div class="top-card">
-                  <small>Товары по прибыли</small>
-                  <p><span>Футболка oversize</span><b>125 430 ₽</b></p>
-                  <p><span>Кроссовки</span><b>98 221 ₽</b></p>
-                  <p><span>Худи</span><b>60 415 ₽</b></p>
-                </div>
-              </div>
-            </div>
+                <template v-else-if="demoEconomy">
+                  <p v-if="economySummary.profit_complete === false">{{ economySummary.profit_warning || 'Не все расходы учтены.' }}</p>
+                  <table v-if="demoEconomy.table.length" class="demo-products">
+                    <caption>Прибыль по товарам</caption>
+                    <thead><tr><th scope="col">Артикул WB</th><th scope="col">Прибыль</th></tr></thead>
+                    <tbody>
+                      <tr v-for="row in demoEconomy.table" :key="row.wb_article">
+                        <th scope="row">{{ row.wb_article ?? 'Без артикула' }}</th>
+                        <td>{{ formatMetric(row.profit, ' ₽') }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                  <p v-else>За этот период данных по товарам нет.</p>
+                </template>
+              </template>
+            </template>
           </div>
-        </div>
+        </section>
       </div>
     </section>
 
@@ -343,41 +406,27 @@ const faqs = [
 .cta--white { color: #4b42e8; background: #fff; box-shadow: 0 15px 30px rgba(20,20,70,.18); }
 .hero__meta { display: flex; gap: 20px; flex-wrap: wrap; margin-top: 20px; color: var(--muted); font-size: 12px; font-weight: 650; }
 
-.product-preview { border: 1px solid rgba(112,99,255,.18); border-radius: 24px; background: color-mix(in srgb, var(--surface) 94%, transparent); box-shadow: 0 34px 80px rgba(61,48,145,.18); overflow: hidden; transform: perspective(1300px) rotateY(-2deg) rotateX(1deg); }
+.product-preview { border: 1px solid rgba(112,99,255,.18); border-radius: 24px; background: color-mix(in srgb, var(--surface) 94%, transparent); box-shadow: 0 34px 80px rgba(61,48,145,.18); overflow: hidden; }
 .product-preview__top { min-height: 54px; padding: 0 18px; display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid var(--line); }
 .preview-brand { display:flex; align-items:center; gap:8px; font-weight:900; }
 .preview-brand__mark { padding:5px 7px; color:#fff; font-size:10px; border-radius:7px; background:linear-gradient(135deg,#625bff,#8b5cf6); }
 .demo-badge { padding:6px 9px; border-radius:999px; background:color-mix(in srgb, var(--secondary-color) 11%, var(--surface)); color:var(--secondary-color); font-size:10px; font-weight:800; }
-.preview-layout { display:grid; grid-template-columns:128px 1fr; min-height:460px; }
-.preview-nav { padding:18px 10px; display:flex; flex-direction:column; gap:6px; background:var(--soft); border-right:1px solid var(--line); }
-.preview-nav span { padding:8px 9px; border-radius:8px; color:var(--muted); font-size:10px; font-weight:700; }
-.preview-nav .active { color:var(--secondary-color); background:color-mix(in srgb, var(--secondary-color) 12%, var(--surface)); }
-.preview-main { min-width:0; padding:18px; }
-.preview-title { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; }
-.preview-title div { display:flex; flex-direction:column; gap:2px; }
-.preview-title small { color:var(--text-subtle); font-size:9px; }
-.preview-title strong { font-size:14px; }
-.preview-title > span { color:var(--text-subtle); font-size:9px; padding:6px 8px; border:1px solid var(--line); border-radius:7px; }
-.metrics { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin-top:14px; }
-.metrics article { padding:10px; border:1px solid var(--line); border-radius:11px; background:var(--surface); }
-.metrics small { display:block; color:var(--text-subtle); font-size:8px; }
-.metrics strong { display:block; margin-top:3px; font-size:12px; white-space:nowrap; }
-.metrics em { display:block; margin-top:3px; color:var(--success-color); font-size:8px; font-style:normal; font-weight:800; }
-.chart-card { margin-top:10px; padding:12px; border:1px solid var(--line); border-radius:12px; }
-.chart-card__head { display:flex; justify-content:space-between; align-items:center; font-size:10px; }
-.chart-card__head span { color:var(--text-subtle); font-size:8px; }
-.chart-card svg { width:100%; height:118px; margin-top:4px; }
-.preview-bottom { display:grid; grid-template-columns:1fr 1.35fr; gap:10px; margin-top:10px; }
-.profit-card,.top-card { padding:12px; border:1px solid var(--line); border-radius:12px; min-height:110px; }
-.profit-card { display:grid; grid-template-columns:52px 1fr; gap:7px 10px; align-items:center; }
-.profit-card small { grid-column:1/-1; color:var(--text-subtle); font-size:8px; }
-.profit-card strong { font-size:9px; line-height:1.35; }
-.donut { width:46px; height:46px; border-radius:50%; background:conic-gradient(var(--secondary-color) 0 40%,var(--success-color) 40% 66%,var(--warning-color) 66% 83%,var(--border-color) 83%); position:relative; }
-.donut:after { content:""; position:absolute; inset:10px; border-radius:50%; background:var(--surface); }
-.top-card small { color:var(--text-subtle); font-size:8px; }
-.top-card p { display:flex; justify-content:space-between; gap:8px; margin-top:8px; font-size:8px; }
-.top-card span { color:var(--muted); }
-.top-card b { white-space:nowrap; }
+.preview-main { min-width:0; padding:clamp(16px, 3vw, 26px); }
+.preview-main h2 { font-size:clamp(19px, 2.2vw, 24px); margin:0 0 12px; }
+.preview-main p { color:var(--muted); line-height:1.55; margin:0 0 14px; }
+.preview-main .cta + p { margin:12px 0 0; }
+.demo-period { font-size:13px; }
+.demo-nav { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 18px; }
+.demo-nav button { border:1px solid var(--line); color:var(--ink); border-radius:8px; padding:9px 12px; background:var(--surface); font:inherit; font-size:13px; cursor:pointer; }
+.demo-nav button[aria-pressed="true"] { border-color:var(--secondary-color); color:var(--secondary-color); font-weight:700; }
+.demo-metrics { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; margin:0 0 14px; }
+.demo-metrics > div { background:var(--soft); border-radius:10px; padding:10px; }
+.demo-metrics dt { color:var(--muted); font-size:12px; }
+.demo-metrics dd { color:var(--ink); font-size:clamp(13px, 1.6vw, 18px); font-weight:800; margin:4px 0 0; }
+.demo-products { width:100%; border-collapse:collapse; font-size:13px; }
+.demo-products caption { font-weight:700; text-align:left; margin:0 0 6px; }
+.demo-products th,.demo-products td { padding:7px 5px; border-bottom:1px solid var(--line); text-align:left; }
+.demo-products tr > :last-child { text-align:right; }
 
 .section { padding: 96px 0; }
 .section--soft { background: var(--soft); border-top:1px solid var(--line); border-bottom:1px solid var(--line); }
@@ -445,7 +494,6 @@ const faqs = [
 @media (max-width: 1050px) {
   .hero__grid { grid-template-columns:1fr; }
   .hero__copy { max-width:760px; }
-  .product-preview { transform:none; }
   .feature-grid { grid-template-columns:repeat(2,1fr); }
   .problem-grid { grid-template-columns:repeat(2,1fr); }
   .proof__panel { grid-template-columns:1fr; }
@@ -457,8 +505,7 @@ const faqs = [
   .hero__lead { font-size:16px; }
   .hero__actions .cta { width:100%; }
   .hero__meta { gap:9px 16px; }
-  .product-preview { border-radius:18px; overflow-x:auto; }
-  .preview-layout { min-width:720px; }
+  .product-preview { border-radius:18px; }
   .section { padding:72px 0; }
   .section-heading--split { grid-template-columns:1fr; gap:10px; }
   .problem-grid,.feature-grid,.roadmap-grid,.steps__grid { grid-template-columns:1fr; }
