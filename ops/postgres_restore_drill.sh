@@ -31,16 +31,22 @@ checksum="${backup}.sha256"
 
 tmp="$(mktemp --suffix=.dump)"
 drill_db="${RESTORE_DRILL_DB:-wb_insight_restore_drill_$(date -u +%Y%m%d%H%M%S)}"
+drill_created=0
 
 export PGPASSWORD="$DB_PASSWORD"
-cleanup() {
-  rm -f "$tmp"
+drop_drill_db() {
   dropdb \
     --if-exists \
     --host="$DB_HOST" \
     --port="$DB_PORT" \
     --username="$DB_USER" \
-    "$drill_db" >/dev/null 2>&1 || true
+    -- "$drill_db"
+}
+cleanup() {
+  rm -f "$tmp"
+  if (( drill_created )); then
+    drop_drill_db || echo 'Не удалось очистить временную базу проверки восстановления' >&2
+  fi
 }
 trap cleanup EXIT
 
@@ -53,7 +59,8 @@ createdb \
   --host="$DB_HOST" \
   --port="$DB_PORT" \
   --username="$DB_USER" \
-  "$drill_db"
+  -- "$drill_db"
+drill_created=1
 
 pg_restore \
   --no-owner \
@@ -88,6 +95,9 @@ if [[ -z "$alembic_revision" || "$table_count" -lt 1 ]]; then
   echo "Restore drill failed validation" >&2
   exit 1
 fi
+
+drop_drill_db
+drill_created=0
 
 printf 'restore_drill=success\ndatabase=%s\nalembic_revision=%s\npublic_tables=%s\n' \
   "$drill_db" "$alembic_revision" "$table_count"

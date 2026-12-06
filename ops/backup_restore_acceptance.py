@@ -12,6 +12,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -115,7 +116,64 @@ def _self_test() -> None:
         pass
     else:
         raise AssertionError("zero-table restore unexpectedly passed")
+    _self_test_drill_cleanup()
     print("[ok] backup restore acceptance self-test")
+
+
+def _self_test_drill_cleanup() -> None:
+    drill = Path(__file__).with_name("postgres_restore_drill.sh").resolve()
+    with TemporaryDirectory() as work_dir:
+        work = Path(work_dir)
+        tools = work / "bin"
+        tools.mkdir()
+        stub = tools / "pg-command"
+        stub.write_text(
+            r"""#!/bin/bash
+set -eu
+command=${0##*/}
+if [[ "$command" == "$FAIL_COMMAND" ]]; then exit 1; fi
+case "$command" in
+    createdb|dropdb) printf '%s\n' "$command" >> "$DRILL_EVENTS" ;;
+    psql) case "${*: -1}" in *version_num*) echo abcdef ;; *) echo 42 ;; esac ;;
+esac
+""",
+            encoding="utf-8",
+        )
+        stub.chmod(0o700)
+        for command in ("createdb", "dropdb", "pg_restore", "psql", "openssl", "sha256sum"):
+            (tools / command).symlink_to(stub.name)
+        backup = work / "fixture.dump.enc"
+        events = work / "events"
+        for path in (backup, Path(str(backup) + ".sha256")):
+            path.touch()
+        for failing, expected in (
+            ("", ["createdb", "dropdb"]),
+            ("openssl", []),
+            ("createdb", []),
+            ("pg_restore", ["createdb", "dropdb"]),
+            ("dropdb", ["createdb"]),
+        ):
+            events.write_text("", encoding="utf-8")
+            result = subprocess.run(
+                ["bash", str(drill), str(backup)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+                env={
+                    "PATH": f"{tools}{os.pathsep}{os.defpath}",
+                    "DB_HOST": "127.0.0.1",
+                    "DB_USER": "fixture",
+                    "DB_PASSWORD": "fixture",
+                    "RESTORE_DRILL_DB": "restore_fixture",
+                    "BACKUP_ENCRYPTION_PASSPHRASE_FILE": str(backup),
+                    "FAIL_COMMAND": failing,
+                    "DRILL_EVENTS": str(events),
+                },
+            )
+            assert events.read_text(encoding="utf-8").splitlines() == expected, failing
+            assert (result.returncode == 0) == (not failing), failing
+            assert ("restore_drill=success" in result.stdout) == (not failing), failing
 
 
 def main() -> int:
@@ -168,7 +226,7 @@ def main() -> int:
         raise BackupRestoreAcceptanceError("isolated restore drill failed")
     parsed = _parse_restore_output(completed.stdout)
 
-    # postgres_restore_drill.sh installs an EXIT trap that always drops the temporary DB.
+    # The drill reports success only after deleting the database it created.
     # The acceptance report intentionally records only the successful contract, never DB names.
     report = {
         "schema_version": 1,
