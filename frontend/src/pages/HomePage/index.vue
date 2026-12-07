@@ -12,6 +12,8 @@ const sectionBusy = ref({})
 const sectionError = ref({})
 const demoView = ref('overview')
 const demoHeading = ref(null)
+const demoPanel = ref(null)
+const demoLauncher = ref(null)
 const selectedFrom = ref('')
 const selectedTo = ref('')
 const appliedRange = ref(null)
@@ -110,6 +112,19 @@ function clearDemo() {
   periodError.value = ''
 }
 
+async function closeDemo(message = '', restoreFocus = false) {
+  const active = document.activeElement
+  const wasInDemo = demoPanel.value?.contains(active)
+  clearDemo()
+  demoError.value = message
+  if (restoreFocus || wasInDemo) {
+    await nextTick()
+    if (mounted && !demoOverview.value && document.activeElement === document.body) {
+      demoLauncher.value?.focus()
+    }
+  }
+}
+
 async function openDemo() {
   if (demoBusy.value || demoOverview.value) return
   clearDemo()
@@ -119,8 +134,7 @@ async function openDemo() {
     const meta = await demo.start()
     if (!meta || !mounted) return
     expiryTimer = setTimeout(() => {
-      clearDemo()
-      demoError.value = 'Демонстрационная сессия истекла. Откройте демо ещё раз.'
+      closeDemo('Демонстрационная сессия истекла. Откройте демо ещё раз.')
     }, Math.max(0, demo.expiresAt - Date.now()))
     const response = await demo.read('overview')
     if (!mounted || !response) return
@@ -165,8 +179,7 @@ async function applyDemoPeriod() {
   } catch {
     if (!mounted) return
     if (!demo.accessToken) {
-      clearDemo()
-      demoError.value = 'Демонстрационная сессия завершилась. Откройте демо ещё раз.'
+      closeDemo('Демонстрационная сессия завершилась. Откройте демо ещё раз.')
     } else if (fixturePeriod.value === expected) {
       periodError.value = 'Не удалось обновить период. Показаны данные за предыдущий выбранный период.'
     }
@@ -196,8 +209,7 @@ async function selectDemoView(view) {
   } catch {
     if (!mounted) return
     if (!demo.accessToken) {
-      clearDemo()
-      demoError.value = 'Демонстрационная сессия завершилась. Откройте демо ещё раз.'
+      closeDemo('Демонстрационная сессия завершилась. Откройте демо ещё раз.')
     } else if (current()) {
       sectionError.value[view] = contract.error
     }
@@ -280,11 +292,11 @@ const faqs = [
             <div class="preview-brand"><span class="preview-brand__mark">WB</span> Insight</div>
             <span class="demo-badge">Демонстрационные данные</span>
           </div>
-          <div class="preview-main">
+          <div ref="demoPanel" class="preview-main">
             <template v-if="!demoOverview">
               <h2>Посмотрите на прибыль и расходы</h2>
               <p>Откройте обзор, юнит-экономику, цены и остатки на примере магазина. Регистрация и подключение кабинета WB не нужны.</p>
-              <button type="button" class="cta cta--secondary" :disabled="demoBusy" @click="openDemo">
+              <button ref="demoLauncher" type="button" class="cta cta--secondary" :disabled="demoBusy" @click="openDemo">
                 {{ demoBusy ? 'Открываем…' : 'Открыть демо' }}
               </button>
               <p v-if="demoBusy" role="status">Загружаем обзор…</p>
@@ -300,11 +312,14 @@ const faqs = [
                   Фиксированные данные демо: {{ fixturePeriod.date_from }} — {{ fixturePeriod.date_to }}.
                 </template>
               </p>
+              <h2 ref="demoHeading" tabindex="-1">{{ demoViews[demoView] }}</h2>
               <nav class="demo-nav" aria-label="Разделы демонстрации">
                 <button v-for="(label, view) in demoViews" :key="view" type="button"
                   :aria-pressed="demoView === view" @click="selectDemoView(view)">{{ label }}</button>
               </nav>
-              <h2 ref="demoHeading" tabindex="-1">{{ demoViews[demoView] }}</h2>
+              <button type="button" class="demo-exit cta cta--secondary" @click="closeDemo('', true)">
+                Выйти из демо
+              </button>
               <form v-if="viewUsesSelectedPeriod" class="demo-period-filter" aria-label="Период демо"
                 @submit.prevent="applyDemoPeriod">
                 <label>Начало периода
@@ -593,7 +608,9 @@ const faqs = [
 .demo-period-filter { display:flex; flex-wrap:wrap; gap:8px; align-items:end; margin:0 0 12px; }
 .demo-period-filter label { display:grid; gap:4px; font-size:13px; min-width:0; }
 .demo-period-filter input { min-width:0; max-width:100%; font:inherit; padding:6px; border:1px solid var(--line); border-radius:8px; }
-.demo-nav { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 18px; }
+.demo-nav { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 12px; }
+.demo-exit { margin-bottom:12px; }
+.preview-main :is(button,input,summary,h2):focus-visible { outline:2px solid currentColor; outline-offset:3px; }
 .demo-nav button { border:1px solid var(--line); color:var(--ink); border-radius:8px; padding:9px 12px; background:var(--surface); font:inherit; font-size:13px; cursor:pointer; }
 .demo-nav button[aria-pressed="true"] { border-color:var(--secondary-color); color:var(--secondary-color); font-weight:700; }
 .demo-metrics { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; margin:0 0 14px; }
