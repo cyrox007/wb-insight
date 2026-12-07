@@ -67,7 +67,8 @@ export const useDemoStore = defineStore('showcaseDemo', {
                 })
                 return this.generation === generation ? payload : null
             } catch (error) {
-                if (this.generation === generation && error.status === 401) this.end()
+                if (this.generation !== generation) return null
+                if (error.status === 401) this.end()
                 throw error
             }
         },
