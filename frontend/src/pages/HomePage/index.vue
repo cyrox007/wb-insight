@@ -12,6 +12,11 @@ const sectionBusy = ref({})
 const sectionError = ref({})
 const demoView = ref('overview')
 const demoHeading = ref(null)
+const selectedFrom = ref('')
+const selectedTo = ref('')
+const appliedRange = ref(null)
+const periodBusy = ref(false)
+const periodError = ref('')
 let expiryTimer
 let mounted = true
 
@@ -25,7 +30,19 @@ const sectionContracts = {
     error: 'Не удалось загрузить остатки.',
   },
 }
-const period = computed(() => demoOverview.value?.meta)
+const fixturePeriod = computed(() => demo.metadata)
+const viewUsesSelectedPeriod = computed(() => demoView.value === 'overview' || demoView.value === 'economy')
+const displayedRange = computed(() => viewUsesSelectedPeriod.value ? appliedRange.value : null)
+const dateInputPattern = /^\d{4}-\d{2}-\d{2}$/
+const datesAreValid = computed(() => {
+  const available = fixturePeriod.value
+  return Boolean(available && dateInputPattern.test(selectedFrom.value) && dateInputPattern.test(selectedTo.value) &&
+    available.date_from <= selectedFrom.value && selectedFrom.value <= selectedTo.value &&
+    selectedTo.value <= available.date_to)
+})
+const rangeChanged = computed(() =>
+  selectedFrom.value !== appliedRange.value?.start_date || selectedTo.value !== appliedRange.value?.end_date
+)
 const demoEconomy = computed(() => sectionData.value.economy)
 const demoPrices = computed(() => sectionData.value.prices)
 const demoStocks = computed(() => sectionData.value.stocks)
@@ -87,6 +104,10 @@ function clearDemo() {
   sectionError.value = {}
   sectionBusy.value = {}
   demoView.value = 'overview'
+  selectedFrom.value = selectedTo.value = ''
+  appliedRange.value = null
+  periodBusy.value = false
+  periodError.value = ''
 }
 
 async function openDemo() {
@@ -106,6 +127,9 @@ async function openDemo() {
     if (!matchesDemoPeriod(response.meta, meta) || !response.stats) {
       throw new Error('Данные обзора не готовы.')
     }
+    selectedFrom.value = meta.date_from
+    selectedTo.value = meta.date_to
+    appliedRange.value = { start_date: meta.date_from, end_date: meta.date_to }
     demoOverview.value = response
     await nextTick()
     demoHeading.value?.focus()
@@ -120,17 +144,49 @@ async function openDemo() {
   }
 }
 
+async function applyDemoPeriod() {
+  const expected = fixturePeriod.value
+  if (!expected || periodBusy.value || !datesAreValid.value || !rangeChanged.value) return
+  const requested = { start_date: selectedFrom.value, end_date: selectedTo.value }
+  periodBusy.value = true
+  periodError.value = ''
+  try {
+    const response = await demo.read('overview', requested)
+    if (!mounted || fixturePeriod.value !== expected || !response) return
+    if (!matchesDemoPeriod(response.meta, expected) || !response.stats) {
+      throw new Error('Данные обзора не готовы.')
+    }
+    demoOverview.value = response
+    appliedRange.value = requested
+    delete sectionData.value.economy
+    delete sectionError.value.economy
+    delete sectionBusy.value.economy
+    if (demoView.value === 'economy') selectDemoView('economy')
+  } catch {
+    if (!mounted) return
+    if (!demo.accessToken) {
+      clearDemo()
+      demoError.value = 'Демонстрационная сессия завершилась. Откройте демо ещё раз.'
+    } else if (fixturePeriod.value === expected) {
+      periodError.value = 'Не удалось обновить период. Показаны данные за предыдущий выбранный период.'
+    }
+  } finally {
+    if (fixturePeriod.value === expected) periodBusy.value = false
+  }
+}
+
 async function selectDemoView(view) {
   demoView.value = view
-  const expected = period.value
+  const expected = fixturePeriod.value
   const contract = sectionContracts[view]
+  const range = contract?.usePeriod ? appliedRange.value : null
+  const current = () => fixturePeriod.value === expected && (!contract.usePeriod || appliedRange.value === range)
   if (!contract || !expected || sectionData.value[view] || sectionBusy.value[view]) return
   sectionBusy.value[view] = true
   sectionError.value[view] = ''
   try {
-    const params = contract.usePeriod ? { start_date: expected.date_from, end_date: expected.date_to } : {}
-    const response = await demo.read(view, params)
-    if (!mounted || period.value !== expected || !response) return
+    const response = await demo.read(view, range || {})
+    if (!mounted || !current() || !response) return
     if (!matchesDemoPeriod(response.meta, expected) || !response.data?.summary ||
         !contract.requiredArrays.every((key) => Array.isArray(response.data[key])) ||
         (contract.validate && !contract.validate(response.data, expected))) {
@@ -138,15 +194,15 @@ async function selectDemoView(view) {
     }
     sectionData.value[view] = response.data
   } catch {
-    if (!mounted || period.value !== expected) return
+    if (!mounted) return
     if (!demo.accessToken) {
       clearDemo()
       demoError.value = 'Демонстрационная сессия завершилась. Откройте демо ещё раз.'
-    } else {
+    } else if (current()) {
       sectionError.value[view] = contract.error
     }
   } finally {
-    if (period.value === expected) sectionBusy.value[view] = false
+    if (current()) sectionBusy.value[view] = false
   }
 }
 
@@ -235,12 +291,35 @@ const faqs = [
               <p v-if="demoError" role="alert">{{ demoError }}</p>
             </template>
             <template v-else>
-              <p class="demo-period">Только чтение. Период: {{ period.date_from }} — {{ period.date_to }}.</p>
+              <p class="demo-period" role="status">
+                Только чтение.
+                <template v-if="displayedRange">
+                  Период: {{ displayedRange.start_date }} — {{ displayedRange.end_date }}.
+                </template>
+                <template v-else>
+                  Фиксированные данные демо: {{ fixturePeriod.date_from }} — {{ fixturePeriod.date_to }}.
+                </template>
+              </p>
               <nav class="demo-nav" aria-label="Разделы демонстрации">
                 <button v-for="(label, view) in demoViews" :key="view" type="button"
                   :aria-pressed="demoView === view" @click="selectDemoView(view)">{{ label }}</button>
               </nav>
               <h2 ref="demoHeading" tabindex="-1">{{ demoViews[demoView] }}</h2>
+              <form v-if="viewUsesSelectedPeriod" class="demo-period-filter" aria-label="Период демо"
+                @submit.prevent="applyDemoPeriod">
+                <label>Начало периода
+                  <input v-model="selectedFrom" type="date" required :disabled="periodBusy"
+                    :min="fixturePeriod.date_from" :max="selectedTo || fixturePeriod.date_to" />
+                </label>
+                <label>Конец периода
+                  <input v-model="selectedTo" type="date" required :disabled="periodBusy"
+                    :min="selectedFrom || fixturePeriod.date_from" :max="fixturePeriod.date_to" />
+                </label>
+                <button type="submit" class="cta cta--secondary" :disabled="periodBusy || !datesAreValid || !rangeChanged">
+                  {{ periodBusy ? 'Обновляем…' : 'Применить период' }}
+                </button>
+              </form>
+              <p v-if="viewUsesSelectedPeriod && periodError" role="alert">{{ periodError }}</p>
               <dl v-if="demoMetrics.length" class="demo-metrics">
                 <div v-for="metric in demoMetrics" :key="metric.label">
                   <dt>{{ metric.label }}</dt>
@@ -511,6 +590,9 @@ const faqs = [
 .preview-main p { color:var(--muted); line-height:1.55; margin:0 0 14px; }
 .preview-main .cta + p { margin:12px 0 0; }
 .demo-period { font-size:13px; }
+.demo-period-filter { display:flex; flex-wrap:wrap; gap:8px; align-items:end; margin:0 0 12px; }
+.demo-period-filter label { display:grid; gap:4px; font-size:13px; min-width:0; }
+.demo-period-filter input { min-width:0; max-width:100%; font:inherit; padding:6px; border:1px solid var(--line); border-radius:8px; }
 .demo-nav { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 18px; }
 .demo-nav button { border:1px solid var(--line); color:var(--ink); border-radius:8px; padding:9px 12px; background:var(--surface); font:inherit; font-size:13px; cursor:pointer; }
 .demo-nav button[aria-pressed="true"] { border-color:var(--secondary-color); color:var(--secondary-color); font-weight:700; }
