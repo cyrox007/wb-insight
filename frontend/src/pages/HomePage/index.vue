@@ -33,6 +33,8 @@ const sectionContracts = {
   },
 }
 const fixturePeriod = computed(() => demo.metadata)
+// Код 401 очищает хранилище раньше, чем обработчик закрывает панель.
+const visibleFixturePeriod = computed(() => fixturePeriod.value || demoOverview.value?.meta)
 const viewUsesSelectedPeriod = computed(() => demoView.value === 'overview' || demoView.value === 'economy')
 const displayedRange = computed(() => viewUsesSelectedPeriod.value ? appliedRange.value : null)
 const dateInputPattern = /^\d{4}-\d{2}-\d{2}$/
@@ -150,9 +152,7 @@ async function openDemo() {
   } catch (error) {
     if (!mounted || demoError.value) return
     clearDemo()
-    demoError.value = error?.message === 'Failed to fetch'
-      ? 'Не удалось подключиться к демонстрации.'
-      : error?.message || 'Демонстрация пока недоступна.'
+    demoError.value = error?.message || 'Демонстрация пока недоступна.'
   } finally {
     demoBusy.value = false
   }
@@ -309,7 +309,7 @@ const faqs = [
                   Период: {{ displayedRange.start_date }} — {{ displayedRange.end_date }}.
                 </template>
                 <template v-else>
-                  Фиксированные данные демо: {{ fixturePeriod.date_from }} — {{ fixturePeriod.date_to }}.
+                  Фиксированные данные демо: {{ visibleFixturePeriod.date_from }} — {{ visibleFixturePeriod.date_to }}.
                 </template>
               </p>
               <h2 ref="demoHeading" tabindex="-1">{{ demoViews[demoView] }}</h2>
@@ -324,11 +324,11 @@ const faqs = [
                 @submit.prevent="applyDemoPeriod">
                 <label>Начало периода
                   <input v-model="selectedFrom" type="date" required :disabled="periodBusy"
-                    :min="fixturePeriod.date_from" :max="selectedTo || fixturePeriod.date_to" />
+                    :min="visibleFixturePeriod.date_from" :max="selectedTo || visibleFixturePeriod.date_to" />
                 </label>
                 <label>Конец периода
                   <input v-model="selectedTo" type="date" required :disabled="periodBusy"
-                    :min="selectedFrom || fixturePeriod.date_from" :max="fixturePeriod.date_to" />
+                    :min="selectedFrom || visibleFixturePeriod.date_from" :max="visibleFixturePeriod.date_to" />
                 </label>
                 <button type="submit" class="cta cta--secondary" :disabled="periodBusy || !datesAreValid || !rangeChanged">
                   {{ periodBusy ? 'Обновляем…' : 'Применить период' }}

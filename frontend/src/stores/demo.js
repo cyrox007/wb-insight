@@ -13,18 +13,24 @@ const READ_PATHS = Object.freeze({
 })
 
 async function demoRequest(path, options = {}) {
-    const response = await fetch(apiBaseURL + path, {
-        credentials: 'omit',
-        cache: 'no-store',
-        redirect: 'error',
-        ...options,
-    })
-    const payload = await response.json()
-    if (!response.ok || payload.status !== 'success') {
-        throw Object.assign(new Error(payload.error?.message || 'Демонстрация пока недоступна.'), {
-            status: response.status,
+    let response
+    try {
+        response = await fetch(apiBaseURL + path, {
+            credentials: 'omit',
+            cache: 'no-store',
+            redirect: 'error',
+            ...options,
         })
+    } catch {
+        throw new Error('Не удалось подключиться к демонстрации.')
     }
+    const unavailable = () => Object.assign(new Error('Демонстрация пока недоступна.'), {
+        status: response.status,
+    })
+    // Прокси может вернуть HTML или пустое тело: статус 401 важен даже без JSON.
+    if (!response.ok) throw unavailable()
+    const payload = await response.json().catch(() => null)
+    if (payload?.status !== 'success') throw unavailable()
     return payload
 }
 
