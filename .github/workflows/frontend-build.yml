@@ -58,3 +58,11 @@ jobs:
 
       - name: Build
         run: npm run build
+
+      - name: Install Chromium for local demo smoke
+        timeout-minutes: 5
+        run: npx --no-install playwright install --with-deps chromium
+
+      - name: Check four demo sections and keyboard exit
+        timeout-minutes: 2
+        run: npm run check:demo-browser
