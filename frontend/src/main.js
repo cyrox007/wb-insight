@@ -60,6 +60,8 @@ const initializeSmoothAnchorScrolling = () => {
 		if (!target) return
 
 		event.preventDefault()
+		// Focusable destinations opt in to restoring native fragment focus.
+		if (target.getAttribute('tabindex') === '-1') target.focus({ preventScroll: true })
 
 		const headerOffset = 84
 		const startY = window.scrollY
