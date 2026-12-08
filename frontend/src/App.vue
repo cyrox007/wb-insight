@@ -908,4 +908,21 @@ const logout = async () => {
     white-space: nowrap;
   }
 }
+
+@media (max-width: 400px) {
+  .app-header--landing .app-header__inner,
+  .app-header--landing .header-actions,
+  .app-header--landing .auth-actions {
+    flex-wrap: wrap;
+  }
+
+  .app-header--landing .app-header__inner {
+    gap: 8px;
+    padding-block: 8px;
+  }
+
+  .app-header--landing .auth-actions .button {
+    padding-inline: 10px;
+  }
+}
 </style>
