@@ -287,7 +287,7 @@ const faqs = [
           </div>
         </div>
 
-        <section class="product-preview" id="product" aria-label="Демонстрационный интерфейс WB Insight">
+        <section class="product-preview" id="product" tabindex="-1" aria-label="Демонстрационный интерфейс WB Insight">
           <div class="product-preview__top">
             <div class="preview-brand"><span class="preview-brand__mark">WB</span> Insight</div>
             <span class="demo-badge">Демонстрационные данные</span>
