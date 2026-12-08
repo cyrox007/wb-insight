@@ -336,6 +336,69 @@ async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
             Database._engine = Database._engine_loop = Database._async_session_maker = None
 
 
+@pytest.mark.skipif(os.getenv("WB_TEST_DEMO_POSTGRES") != "1", reason="isolated migrated PostgreSQL required")
+def test_demo_only_stays_idle_through_registered_celery_tasks(monkeypatch):
+    import asyncio
+    from datetime import date
+
+    from celery_app import celery_app
+    from core.database_celery import SessionLocal, engine
+    from models.sync_job_model import SyncJob
+    from models.user_sync_state_model import UserSyncState
+    from services.demo_provisioning import provision_showcase
+    from services.sync_job_service import create_sync_job
+    from sync import router
+    from tasks.processors import job_processor
+    from tasks.schedulers import create_state_scheduler, state_scheduler
+
+    url = make_url(config.database_url(async_mode=True))
+    assert url.host == "127.0.0.1" and url.database.endswith("_test"), "disposable database required"
+    outbound = []
+
+    def unexpected_adapter(*args, **kwargs):
+        outbound.append("marketplace")
+        pytest.fail("an isolated showcase must not reach an external marketplace adapter")
+
+    monkeypatch.setattr(router, "get_marketplace_adapter", unexpected_adapter)
+
+    async def seed():
+        async with SessionLocal.begin() as session:
+            installation = await provision_showcase(
+                session, fixture_version="test-worker-entry", fixture_sha256="d" * 64,
+                period_from=date(2026, 1, 1), period_to=date(2026, 1, 2),
+            )
+            # The ordinary explicit sync request with this showcase's own token is rejected.
+            assert not await create_sync_job(session, installation.user_id, installation.token_id, "orders")
+            return installation.user_id, installation.token_id
+
+    async def inspect(user_id, token_id):
+        async with SessionLocal() as session:
+            assert await session.scalar(select(UserSyncState.id).where(UserSyncState.user_id == user_id)) is None
+            assert await session.scalar(select(SyncJob.id).where(SyncJob.user_id == user_id)) is None
+            token = await session.get(APIToken, token_id)
+            assert token is not None and not token.is_valid
+
+    async def cleanup(user_id):
+        try:
+            async with SessionLocal.begin() as session:
+                await session.delete(await session.get(User, user_id))
+        finally:
+            await engine.dispose()
+
+    user_id, token_id = asyncio.run(seed())
+    try:
+        # Eager execution exercises the registered wrappers and real sessions without
+        # sending messages to a broker or starting a long-running worker.
+        for _ in range(2):
+            for task in (create_state_scheduler.schedule_sync, state_scheduler.schedule_sync, job_processor.run_worker):
+                result = celery_app.tasks[task.name].apply(throw=True)
+                assert result.successful()
+            asyncio.run(inspect(user_id, token_id))
+        assert outbound == []
+    finally:
+        asyncio.run(cleanup(user_id))
+
+
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.getenv("WB_TEST_DEMO_POSTGRES") != "1", reason="isolated migrated PostgreSQL required")
 async def test_demo_job_isolation_preserves_ordinary_seller_trial(monkeypatch):
