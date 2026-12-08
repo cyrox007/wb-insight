@@ -218,6 +218,14 @@ async function selectDemoView(view) {
   }
 }
 
+function retryDemoView(event) {
+  // Кнопка повтора исчезает при начале запроса. Оставляем фокус внутри раздела.
+  if (document.activeElement === event.currentTarget) {
+    demoPanel.value?.querySelector('.demo-nav button[aria-pressed="true"]')?.focus()
+  }
+  return selectDemoView(demoView.value)
+}
+
 onBeforeUnmount(() => {
   mounted = false
   clearDemo()
@@ -347,7 +355,7 @@ const faqs = [
               <p v-if="sectionBusy[demoView]" role="status">Загружаем раздел…</p>
               <div v-else-if="sectionError[demoView]">
                 <p role="alert">{{ sectionError[demoView] }}</p>
-                <button type="button" class="cta cta--secondary" @click="selectDemoView(demoView)">Повторить</button>
+                <button type="button" class="cta cta--secondary" @click="retryDemoView">Повторить</button>
               </div>
               <template v-else-if="demoView === 'economy' && demoEconomy">
                 <p v-if="economySummary.profit_complete === false">{{ economySummary.profit_warning || 'Не все расходы учтены.' }}</p>
