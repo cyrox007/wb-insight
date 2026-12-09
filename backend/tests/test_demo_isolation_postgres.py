@@ -336,8 +336,95 @@ async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
             Database._engine = Database._engine_loop = Database._async_session_maker = None
 
 
+def _demo_broker_tasks(celery_app, tasks, inspect, tmp_path):
+    """Run the same contracts through a real broker and independent test worker."""
+    import subprocess
+    import sys
+    from time import monotonic, sleep
+    from urllib.parse import urlsplit
+
+    from redis import Redis
+
+    broker = urlsplit(config.CELERY_BROKER_URL)
+    queue = celery_app.conf.task_default_queue
+    prefix = celery_app.conf.broker_transport_options["global_keyprefix"]
+    assert broker.scheme == "redis" and broker.hostname == "127.0.0.1" and broker.port
+    assert config.CELERY_RESULT_BACKEND == config.CELERY_BROKER_URL
+    assert queue == "wb-insight.ci-demo" and prefix == "wb-insight:ci-demo:"
+    assert not celery_app.conf.task_always_eager and not celery_app.conf.mail_delivery_enabled
+    redis = Redis.from_url(config.CELERY_BROKER_URL)
+    assert redis.ping() and redis.llen(prefix + queue) == 0
+
+    # Restrict the isolated worker to its two fixture services. Business functions,
+    # SQL sessions and broker transport are real; an external adapter call fails.
+    program = r"""
+import os
+import sys
+from urllib.parse import urlsplit
+
+ports = {int(os.environ["DB_PORT"]), urlsplit(os.environ["REDIS_URL"]).port}
+
+def audit(event, args):
+    if event not in {"socket.connect", "socket.getaddrinfo"}:
+        return
+    address = args[1] if event == "socket.connect" else args[:2]
+    if not isinstance(address, tuple) or len(address) < 2 or (
+        address[0] != "127.0.0.1" or int(address[1]) not in ports
+    ):
+        print("DEMO_TEST_EGRESS", file=sys.stderr, flush=True)
+        raise RuntimeError("only disposable PostgreSQL and Redis are available")
+
+sys.addaudithook(audit)
+from celery_app import celery_app
+from sync import router
+
+def forbidden_adapter(*args, **kwargs):
+    print("DEMO_TEST_ADAPTER", file=sys.stderr, flush=True)
+    raise RuntimeError("synthetic accounts must not reach a marketplace adapter")
+
+router.get_marketplace_adapter = forbidden_adapter
+celery_app.worker_main(["worker", "-P", "solo", "-c", "1",
+                        "-n", "wb-demo-ci@local", "-l", "INFO",
+                        "--without-gossip", "--without-mingle"])
+"""
+    log = tmp_path / "demo-redis-worker.log"
+    sent = []
+    with log.open("wb") as stream:
+        worker = subprocess.Popen([sys.executable, "-c", program], stdout=stream, stderr=subprocess.STDOUT)
+        try:
+            until = monotonic() + 15
+            while "wb-demo-ci@local ready" not in log.read_text(errors="replace"):
+                if worker.poll() is not None or monotonic() >= until:
+                    pytest.fail("the isolated Celery worker did not become ready")
+                sleep(0.1)
+            for _ in range(2):
+                for task in tasks:
+                    result = task.apply_async(queue=queue)
+                    sent.append((task.name, result.id))
+                    result.get(timeout=15, propagate=True)
+                    assert result.successful()
+                    result.forget()
+                inspect()
+        finally:
+            if worker.poll() is None:
+                worker.terminate()
+                try:
+                    worker.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    worker.wait()
+    logs = log.read_text(errors="replace")
+    assert "DEMO_TEST_EGRESS" not in logs and "DEMO_TEST_ADAPTER" not in logs
+    assert len(sent) == 6 and redis.llen(prefix + queue) == 0
+    for name, result_id in sent:
+        marker = f"Task {name}[{result_id}]"
+        assert logs.count(marker + " received") == 1
+        assert logs.count(marker + " succeeded") == 1
+        assert marker + " retry" not in logs
+
+
 @pytest.mark.skipif(os.getenv("WB_TEST_DEMO_POSTGRES") != "1", reason="isolated migrated PostgreSQL required")
-def test_demo_only_stays_idle_through_registered_celery_tasks(monkeypatch):
+def test_demo_only_stays_idle_through_registered_celery_tasks(monkeypatch, tmp_path):
     import asyncio
     from datetime import date
 
@@ -387,13 +474,15 @@ def test_demo_only_stays_idle_through_registered_celery_tasks(monkeypatch):
 
     user_id, token_id = asyncio.run(seed())
     try:
-        # Eager execution exercises the registered wrappers and real sessions without
-        # sending messages to a broker or starting a long-running worker.
-        for _ in range(2):
-            for task in (create_state_scheduler.schedule_sync, state_scheduler.schedule_sync, job_processor.run_worker):
-                result = celery_app.tasks[task.name].apply(throw=True)
-                assert result.successful()
-            asyncio.run(inspect(user_id, token_id))
+        tasks = (create_state_scheduler.schedule_sync, state_scheduler.schedule_sync, job_processor.run_worker)
+        if os.getenv("WB_TEST_DEMO_BROKER") == "1":
+            _demo_broker_tasks(celery_app, tasks, lambda: asyncio.run(inspect(user_id, token_id)), tmp_path)
+        else:
+            for _ in range(2):
+                for task in tasks:
+                    result = celery_app.tasks[task.name].apply(throw=True)
+                    assert result.successful()
+                asyncio.run(inspect(user_id, token_id))
         assert outbound == []
     finally:
         asyncio.run(cleanup(user_id))

@@ -40,6 +40,16 @@ jobs:
           --health-timeout 5s
           --health-retries 10
 
+      redis:
+        image: redis:7.0.15
+        ports:
+          - 56379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     defaults:
       run:
         working-directory: backend
@@ -109,6 +119,20 @@ jobs:
           WB_TEST_DEMO_POSTGRES: '1'
           PYTHONPATH: .
         run: pytest -q tests/test_demo_isolation_postgres.py tests/test_wb_prices.py
+
+      - name: Check synthetic sync isolation through Redis and a real Celery worker
+        env:
+          WB_TEST_DEMO_POSTGRES: '1'
+          WB_TEST_DEMO_BROKER: '1'
+          REDIS_URL: redis://127.0.0.1:56379/0
+          CELERY_QUEUE_NAME: wb-insight.ci-demo
+          CELERY_REDIS_KEY_PREFIX: 'wb-insight:ci-demo:'
+          SBER_ACQUIRING_ENABLED: 'false'
+          MAIL_DELIVERY_ENABLED: 'false'
+          PASSWORD_RESET_ENABLED: 'false'
+          EMAIL_VERIFICATION_ENABLED: 'false'
+          PYTHONPATH: .
+        run: pytest -q tests/test_demo_isolation_postgres.py -k registered_celery_tasks
 
       - name: Exercise isolated existing-database upgrade acceptance
         shell: bash
