@@ -2,7 +2,11 @@ import assert from 'node:assert/strict'
 import { chromium, expect } from 'playwright/test'
 import { preview } from 'vite'
 
-const token = 'local-browser-fixture'
+const upstream = process.env.WB_DEMO_BROWSER_API
+if (upstream && (process.env.APP_ENV !== 'test' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(upstream))) {
+    throw new Error('The live demo smoke requires APP_ENV=test and a loopback API.')
+}
+const fixtureToken = 'local-browser-fixture'
 const meta = { demo: true, read_only: true, fixture_version: 'browser-fixture',
     date_from: '2026-08-25', date_to: '2026-11-22' }
 const stats = { revenue: { value: 123 }, profit: { value: 42, complete: true } }
@@ -27,11 +31,14 @@ async function check(browser, origin, width) {
             if (url.origin !== origin) return route.abort()
             if (!url.pathname.startsWith('/api/')) return route.continue()
             const endpoint = req.method() + ' ' + url.pathname
-            if (endpoint === 'POST /api/auth/refresh') return route.fulfill({ status: 401 })
+            if (endpoint === 'POST /api/auth/refresh') {
+                return upstream ? route.continue() : route.fulfill({ status: 401 })
+            }
             observed.push(endpoint)
+            if (upstream) return route.continue()
             const json = payload => route.fulfill({ json: { status: 'success', meta, ...payload } })
-            if (endpoint === 'POST /api/demo/start') return json({ access_token: token, expires_in: 1800 })
-            if (req.method() === 'GET' && req.headers().authorization === 'Bearer ' + token) {
+            if (endpoint === 'POST /api/demo/start') return json({ access_token: fixtureToken, expires_in: 1800 })
+            if (req.method() === 'GET' && req.headers().authorization === 'Bearer ' + fixtureToken) {
                 if (url.pathname === '/api/dashboard/') return json({ stats })
                 if (Object.hasOwn(data, url.pathname)) return json({ data: data[url.pathname] })
             }
@@ -47,7 +54,14 @@ async function check(browser, origin, width) {
         await expect(panel.getByText('Демонстрационные данные', { exact: true })).toBeVisible()
         await expect(launch).toBeVisible()
         assert.deepEqual(observed, [])
+        const opened = page.waitForResponse(response =>
+            response.request().method() === 'POST' && response.url() === origin + '/api/demo/start')
         await launch.press('Enter')
+        const start = await opened
+        assert.equal(start.status(), 200)
+        const { access_token: token, expires_in: expiresIn } = await start.json()
+        assert.ok(typeof token === 'string' && token.length > 0)
+        assert.equal(expiresIn, 1800)
         const nav = panel.getByRole('navigation', { name: 'Разделы демонстрации' })
         await expect(nav.getByRole('button')).toHaveText(sections)
         await expect(panel.getByRole('heading', { name: 'Обзор' })).toBeFocused()
@@ -60,7 +74,9 @@ async function check(browser, origin, width) {
             const button = nav.getByRole('button', { name: section, exact: true })
             await button.press('Enter')
             await expect(button).toHaveAttribute('aria-pressed', 'true')
-            await expect(panel.getByRole('table', { name: caption })).toBeVisible()
+            const table = panel.getByRole('table', { name: caption })
+            await expect(table).toBeVisible()
+            if (upstream) await expect(table.locator('tbody tr')).toHaveCount(8)
         }
         await exit.press('Enter')
         await expect(launch).toBeFocused()
@@ -74,19 +90,23 @@ async function check(browser, origin, width) {
         assert.deepEqual(await context.cookies(), [])
         const storage = await page.evaluate(() => [localStorage, sessionStorage].flatMap(s => Object.values(s)))
         assert.equal(storage.some(value => value.includes(token)), false)
-        console.log(`${width}px: entry, all four sections, keyboard exit, no persistent demo credential`)
+        console.log(`${width}px (${upstream ? 'real API' : 'fixture'}): four sections, keyboard exit, no persistent credential`)
+        return token
     } finally {
         await context.close()
     }
 }
 
-// Built frontend only; browser requests are confined to loopback, with a synthetic API fixture.
-const server = await preview({ configFile: false, preview: { host: '127.0.0.1', port: 0 } })
+// The default smoke is self-contained; CI supplies a real loopback API and seeded test database.
+const proxy = upstream ? { '/api/': { target: upstream, rewrite: path => path.slice(4) } } : undefined
+const server = await preview({ configFile: false, preview: { host: '127.0.0.1', port: 0, proxy } })
 let browser
 try {
     const origin = 'http://127.0.0.1:' + server.httpServer.address().port
     browser = await chromium.launch({ executablePath: process.env.WB_QA_BROWSER || undefined })
-    for (const width of [390, 1440]) await check(browser, origin, width)
+    const mobileToken = await check(browser, origin, 390)
+    const desktopToken = await check(browser, origin, 1440)
+    if (upstream) assert.ok(mobileToken !== desktopToken, 'Browser sessions must have distinct credentials.')
 } finally {
     try { await browser?.close() } finally { await server.close() }
 }
