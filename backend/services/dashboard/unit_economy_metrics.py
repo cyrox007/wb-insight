@@ -87,7 +87,10 @@ class UnitEconomyMetricsService:
         advertising_costs_map: dict[int, float] | None = None,
         manual_expenses_map: dict[int, float] | None = None,
         manual_expenses_total: float = 0.0,
+        *,
+        include_product_rows: bool = True,
     ) -> pd.DataFrame:
+        """Считает общий итог и, по умолчанию, строки по товарам."""
         if df.empty:
             return pd.DataFrame()
 
@@ -95,20 +98,22 @@ class UnitEconomyMetricsService:
         advertising = advertising_costs_map or {}
         manual = manual_expenses_map or {}
 
-        product_ids = sorted(
-            int(value)
-            for value in frame["nm_id"].dropna().unique()
-            if int(value) > 0
-        )
-        product_rows = [
-            self._calculate_scope(
-                frame.loc[frame["nm_id"] == nm_id],
-                nm_id=nm_id,
-                advertising_cost=float(advertising.get(nm_id, 0) or 0),
-                manual_expenses=float(manual.get(nm_id, 0) or 0),
+        product_rows = []
+        if include_product_rows:
+            product_ids = sorted(
+                int(value)
+                for value in frame["nm_id"].dropna().unique()
+                if int(value) > 0
             )
-            for nm_id in product_ids
-        ]
+            product_rows = [
+                self._calculate_scope(
+                    frame.loc[frame["nm_id"] == nm_id],
+                    nm_id=nm_id,
+                    advertising_cost=float(advertising.get(nm_id, 0) or 0),
+                    manual_expenses=float(manual.get(nm_id, 0) or 0),
+                )
+                for nm_id in product_ids
+            ]
 
         summary = self._calculate_scope(
             frame,
