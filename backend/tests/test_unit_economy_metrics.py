@@ -71,6 +71,48 @@ def _audit_control_sale() -> dict:
     }
 
 
+def test_overview_summary_skips_sku_calculations_without_changing_totals(monkeypatch):
+    service = UnitEconomyMetricsService(tax_rate=0.07375)
+    rows = pd.concat(
+        [
+            _sample_report_rows(),
+            pd.DataFrame([{
+                "nm_id": 0,
+                "supplier_oper_name": "Корректировка эквайринга",
+                "doc_type_name": "",
+                "acquiring_fee": 4.21,
+                "ppvz_for_pay": 3.18,
+            }]),
+        ],
+        ignore_index=True,
+    )
+    options = {
+        "advertising_costs_map": {101: 17.42, 202: 10.19},
+        "manual_expenses_map": {101: 22.30},
+        "manual_expenses_total": 33.42,
+    }
+    detailed = service.calculate_all_metrics(rows, **options)
+    assert detailed["nm_id"].iloc[1:].tolist() == [101, 202]
+    assert detailed.iloc[0]["unallocated_wb_expenses"] == 4.21
+    assert detailed.iloc[0]["unallocated_financial_adjustments"] == 3.18
+
+    calculate_scope = service._calculate_scope
+
+    def summary_only(frame, *, nm_id, **kwargs):
+        assert nm_id is None, "Overview must not calculate SKU rows"
+        return calculate_scope(frame, nm_id=nm_id, **kwargs)
+
+    monkeypatch.setattr(service, "_calculate_scope", summary_only)
+    overview = service.calculate_all_metrics(rows, include_product_rows=False, **options)
+    assert overview["nm_id"].isna().all()
+    pd.testing.assert_frame_equal(
+        overview.drop(columns="nm_id"), detailed.iloc[:1].drop(columns="nm_id")
+    )
+    assert service.calculate_all_metrics(
+        rows.iloc[:0], include_product_rows=False
+    ).empty
+
+
 def test_unit_economy_summary_uses_current_columns_and_weighted_ratios():
     service = UnitEconomyMetricsService(tax_rate=0.10)
 

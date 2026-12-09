@@ -21,6 +21,7 @@ async def get_dashboard_unit_economy_scoped(
         start_date,
         end_date,
         scope,
+        include_product_rows=False,
     )
     if result.metrics.empty:
         return {

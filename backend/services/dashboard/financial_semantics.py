@@ -150,6 +150,8 @@ async def calculate_financial_metrics_scoped(
     start_date: date,
     end_date: date,
     scope: DashboardAccountScope,
+    *,
+    include_product_rows: bool = True,
 ) -> FinancialMetricsResult:
     """Считает финансовые показатели единообразно для всех экранов аналитики."""
     token_ids = [str(item) for item in scope.token_ids]
@@ -255,6 +257,7 @@ async def calculate_financial_metrics_scoped(
         advertising_costs_map=advertising_costs_map,
         manual_expenses_map=manual_expenses_map,
         manual_expenses_total=manual_expenses_total,
+        include_product_rows=include_product_rows,
     )
     await _trace_calculation(
         "calculation_completed",
