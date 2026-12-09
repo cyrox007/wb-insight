@@ -7,6 +7,10 @@ on:
     paths:
       - 'VERSION'
       - 'frontend/**'
+      - 'backend/**'
+      - 'fixtures/demo/**'
+      - 'ops/seed_demo.py'
+      - 'ops/acceptance/demo_fixture.py'
       - '.github/workflows/frontend-build.yml'
   push:
     branches:
@@ -20,6 +24,21 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: wb_demo_browser_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: browser-test
+        ports:
+          - 55433:5432
+        options: >-
+          --tmpfs /var/lib/postgresql/data:rw
+          --health-cmd "pg_isready -U postgres -d wb_demo_browser_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     defaults:
       run:
         working-directory: frontend
@@ -63,6 +82,62 @@ jobs:
         timeout-minutes: 5
         run: npx --no-install playwright install --with-deps chromium
 
-      - name: Check four demo sections and keyboard exit
-        timeout-minutes: 2
-        run: npm run check:demo-browser
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install API dependencies
+        run: pip install -r ../backend/requirements.txt
+
+      - name: Check four demo sections on FastAPI and test PostgreSQL
+        working-directory: .
+        timeout-minutes: 3
+        env:
+          APP_ENV: test
+          ALLOW_DEMO_SEED: 'true'
+          DB_HOST: 127.0.0.1
+          DB_PORT: '55433'
+          DB_NAME: wb_demo_browser_test
+          DB_USER: postgres
+          DB_PASSWORD: browser-test
+          REDIS_URL: redis://127.0.0.1:1/0
+          SBER_ACQUIRING_ENABLED: 'false'
+          WB_DEMO_BROWSER_API: http://127.0.0.1:19589
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$PWD/backend:$PWD"
+          export API_TOKEN_ENCRYPTION_KEY="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+          export JWT_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          (cd backend && alembic upgrade head)
+          python -m ops.seed_demo --apply-test \
+            --fixture fixtures/demo/wb_insight_demo_fixture_2026.json \
+            --expected-sha 16e4a5464fccc13704431c511d579deef614fddee2ab6fc9c55f4bd8228a5958
+
+          python -m uvicorn app:app --host 127.0.0.1 --port 19589 --no-access-log &
+          api_pid=$!
+          trap 'kill "$api_pid" 2>/dev/null || true; wait "$api_pid" 2>/dev/null || true' EXIT
+          for _ in {1..40}; do
+            if curl -fsS "$WB_DEMO_BROWSER_API/openapi.json" -o /dev/null 2>/dev/null; then break; fi
+            sleep .25
+          done
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$WB_DEMO_BROWSER_API/demo/start")" = 503
+
+          python - <<'PYTHON'
+          import os
+          import psycopg2
+
+          # Only the disposable PostgreSQL service created above is eligible.
+          assert os.environ["APP_ENV"] == "test"
+          assert os.environ["DB_HOST"] == "127.0.0.1"
+          assert os.environ["DB_NAME"] == "wb_demo_browser_test"
+          with psycopg2.connect(host=os.environ["DB_HOST"], port=os.environ["DB_PORT"],
+                               dbname=os.environ["DB_NAME"], user=os.environ["DB_USER"],
+                               password=os.environ["DB_PASSWORD"]) as conn:
+              with conn.cursor() as cur:
+                  cur.execute("UPDATE demo_installations SET state='ready' WHERE state='installing'")
+                  assert cur.rowcount == 1
+          PYTHON
+
+          npm --prefix frontend run check:demo-browser
