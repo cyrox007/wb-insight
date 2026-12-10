@@ -219,8 +219,10 @@ async def test_provision_showcase_without_network(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.getenv("WB_TEST_DEMO_POSTGRES") != "1", reason="isolated migrated PostgreSQL required")
 async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
-    from datetime import date
+    from datetime import date, datetime
+
     from httpx import ASGITransport, AsyncClient
+    from jwt import api_jwt as jwt_api
     from sqlalchemy import text
 
     from app import create_app
@@ -231,6 +233,7 @@ async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
         SHOWCASE_FIXTURE_PERIOD, SHOWCASE_FIXTURE_SHA256, SHOWCASE_FIXTURE_VERSION,
         load_ready_showcase, provision_showcase,
     )
+    from utils import jwt as token_utils
 
     async def check_limit(*args, **kwargs):
         return None
@@ -319,6 +322,38 @@ async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
                     assert "email" not in profile["user"]
                     assert profile["tokens"][0]["id"] == str(installation.token_id)
                     assert (await client.post("/dashboard/expenses/", headers=headers)).status_code == 403
+
+                    claims = token_utils.verify_demo_token(start.json()["access_token"])
+                    assert claims is not None
+                    assert claims["exp"] - claims["iat"] == 1800
+
+                    class DemoClock(datetime):
+                        seconds = claims["exp"] - 1
+
+                        @classmethod
+                        def now(cls, tz=None):
+                            return datetime.fromtimestamp(cls.seconds, tz=tz)
+
+                    # Change only token time; issue and verify actual signed session tokens.
+                    with monkeypatch.context() as clock:
+                        clock.setattr(jwt_api, "datetime", DemoClock)
+                        clock.setattr(token_utils, "datetime", DemoClock)
+                        assert (await client.get("/demo/meta", headers=headers)).status_code == 200
+                        DemoClock.seconds += 1
+                        expired = await client.get("/demo/meta", headers=headers)
+                        assert expired.status_code == 401
+                        assert expired.headers["cache-control"] == "no-store"
+                        assert expired.json()["error"]["code"] == "DEMO_SESSION_REQUIRED"
+                        assert (await client.get("/dashboard/", headers=headers)).status_code == 401
+                        assert route_calls == ["overview", "prices", "stocks"]
+
+                        restarted = await client.post("/demo/start")
+                        assert restarted.status_code == 200
+                        renewed_token = restarted.json()["access_token"]
+                        assert renewed_token != start.json()["access_token"]
+                        renewed_headers = {"Authorization": f"Bearer {renewed_token}"}
+                        assert (await client.get("/demo/meta", headers=renewed_headers)).status_code == 200
+                        assert (await client.get("/demo/meta", headers=headers)).status_code == 401
 
                     installation.state = "failed"
                     await setup.commit()
