@@ -430,6 +430,13 @@ async def dashboard_sync_status(
     token_id: Optional[UUID] = None,
 ):
     user_id = UUID(str(request.state.user["sub"]))
+    if getattr(request.state, "demo_installation", None) is not None:
+        scope = await resolve_dashboard_request_scope(request, db_session, user_id, token_id)
+        return with_demo_metadata(request, response_success(
+            sync_status={"source": "synthetic_demo", "ready": True, "is_syncing": False},
+            selected_token_id=str(scope.selected_token_id),
+        ))
+
     scope, scope_error = await _resolve_scope_or_error(db_session, user_id, token_id)
     if scope_error is not None:
         return scope_error

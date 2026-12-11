@@ -251,6 +251,7 @@ async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
             )
             await setup.commit()
             assert await load_ready_showcase(setup) is None
+            demo_user_id = installation.user_id
             try:
                 client_options = {"transport": ASGITransport(app=create_app()), "base_url": "http://test"}
                 async with AsyncClient(**client_options) as client:
@@ -273,6 +274,26 @@ async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
                     assert start.status_code == 200
                     assert start.json()["expires_in"] == 1800
                     headers = {"Authorization": f'Bearer {start.json()["access_token"]}'}
+
+                    async def no_live_sync(*args, **kwargs):
+                        pytest.fail("Синтетическое демо не читает состояние живой синхронизации")
+
+                    with monkeypatch.context() as no_live:
+                        no_live.setattr(main_handler, "get_user_sync_states", no_live_sync)
+                        no_live.setattr(main_handler, "has_active_sync_jobs", no_live_sync)
+                        for params in ({}, {"token_id": str(installation.token_id)}):
+                            status = await client.get("/dashboard/sync-status", params=params, headers=headers)
+                            assert status.status_code == 200 and status.headers["cache-control"] == "no-store"
+                            assert status.json()["sync_status"] == {
+                                "source": "synthetic_demo", "ready": True, "is_syncing": False,
+                            }
+                            assert status.json()["meta"]["read_only"] is True
+                            assert status.json()["selected_token_id"] == str(installation.token_id)
+                        denied = await client.get(
+                            "/dashboard/sync-status", params={"token_id": str(uuid4())}, headers=headers,
+                        )
+                        assert denied.status_code == 403
+                        assert (await client.post("/dashboard/sync-status", headers=headers)).status_code == 403
 
                     route_calls = []
 
@@ -358,9 +379,10 @@ async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
                     installation.state = "failed"
                     await setup.commit()
                     assert (await client.get("/demo/meta", headers=headers)).status_code == 503
+                    assert (await client.get("/dashboard/sync-status", headers=headers)).status_code == 503
             finally:
                 await setup.rollback()
-                user = await setup.get(User, installation.user_id)
+                user = await setup.get(User, demo_user_id)
                 if user is not None:
                     await setup.delete(user)
                     await setup.commit()
