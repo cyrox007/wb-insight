@@ -146,9 +146,13 @@ async function openDemo() {
     selectedFrom.value = meta.date_from
     selectedTo.value = meta.date_to
     appliedRange.value = { start_date: meta.date_from, end_date: meta.date_to }
+    // Переходим к обзору только если пользователь остался на кнопке запуска.
+    const shouldFocusOverview = document.activeElement === demoLauncher.value
     demoOverview.value = response
     await nextTick()
-    demoHeading.value?.focus()
+    if (shouldFocusOverview && mounted && document.activeElement === document.body) {
+      demoHeading.value?.focus()
+    }
   } catch (error) {
     if (!mounted || demoError.value) return
     clearDemo()
@@ -304,7 +308,7 @@ const faqs = [
             <template v-if="!demoOverview">
               <h2>Посмотрите на прибыль и расходы</h2>
               <p>Откройте обзор, юнит-экономику, цены и остатки на примере магазина. Регистрация и подключение кабинета WB не нужны.</p>
-              <button ref="demoLauncher" type="button" class="cta cta--secondary" :disabled="demoBusy" @click="openDemo">
+              <button ref="demoLauncher" type="button" class="cta cta--secondary" :aria-disabled="demoBusy" @click="openDemo">
                 {{ demoBusy ? 'Открываем…' : 'Открыть демо' }}
               </button>
               <p v-if="demoBusy" role="status">Загружаем обзор…</p>

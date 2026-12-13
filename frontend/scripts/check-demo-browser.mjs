@@ -20,9 +20,11 @@ const data = {
 }
 const sections = ['Обзор', 'Юнит-экономика', 'Цены', 'Остатки']
 
-async function check(browser, origin, width) {
+async function check(browser, origin, width, leaveLauncher = false) {
     const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: 'reduce' })
     try {
+        let releaseOverview
+        const overviewMayFinish = new Promise(resolve => { releaseOverview = resolve })
         const observed = []
         const unexpected = []
         await context.route('**/*', async route => {
@@ -35,6 +37,7 @@ async function check(browser, origin, width) {
                 return upstream ? route.continue() : route.fulfill({ status: 401 })
             }
             observed.push(endpoint)
+            if (leaveLauncher && endpoint === 'GET /api/dashboard/') await overviewMayFinish
             if (upstream) return route.continue()
             const json = payload => route.fulfill({ json: { status: 'success', meta, ...payload } })
             if (endpoint === 'POST /api/demo/start') return json({ access_token: fixtureToken, expires_in: 1800 })
@@ -54,6 +57,8 @@ async function check(browser, origin, width) {
         await expect(panel.getByText('Демонстрационные данные', { exact: true })).toBeVisible()
         await expect(launch).toBeVisible()
         assert.deepEqual(observed, [])
+        const overviewStarted = leaveLauncher ? page.waitForRequest(request =>
+            request.method() === 'GET' && request.url() === origin + '/api/dashboard/') : null
         const opened = page.waitForResponse(response =>
             response.request().method() === 'POST' && response.url() === origin + '/api/demo/start')
         await launch.press('Enter')
@@ -62,9 +67,19 @@ async function check(browser, origin, width) {
         const { access_token: token, expires_in: expiresIn } = await start.json()
         assert.ok(typeof token === 'string' && token.length > 0)
         assert.equal(expiresIn, 1800)
+        const outside = page.getByRole('link', { name: 'Посмотреть демо', exact: true })
+        if (leaveLauncher) {
+            try {
+                await overviewStarted
+                await outside.focus()
+                await expect(outside).toBeFocused()
+            } finally {
+                releaseOverview()
+            }
+        }
         const nav = panel.getByRole('navigation', { name: 'Разделы демонстрации' })
         await expect(nav.getByRole('button')).toHaveText(sections)
-        await expect(panel.getByRole('heading', { name: 'Обзор' })).toBeFocused()
+        await expect(leaveLauncher ? outside : panel.getByRole('heading', { name: 'Обзор' })).toBeFocused()
         await expect(panel.getByText('Прибыль после налога', { exact: true })).toBeVisible()
         for (const [section, caption] of [
             ['Юнит-экономика', 'Прибыль по товарам'],
@@ -90,7 +105,7 @@ async function check(browser, origin, width) {
         assert.deepEqual(await context.cookies(), [])
         const storage = await page.evaluate(() => [localStorage, sessionStorage].flatMap(s => Object.values(s)))
         assert.equal(storage.some(value => value.includes(token)), false)
-        console.log(`${width}px (${upstream ? 'real API' : 'fixture'}): four sections, keyboard exit, no persistent credential`)
+        console.log(`${width}px (${upstream ? 'real API' : 'fixture'}): four sections, keyboard exit, no persistent credential; focus ${leaveLauncher ? 'stayed outside' : 'moved to overview'}`)
         return token
     } finally {
         await context.close()
@@ -106,7 +121,10 @@ try {
     browser = await chromium.launch({ executablePath: process.env.WB_QA_BROWSER || undefined })
     const mobileToken = await check(browser, origin, 390)
     const desktopToken = await check(browser, origin, 1440)
-    if (upstream) assert.ok(mobileToken !== desktopToken, 'Browser sessions must have distinct credentials.')
+    const mobileMovedToken = await check(browser, origin, 390, true)
+    const desktopMovedToken = await check(browser, origin, 1440, true)
+    if (upstream) assert.equal(new Set([mobileToken, desktopToken, mobileMovedToken, desktopMovedToken]).size, 4,
+        'Browser sessions must have distinct credentials.')
 } finally {
     try { await browser?.close() } finally { await server.close() }
 }
