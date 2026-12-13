@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, inject, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import CP_Tariffs from '@/API/ControlPanel/CP_Tariffs'
 import BaseButton from '@/components/UI/Buttons/BaseButton.vue'
@@ -7,6 +7,8 @@ import CreateTariffModal from '@/components/TariffModals/create.vue'
 import Modal from '@/components/UI/Modal.vue'
 
 const router = useRouter()
+const can = inject('controlPanelCan', () => false)
+const canWrite = computed(() => can('tariffs:write'))
 
 const tariffsList = ref([])
 const isLoading = ref(false)
@@ -223,11 +225,12 @@ async function handleCreated() {
 			<div>
 				<p class="cp-eyebrow">Монетизация</p>
 				<h2 class="cp-detail-title">Тарифные планы</h2>
-				<p class="cp-subtitle">
+				<p v-if="canWrite" class="cp-subtitle">
 					Активный тариф сначала деактивируется. Неактивный можно удалить только если на него не ссылаются подписки или платежи.
 				</p>
 			</div>
 			<BaseButton
+				v-if="canWrite"
 				variant="primary"
 				text="Создать тариф"
 				:disabled="Boolean(actionLoading)"
@@ -258,8 +261,9 @@ async function handleCreated() {
 		<div v-else-if="tariffsList.length === 0" class="cp-state">
 			<div class="cp-state__stack">
 				<strong>Тарифов пока нет.</strong>
-				<span>Создайте первый тарифный план, затем настройте его лимиты и активируйте.</span>
+				<span v-if="canWrite">Создайте первый тарифный план, затем настройте его лимиты и активируйте.</span>
 				<BaseButton
+					v-if="canWrite"
 					variant="primary"
 					size="small"
 					text="Создать тариф"
@@ -273,7 +277,7 @@ async function handleCreated() {
 				<span>Тариф</span>
 				<span>Стоимость</span>
 				<span>Состояние</span>
-				<span>Действия</span>
+				<span v-if="canWrite">Действия</span>
 			</div>
 
 			<article
@@ -313,7 +317,7 @@ async function handleCreated() {
 					</span>
 				</div>
 
-				<div class="tariff-actions">
+				<div v-if="canWrite" class="tariff-actions">
 					<BaseButton
 						variant="outline"
 						size="small"
@@ -326,13 +330,14 @@ async function handleCreated() {
 		</section>
 
 		<CreateTariffModal
+			v-if="canWrite"
 			:is-open="showCreateModal"
 			@close="showCreateModal = false"
 			@created="handleCreated"
 		/>
 
 		<Modal
-			v-if="actionTariff"
+			v-if="canWrite && actionTariff"
 			:is-open="true"
 			aria-label="Действия с тарифом"
 			:close-on-overlay-click="!actionLoading"
@@ -396,7 +401,7 @@ async function handleCreated() {
 		</Modal>
 
 		<Modal
-			v-if="statusConfirm.isOpen"
+			v-if="canWrite && statusConfirm.isOpen"
 			:is-open="true"
 			aria-label="Подтверждение изменения статуса тарифа"
 			:close-on-overlay-click="!actionLoading"
@@ -434,7 +439,7 @@ async function handleCreated() {
 		</Modal>
 
 		<Modal
-			v-if="deleteConfirm.isOpen"
+			v-if="canWrite && deleteConfirm.isOpen"
 			:is-open="true"
 			aria-label="Необратимое удаление тарифа"
 			:close-on-overlay-click="actionLoading !== 'delete'"
