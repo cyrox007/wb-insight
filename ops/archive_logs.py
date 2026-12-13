@@ -217,6 +217,17 @@ def _verify_archive_file(
         )
 
 
+def _publish_archive_file(source: Path, destination: Path) -> None:
+    # A hard link in the same directory tree publishes atomically without overwriting
+    # an artifact that another export created after our initial existence check.
+    try:
+        os.link(source, destination)
+    except FileExistsError as exc:
+        raise LogArchiveError(f"Файл {destination.name} уже существует") from exc
+    except OSError as exc:
+        raise LogArchiveError(f"Не удалось безопасно опубликовать {destination.name}") from exc
+
+
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     temporary = path.with_suffix(path.suffix + ".partial")
     if temporary.exists():
@@ -235,10 +246,9 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    except Exception:
+        _publish_archive_file(temporary, path)
+    finally:
         temporary.unlink(missing_ok=True)
-        raise
 
 
 def _verify_manifest(path: Path) -> dict[str, Any]:
@@ -324,6 +334,7 @@ def archive_logs(
 
     created_paths: list[Path] = []
     file_entries: list[dict[str, Any]] = []
+    staging = tempfile.TemporaryDirectory(prefix=".wb-archive-", dir=output_dir)
 
     try:
         try:
@@ -349,8 +360,9 @@ def archive_logs(
                 table = SUPPORTED_TABLES[kind]
                 filename = _safe_archive_name(table, cutoff)
                 final_path = output_dir / filename
-                partial_path = output_dir / f"{filename}.partial"
-                if final_path.exists() or partial_path.exists():
+                partial_path = Path(staging.name) / f"{filename}.partial"
+                # Preserve unfinished files from the previous version as well.
+                if final_path.exists() or (output_dir / f"{filename}.partial").exists():
                     raise LogArchiveError(
                         f"Архив {filename} уже существует или не был завершён ранее"
                     )
@@ -371,7 +383,7 @@ def archive_logs(
                     expected_rows=row_count,
                     cutoff=cutoff,
                 )
-                os.replace(partial_path, final_path)
+                _publish_archive_file(partial_path, final_path)
                 created_paths.append(final_path)
                 file_entries.append(
                     {
@@ -407,9 +419,9 @@ def archive_logs(
     except Exception:
         for path in created_paths:
             path.unlink(missing_ok=True)
-        for path in output_dir.glob("*.partial"):
-            path.unlink(missing_ok=True)
         raise
+    finally:
+        staging.cleanup()
 
 
 def _self_test() -> None:
@@ -463,6 +475,15 @@ def _self_test() -> None:
             },
         )
         _verify_manifest(manifest)
+        original = manifest.read_bytes()
+        try:
+            _write_json_atomic(manifest, {"status": "second export"})
+        except LogArchiveError:
+            pass
+        else:
+            raise AssertionError("Повторный экспорт перезаписал существующий манифест")
+        assert manifest.read_bytes() == original
+        assert not list(directory.glob("*.partial"))
 
     print("[ok] Самопроверка архивирования журналов завершена")
 
