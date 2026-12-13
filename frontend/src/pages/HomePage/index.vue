@@ -342,7 +342,7 @@ const faqs = [
                   <input v-model="selectedTo" type="date" required :disabled="periodBusy"
                     :min="selectedFrom || visibleFixturePeriod.date_from" :max="visibleFixturePeriod.date_to" />
                 </label>
-                <button type="submit" class="cta cta--secondary" :disabled="periodBusy || !datesAreValid || !rangeChanged">
+                <button type="submit" class="cta cta--secondary" :aria-disabled="periodBusy || !datesAreValid || !rangeChanged">
                   {{ periodBusy ? 'Обновляем…' : 'Применить период' }}
                 </button>
               </form>
@@ -620,6 +620,7 @@ const faqs = [
 .demo-period-filter { display:flex; flex-wrap:wrap; gap:8px; align-items:end; margin:0 0 12px; }
 .demo-period-filter label { display:grid; gap:4px; font-size:13px; min-width:0; }
 .demo-period-filter input { min-width:0; max-width:100%; font:inherit; padding:6px; border:1px solid var(--line); border-radius:8px; }
+.demo-period-filter button[aria-disabled="true"] { opacity:.65; cursor:default; transform:none; }
 .demo-nav { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 12px; }
 .demo-exit { margin-bottom:12px; }
 .preview-main :is(button,input,summary,h2):focus-visible { outline:2px solid currentColor; outline-offset:3px; }
