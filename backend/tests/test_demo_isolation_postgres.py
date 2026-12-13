@@ -563,7 +563,7 @@ async def test_demo_job_isolation_preserves_ordinary_seller_trial(monkeypatch):
     from services.demo_provisioning import provision_showcase
     from services.mail_campaign_service import campaign_audience
     from services.mail_service import queue_transactional_email
-    from services.payment_service import create_payment, is_payment_user_active
+    from services.payment_service import create_or_get_payment, create_payment, is_payment_user_active
     from services.sync_job_service import create_sync_job
     from services.sync_onboarding_service import bootstrap_token_sync
     from services.token_services import DEMO_SYNC_FORBIDDEN, SyncCredentialRejected
@@ -674,6 +674,23 @@ async def test_demo_job_isolation_preserves_ordinary_seller_trial(monkeypatch):
                     )
                 assert not await is_payment_user_active(session, demo.user_id)
                 assert await is_payment_user_active(session, seller.id)
+
+                # A normal seller can start a payment on the migrated schema,
+                # before calling an acquiring provider.
+                payment = await create_payment(
+                    session, user_id=seller.id, tariff_id=tariff.id,
+                    amount=Decimal("1"), provider=PaymentProvider.FAKE,
+                )
+                assert payment.updated_at is not None
+                assert payment.updated_at == payment.created_at
+
+                params = dict(user_id=seller.id, tariff_id=tariff.id, amount=Decimal("1"),
+                              provider=PaymentProvider.SBER, idempotency_key="test-attempt")
+                pending, created = await create_or_get_payment(session, **params)
+                replayed, created_again = await create_or_get_payment(session, **params)
+                assert created and not created_again and replayed.id == pending.id
+                assert pending.updated_at is not None
+                assert pending.updated_at == pending.created_at
             await transaction.rollback()
     finally:
         await engine.dispose()
