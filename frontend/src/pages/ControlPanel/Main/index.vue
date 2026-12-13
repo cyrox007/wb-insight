@@ -1,7 +1,7 @@
 <script setup>
 import CP_Main from '@/API/ControlPanel/CP_Main'
 import BaseButton from '@/components/UI/Buttons/BaseButton.vue'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, provide, ref } from 'vue'
 import { useRoute } from 'vue-router'
 
 const route = useRoute()
@@ -28,6 +28,7 @@ const diagnosticsActive = computed(() => route.name === 'control-panel.diagnosti
 const mailActive = computed(() => route.name === 'control-panel.mail')
 const auditActive = computed(() => route.name === 'control-panel.audit')
 const can = (permission) => permissions.value.includes(permission)
+provide('controlPanelCan', can)
 
 const attentionCount = computed(() => {
 	const mail = attention.value?.mail || {}
