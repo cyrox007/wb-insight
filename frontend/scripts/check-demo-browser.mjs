@@ -25,6 +25,8 @@ async function check(browser, origin, width, leaveLauncher = false) {
     try {
         let releaseOverview
         const overviewMayFinish = new Promise(resolve => { releaseOverview = resolve })
+        let releasePeriod
+        const periodMayFinish = new Promise(resolve => { releasePeriod = resolve })
         const observed = []
         const unexpected = []
         await context.route('**/*', async route => {
@@ -38,6 +40,7 @@ async function check(browser, origin, width, leaveLauncher = false) {
             }
             observed.push(endpoint)
             if (leaveLauncher && endpoint === 'GET /api/dashboard/') await overviewMayFinish
+            if (endpoint === 'GET /api/dashboard/' && url.searchParams.has('start_date')) await periodMayFinish
             if (upstream) return route.continue()
             const json = payload => route.fulfill({ json: { status: 'success', meta, ...payload } })
             if (endpoint === 'POST /api/demo/start') return json({ access_token: fixtureToken, expires_in: 1800 })
@@ -81,6 +84,29 @@ async function check(browser, origin, width, leaveLauncher = false) {
         await expect(nav.getByRole('button')).toHaveText(sections)
         await expect(leaveLauncher ? outside : panel.getByRole('heading', { name: 'Обзор' })).toBeFocused()
         await expect(panel.getByText('Прибыль после налога', { exact: true })).toBeVisible()
+        if (!leaveLauncher) {
+            const filter = panel.getByRole('form', { name: 'Период демо' })
+            const apply = filter.getByRole('button')
+            await filter.getByLabel('Начало периода').fill('2026-09-01')
+            await expect(apply).toBeEnabled()
+            const periodRequested = page.waitForRequest(request =>
+                new URL(request.url()).searchParams.get('start_date') === '2026-09-01')
+            try {
+                await apply.press('Enter')
+                const request = await periodRequested
+                assert.equal(request.method(), 'GET')
+                assert.equal(new URL(request.url()).searchParams.get('end_date'), '2026-11-22')
+                await expect(apply).toHaveText('Обновляем…')
+                await expect(apply).toBeFocused({ timeout: 1800 })
+                await page.keyboard.press('Enter')
+            } finally {
+                releasePeriod()
+            }
+            await expect(panel.getByText('Период: 2026-09-01 — 2026-11-22.', { exact: false })).toBeVisible()
+            await expect(apply).toBeDisabled()
+            await expect(apply).toBeFocused()
+            await page.keyboard.press('Enter')
+        }
         for (const [section, caption] of [
             ['Юнит-экономика', 'Прибыль по товарам'],
             ['Цены', 'Цены товаров'],
@@ -98,7 +124,8 @@ async function check(browser, origin, width, leaveLauncher = false) {
         await expect(nav).toHaveCount(0)
         await expect(exit).toHaveCount(0)
         assert.deepEqual(observed, [
-            'POST /api/demo/start', 'GET /api/dashboard/', 'GET /api/dashboard/unity/',
+            'POST /api/demo/start', 'GET /api/dashboard/',
+            ...(!leaveLauncher ? ['GET /api/dashboard/'] : []), 'GET /api/dashboard/unity/',
             'GET /api/dashboard/prices/', 'GET /api/dashboard/stocks/',
         ])
         assert.deepEqual(unexpected, [])
