@@ -545,6 +545,19 @@ const tariffLifecycleUiChecks = [
       !tariffsPageSource.includes('cp-tariff-grid'),
     message: 'Тарифы должны отображаться компактным стабильным списком вместо растягивающейся сетки карточек.',
   },
+  {
+    ok:
+      tariffsPageSource.includes("inject('controlPanelCan', () => false)") &&
+      tariffsPageSource.includes("computed(() => can('tariffs:write'))") &&
+      [...tariffsPageSource.matchAll(/<BaseButton\b[^>]*?@click="showCreateModal = true"[^>]*>/g)].length === 2 &&
+      [...tariffsPageSource.matchAll(/<BaseButton\b[^>]*?@click="showCreateModal = true"[^>]*>/g)]
+        .every(([tag]) => tag.includes('v-if="canWrite"')) &&
+      tariffsPageSource.includes('v-if="canWrite" class="tariff-actions"') &&
+      /<CreateTariffModal\s+v-if="canWrite"/.test(tariffsPageSource) &&
+      ['actionTariff', 'statusConfirm.isOpen', 'deleteConfirm.isOpen'].every((condition) =>
+        tariffsPageSource.includes('v-if="canWrite && ' + condition + '"')),
+    message: 'У сотрудника без права изменения тарифов не должно быть кнопок и модальных окон записи.',
+  },
 ]
 
 for (const check of tariffLifecycleUiChecks) {
