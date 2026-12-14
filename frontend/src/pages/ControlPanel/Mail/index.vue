@@ -1,10 +1,11 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import CP_Mail from '@/API/ControlPanel/CP_Mail'
 import BaseButton from '@/components/UI/Buttons/BaseButton.vue'
 import Modal from '@/components/UI/Modal.vue'
 import MailComposer from '@/components/ControlPanel/MailComposer.vue'
 import { escapeHtml, useMailCampaignEditor } from '@/composables/useMailCampaignEditor.js'
+import { useMailGateway } from '@/composables/useMailGateway.js'
 
 const activeTab = ref('campaigns')
 const meta = ref({ roles: [], tariffs: [], subscription_statuses: [], can_manage: false, gateway: null })
@@ -26,27 +27,6 @@ const actionIsError = ref(false)
 const testEmail = ref('')
 const scheduleAt = ref('')
 const confirmAction = ref(null)
-const gatewayBusy = ref(false)
-const gatewayTestEmail = ref('')
-
-const gatewayForm = reactive({
-	provider: 'smtp',
-	enabled: false,
-	host: '',
-	port: 587,
-	api_base_url: '',
-	key_id: '',
-	api_token: '',
-	from_email: '',
-	from_name: 'WB Insight',
-	reply_to_email: '',
-	starttls: true,
-	timeout_seconds: 10,
-	username: '',
-	password: '',
-	clear_credentials: false,
-})
-
 const roleLabels = {
 	super_admin: 'Суперадмин',
 	admin: 'Администратор',
@@ -63,38 +43,10 @@ const subscriptionLabels = {
 }
 
 const canManage = computed(() => Boolean(meta.value.can_manage))
-const gatewayCapabilities = computed(() => meta.value.gateway?.capabilities || {})
-const gatewayUsesHttpsApi = computed(() => meta.value.gateway?.transport_kind === 'https_api')
-const currentProviderDefinition = computed(() =>
-	(meta.value.gateway?.available_providers || []).find(
-		(provider) => provider.code === meta.value.gateway?.provider
-	) || null
-)
-const gatewayRequiresKeyId = computed(() =>
-	Boolean(currentProviderDefinition.value?.configuration?.requires_key_id)
-)
-const selectedProviderDefinition = computed(() =>
-	(meta.value.gateway?.available_providers || []).find(
-		(provider) => provider.code === gatewayForm.provider
-	) || null
-)
-const selectedProviderCapabilities = computed(() => selectedProviderDefinition.value?.capabilities || {})
-const selectedProviderConfiguration = computed(() => selectedProviderDefinition.value?.configuration || {})
-const selectedProviderUsesHttpsApi = computed(() =>
-	selectedProviderCapabilities.value.transport_kind === 'https_api'
-)
-const selectedProviderSupportsMarketing = computed(() =>
-	Boolean(selectedProviderCapabilities.value.marketing)
-)
-const selectedProviderSupportsReplyTo = computed(() =>
-	Boolean(selectedProviderCapabilities.value.reply_to)
-)
-const selectedProviderRequiresKeyId = computed(() =>
-	Boolean(selectedProviderConfiguration.value.requires_key_id)
-)
-const selectedProviderApiBaseUrl = computed(() =>
-	selectedProviderConfiguration.value.api_base_url || gatewayForm.api_base_url || ''
-)
+const {
+	gatewayBusy, gatewayTestEmail, gatewayForm, gatewayCapabilities, gatewayUsesHttpsApi, currentProviderDefinition, gatewayRequiresKeyId, selectedProviderDefinition, selectedProviderCapabilities, selectedProviderConfiguration, selectedProviderUsesHttpsApi, selectedProviderSupportsMarketing, selectedProviderSupportsReplyTo, selectedProviderRequiresKeyId, selectedProviderApiBaseUrl, fillGatewayForm, saveGateway, testGateway,
+} = useMailGateway({ CP_Mail, meta, setMessage })
+
 const campaignPage = computed(() => Math.floor(campaignOffset.value / campaignLimit) + 1)
 const campaignPages = computed(() => Math.max(1, Math.ceil(campaignTotal.value / campaignLimit)))
 const messagePage = computed(() => Math.floor(messageOffset.value / messageLimit) + 1)
@@ -144,26 +96,6 @@ async function loadMeta() {
 		gateway: data.gateway || null,
 	}
 	fillGatewayForm(data.gateway || {})
-}
-
-function fillGatewayForm(gateway) {
-	Object.assign(gatewayForm, {
-		provider: gateway.provider || 'smtp',
-		enabled: Boolean(gateway.enabled),
-		host: gateway.host || '',
-		port: Number(gateway.port || 587),
-		api_base_url: gateway.api_base_url || '',
-		key_id: gateway.key_id || '',
-		api_token: '',
-		from_email: gateway.from_email || '',
-		from_name: gateway.from_name || 'WB Insight',
-		reply_to_email: gateway.reply_to_email || '',
-		starttls: gateway.starttls !== false,
-		timeout_seconds: Number(gateway.timeout_seconds || 10),
-		username: '',
-		password: '',
-		clear_credentials: false,
-	})
 }
 
 async function loadCampaigns() {
@@ -312,58 +244,6 @@ async function confirmPendingAction() {
 	confirmAction.value = null
 	if (action === 'launch') await launchCampaign()
 	if (action === 'cancel') await cancelCampaign()
-}
-
-async function saveGateway() {
-	gatewayBusy.value = true
-	setMessage('')
-	try {
-		const payload = {
-			provider: gatewayForm.provider,
-			enabled: selectedProviderSupportsMarketing.value ? gatewayForm.enabled : false,
-			from_email: gatewayForm.from_email,
-			from_name: gatewayForm.from_name,
-			reply_to_email: selectedProviderSupportsReplyTo.value ? gatewayForm.reply_to_email : '',
-			timeout_seconds: gatewayForm.timeout_seconds,
-			clear_credentials: gatewayForm.clear_credentials,
-		}
-		if (!selectedProviderUsesHttpsApi.value) {
-			payload.host = gatewayForm.host
-			payload.port = gatewayForm.port
-			payload.starttls = gatewayForm.starttls
-			if (gatewayForm.username) payload.username = gatewayForm.username
-			if (gatewayForm.password) payload.password = gatewayForm.password
-		} else {
-			if (selectedProviderRequiresKeyId.value) payload.key_id = gatewayForm.key_id
-			if (gatewayForm.api_token) payload.api_token = gatewayForm.api_token
-		}
-		const { data } = await CP_Mail.updateGateway(payload)
-		if (data?.status !== 'success') throw new Error(data?.error?.message || 'Не удалось сохранить транспорт')
-		meta.value.gateway = data.gateway
-		fillGatewayForm(data.gateway)
-		setMessage('Настройки почтового шлюза сохранены.')
-	} catch (e) {
-		setMessage(e.response?.data?.error?.message || e.message || 'Не удалось сохранить почтовый шлюз.', true)
-	} finally {
-		gatewayBusy.value = false
-	}
-}
-
-async function testGateway() {
-	if (!gatewayTestEmail.value) return
-	gatewayBusy.value = true
-	try {
-		const { data } = await CP_Mail.testGateway(gatewayTestEmail.value)
-		if (data?.status !== 'success') throw new Error(data?.error?.message || 'Проверка почтового транспорта завершилась ошибкой')
-		setMessage('Тестовое письмо отправлено через текущий почтовый транспорт.')
-	} catch (e) {
-		const apiError = e.response?.data?.error
-		const message = apiError?.message || e.message || 'Не удалось отправить тестовое письмо.'
-		const diagnosticCode = apiError?.details?.provider_error_code || apiError?.details?.transport_code
-		setMessage(diagnosticCode ? `${message} Код: ${diagnosticCode}` : message, true)
-	} finally {
-		gatewayBusy.value = false
-	}
 }
 
 const statusLabel = (value) => ({

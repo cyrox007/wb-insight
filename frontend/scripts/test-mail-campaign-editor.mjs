@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { useMailCampaignEditor } from '../src/composables/useMailCampaignEditor.js'
+import { ref } from 'vue'
+import { useMailGateway } from '../src/composables/useMailGateway.js'
 
 const ok = data => ({ data: { status: 'success', ...data } })
 const initialForm = {
@@ -140,4 +142,144 @@ test('Ошибка сохранения не закрывает редактор
 	assert.equal(e.form.body_html, '<p>Правка</p>')
 	assert.deepEqual(h.calls, [['scroll']])
 	assert.deepEqual(h.notices.at(-1), ['Недостаточно прав', true])
+})
+
+const providers = [
+	{ code: 'smtp', capabilities: { transport_kind: 'smtp', marketing: true, reply_to: true }, configuration: {} },
+	{ code: 'api', capabilities: { transport_kind: 'https_api', marketing: true, reply_to: true },
+		configuration: { requires_key_id: true, api_base_url: 'https://example.invalid' } },
+	{ code: 'restricted', capabilities: { transport_kind: 'https_api', marketing: false, reply_to: false },
+		configuration: { requires_key_id: false } },
+]
+
+function gatewayHarness() {
+	const calls = []
+	const notices = []
+	const meta = ref({ gateway: {
+		provider: 'smtp', enabled: true, transport_kind: 'smtp',
+		capabilities: providers[0].capabilities, available_providers: providers,
+		host: 'mail.example.invalid', port: 587, from_email: 'test@example.invalid',
+	} })
+	const CP_Mail = {
+		updateGateway: async payload => {
+			calls.push(['update', { ...payload }])
+			const definition = providers.find(p => p.code === payload.provider)
+			return ok({ gateway: { ...payload, available_providers: providers,
+				transport_kind: definition.capabilities.transport_kind, capabilities: definition.capabilities } })
+		},
+		testGateway: async email => { calls.push(['test', email]); return ok({}) },
+	}
+	const options = { CP_Mail, meta, setMessage: (message, isError = false) => notices.push([message, isError]) }
+	const gateway = useMailGateway(options)
+	gateway.fillGatewayForm(meta.value.gateway)
+	return { gateway, meta, CP_Mail, calls, notices, options }
+}
+
+test('Шлюз: заполнение формы не переносит секреты и не объединяет состояние экземпляров', () => {
+	const h = gatewayHarness()
+	const g = h.gateway
+	g.fillGatewayForm({ ...h.meta.value.gateway, port: '465', timeout_seconds: '20',
+		username: 'не переносить', password: 'не переносить', api_token: 'не переносить',
+		clear_credentials: true, starttls: false })
+	assert.equal(g.gatewayForm.port, 465)
+	assert.equal(g.gatewayForm.timeout_seconds, 20)
+	assert.equal(g.gatewayForm.starttls, false)
+	for (const key of ['username', 'password', 'api_token']) assert.equal(g.gatewayForm[key], '')
+	assert.equal(g.gatewayForm.clear_credentials, false)
+	assert.equal(g.gatewayUsesHttpsApi.value, false)
+	assert.equal(g.gatewayRequiresKeyId.value, false)
+	const other = useMailGateway(h.options)
+	g.gatewayForm.host = 'другой'
+	assert.equal(other.gatewayForm.host, '')
+	assert.equal(g.gatewayForm.host, 'другой')
+})
+
+test('Шлюз SMTP: исходный контракт, пустые секреты не передаются, после сохранения поля очищаются', async () => {
+	const h = gatewayHarness()
+	const g = h.gateway
+	g.gatewayForm.reply_to_email = 'reply@example.invalid'
+	g.gatewayForm.username = 'новое имя'
+	g.gatewayForm.api_token = 'не для SMTP'
+	await g.saveGateway()
+	assert.deepEqual(h.calls[0], ['update', {
+		provider: 'smtp', enabled: true, from_email: 'test@example.invalid', from_name: 'WB Insight',
+		reply_to_email: 'reply@example.invalid', timeout_seconds: 10, clear_credentials: false,
+		host: 'mail.example.invalid', port: 587, starttls: true, username: 'новое имя',
+	}])
+	assert.equal(g.gatewayForm.username, '')
+	assert.equal(g.gatewayForm.api_token, '')
+	assert.equal(g.gatewayBusy.value, false)
+	assert.deepEqual(h.notices.at(-1), ['Настройки почтового шлюза сохранены.', false])
+})
+
+test('Шлюз HTTPS: возможности провайдера определяют поля запроса и блокируют неподдерживаемые функции', async () => {
+	const h = gatewayHarness()
+	const g = h.gateway
+	Object.assign(g.gatewayForm, { provider: 'api', key_id: 'ключ', api_token: 'тестовый токен',
+		username: 'не для API', password: 'не для API', reply_to_email: 'reply@example.invalid' })
+	assert.equal(g.selectedProviderUsesHttpsApi.value, true)
+	assert.equal(g.selectedProviderRequiresKeyId.value, true)
+	assert.equal(g.selectedProviderApiBaseUrl.value, 'https://example.invalid')
+	await g.saveGateway()
+	assert.deepEqual(h.calls[0], ['update', {
+		provider: 'api', enabled: true, from_email: 'test@example.invalid', from_name: 'WB Insight',
+		reply_to_email: 'reply@example.invalid', timeout_seconds: 10, clear_credentials: false,
+		key_id: 'ключ', api_token: 'тестовый токен',
+	}])
+	assert.equal(g.gatewayUsesHttpsApi.value, true)
+	assert.equal(g.gatewayRequiresKeyId.value, true)
+	assert.equal(g.gatewayForm.api_token, '')
+	Object.assign(g.gatewayForm, { provider: 'restricted', enabled: true, key_id: 'не требуется',
+		reply_to_email: 'reply@example.invalid', clear_credentials: true })
+	await g.saveGateway()
+	assert.deepEqual(h.calls[1], ['update', {
+		provider: 'restricted', enabled: false, from_email: 'test@example.invalid', from_name: 'WB Insight',
+		reply_to_email: '', timeout_seconds: 10, clear_credentials: true,
+	}])
+	assert.equal(g.gatewayForm.enabled, false)
+	assert.equal(g.gatewayForm.clear_credentials, false)
+})
+
+test('Ошибка сохранения шлюза не меняет метаданные и сохраняет введённые поля', async () => {
+	const h = gatewayHarness()
+	const g = h.gateway
+	const previous = h.meta.value.gateway
+	g.gatewayForm.host = 'новый сервер'
+	h.CP_Mail.updateGateway = async () => ({ data: { status: 'error', error: { message: 'Отказ' } } })
+	await g.saveGateway()
+	assert.equal(h.meta.value.gateway, previous)
+	assert.equal(g.gatewayForm.host, 'новый сервер')
+	assert.equal(g.gatewayBusy.value, false)
+	assert.deepEqual(h.notices.at(-1), ['Отказ', true])
+})
+
+test('Диагностика шлюза: пустой адрес, индикатор загрузки, успех и коды ошибок', async () => {
+	const h = gatewayHarness()
+	const g = h.gateway
+	await g.testGateway()
+	assert.equal(h.calls.length, 0)
+	g.gatewayTestEmail.value = 'test@example.invalid'
+	let finish
+	h.CP_Mail.testGateway = email => {
+		h.calls.push(['test', email])
+		return new Promise(resolve => { finish = resolve })
+	}
+	const pending = g.testGateway()
+	assert.equal(g.gatewayBusy.value, true)
+	finish(ok({}))
+	await pending
+	assert.equal(g.gatewayBusy.value, false)
+	assert.deepEqual(h.calls, [['test', 'test@example.invalid']])
+	assert.deepEqual(h.notices.at(-1), ['Тестовое письмо отправлено через текущий почтовый транспорт.', false])
+	for (const details of [{ provider_error_code: 'PROVIDER', transport_code: 'SMTP' }, { transport_code: 'SMTP' }, {}]) {
+		h.CP_Mail.testGateway = async () => { throw { response: { data: { error: { message: 'Сбой', details } } } } }
+		await g.testGateway()
+		const code = details.provider_error_code || details.transport_code
+		assert.deepEqual(h.notices.at(-1), [code ? 'Сбой Код: ' + code : 'Сбой', true])
+		assert.equal(g.gatewayBusy.value, false)
+	}
+	h.CP_Mail.testGateway = async () => ({ data: { status: 'error', error: { message: 'Отказ' } } })
+	await g.testGateway()
+	assert.deepEqual(h.notices.at(-1), ['Отказ', true])
+	assert.equal(g.gatewayBusy.value, false)
 })
