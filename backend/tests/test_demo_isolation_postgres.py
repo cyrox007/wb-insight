@@ -228,7 +228,7 @@ async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
     from app import create_app
     from core import demo_access
     from core.database import Database
-    from handlers.dashboard import inventory_handler, main_handler, prices_handler
+    from handlers.dashboard import ads_handler, inventory_handler, main_handler, prices_handler
     from services.demo_provisioning import (
         SHOWCASE_FIXTURE_PERIOD, SHOWCASE_FIXTURE_SHA256, SHOWCASE_FIXTURE_VERSION,
         load_ready_showcase, provision_showcase,
@@ -338,6 +338,34 @@ async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
                         "/dashboard/stocks/", params={"token_id": str(uuid4())}, headers=headers,
                     )).status_code == 403
                     assert route_calls == ["overview", "prices", "stocks"]
+                    with monkeypatch.context() as no_live:
+                        no_live.setattr(ads_handler, "get_user_sync_states", no_live_sync)
+                        for path in ("/dashboard/finance/", "/dashboard/ads/"):
+                            for params in ({}, {"token_id": str(installation.token_id)}):
+                                result = await client.get(path, params=params, headers=headers)
+                                assert result.status_code == 200 and result.headers["cache-control"] == "no-store"
+                                payload = result.json()
+                                assert payload["status"] == "success" and payload["meta"]["demo"] is True
+                                assert payload["meta"]["read_only"] is True
+                                if path.endswith("finance/"):
+                                    data = payload["data"]
+                                    assert payload["selected_token_id"] == str(installation.token_id)
+                                    assert data["period_basis"] == "overlapping_reports"
+                                    assert (data["start_date"], data["end_date"]) == ("2026-08-25", "2026-11-22")
+                                    assert data["summary"]["bank_payment"] is data["summary"]["balance_current"] is None
+                                    assert data["summary"]["acceptance"] is None
+                                else:
+                                    data = payload["data"]
+                                    assert data["selected_token_id"] == str(installation.token_id)
+                                    assert data["period"] == {"start_date": "2026-08-25", "end_date": "2026-11-22"}
+                                    assert data["spend_only"] and data["funnel"]["views"] is None
+                            head = await client.head(path, headers=headers)
+                            assert head.status_code == 200 and head.content == b""
+                            assert head.headers["cache-control"] == "no-store"
+                            assert (await client.get(path, params={"token_id": str(uuid4())}, headers=headers)).status_code == 403
+                            assert (await client.post(path, headers=headers)).status_code == 403
+                            invalid = await client.get(path, params={"start_date": "2026-08-24"}, headers=headers)
+                            assert invalid.json()["error"]["code"] == "INVALID_PERIOD"
                     profile = (await client.get("/dashboard/profile/", headers=headers)).json()
                     assert profile["user"]["permissions"] == []
                     assert "email" not in profile["user"]
@@ -380,6 +408,8 @@ async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
                     await setup.commit()
                     assert (await client.get("/demo/meta", headers=headers)).status_code == 503
                     assert (await client.get("/dashboard/sync-status", headers=headers)).status_code == 503
+                    for path in ("/dashboard/finance/", "/dashboard/ads/"):
+                        assert (await client.get(path, headers=headers)).status_code == 503
             finally:
                 await setup.rollback()
                 user = await setup.get(User, demo_user_id)
@@ -1209,20 +1239,48 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
             assert sum(r.amount for r in demo_ads) == Decimal("213963.57")
 
             from types import SimpleNamespace
+            from handlers.dashboard import finance_handler
+            from services.dashboard import account_scope
+
             async def stand_scope(session, user_id, token_id):
-                if user_id == installation.user_id:
-                    return DashboardAccountScope((demo_token_id,), synthetic_demo=True)
+                assert user_id == live_user_id
                 return DashboardAccountScope((live_token_id,))
 
+            async def no_demo_sync(*args, **kwargs):
+                pytest.fail("Демо не должно читать состояние живой синхронизации")
+
+            demo_request = SimpleNamespace(state=SimpleNamespace(
+                user={"sub": str(installation.user_id)}, demo_installation=installation,
+            ))
             with monkeypatch.context() as inject:
-                inject.setattr(ads_handler, "resolve_dashboard_scope", stand_scope)
-                demo_request = SimpleNamespace(state=SimpleNamespace(user={"sub": str(installation.user_id)}))
-                ads_demo = (await ads_handler.get_advertising_stats(demo_request, session, start, end, None))["data"]
+                inject.setattr(account_scope, "resolve_dashboard_scope", stand_scope)
+                finance_demo = await finance_handler.finance_reconciliation(demo_request, session, None, None, None)
+                assert finance_demo["meta"]["demo"] and finance_demo["selected_token_id"] == str(demo_token_id)
+                finance_data = finance_demo["data"]
+                assert finance_data["period_basis"] == "overlapping_reports"
+                assert finance_data["summary"]["partial_reports"] == 13
+                assert finance_data["summary"]["for_pay"] == 10902769.52
+                assert finance_data["summary"]["bank_payment"] is finance_data["summary"]["balance_current"] is None
+                assert all(row["token_id"] == str(demo_token_id) for row in finance_data["reports"])
+                first_week = (await finance_handler.finance_reconciliation(demo_request, session, start, start, None))["data"]
+                assert len(first_week["reports"]) == 1
+                assert first_week["reports"][0]["date_to"] == "2026-08-30"
+                with inject.context() as demo_only:
+                    demo_only.setattr(ads_handler, "get_user_sync_states", no_demo_sync)
+                    ads_response = await ads_handler.get_advertising_stats(demo_request, session, None, None, None)
+                assert ads_response["meta"]["demo"]
+                ads_demo = ads_response["data"]
+                assert ads_demo["selected_token_id"] == str(demo_token_id)
+                assert ads_demo["period"] == {"start_date": start.isoformat(), "end_date": end.isoformat()}
                 assert ads_demo["spend_only"] and ads_demo["conversions"]["expenses"] == 213963.57
+                assert len(ads_demo["dynamics_chart"]) == 90
+                assert all(r["views"] is r["clicks"] is r["orders_amount"] is None for r in ads_demo["dynamics_chart"])
                 assert ads_demo["conversions"]["drr"] is ads_demo["funnel"]["ad_orders_amount"] is None
                 assert all(r["views"] is r["ad_orders_amount"] is None for r in ads_demo["articles_table"])
                 live_request = SimpleNamespace(state=SimpleNamespace(user={"sub": str(live_user_id)}))
-                ads_live = (await ads_handler.get_advertising_stats(live_request, session, start, end, None))["data"]
+                ads_live_response = await ads_handler.get_advertising_stats(live_request, session, start, end, None)
+                assert "demo" not in ads_live_response["meta"]
+                ads_live = ads_live_response["data"]
                 assert "spend_only" not in ads_live and ads_live["funnel"]["views"] == 19
                 assert ads_live["funnel"]["ad_orders_amount"] == 987.65 and ads_live["conversions"]["expenses"] == 98.76
 
