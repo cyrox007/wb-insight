@@ -75,6 +75,9 @@ jobs:
       - name: Verify Control Panel API client contracts
         run: npm run check:api-contracts
 
+      - name: Проверка операций профиля продавца
+        run: npm run test:profile
+
       - name: Build
         run: npm run build
 

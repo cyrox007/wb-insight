@@ -12,7 +12,8 @@
     "preview": "vite preview",
     "format": "prettier --write --experimental-cli src/",
     "check:api-contracts": "node scripts/check-api-client-contracts.mjs",
-    "check:demo-browser": "node scripts/check-demo-browser.mjs"
+    "check:demo-browser": "node scripts/check-demo-browser.mjs",
+    "test:profile": "node --test scripts/test-profile-inputs.mjs"
   },
   "dependencies": {
     "axios": "^1.18.0",

@@ -7,6 +7,8 @@ import { notify } from '@/composables/notification'
 import { useDashboardAccount } from '@/composables/dashboardAccount.js'
 import ProfileServices from '@/API/Dashboard/ProfileServices'
 import SellerInputsService from '@/API/Dashboard/SellerInputsService'
+import { useProfileCosts } from '@/composables/useProfileCosts.js'
+import { useProfileExpenses } from '@/composables/useProfileExpenses.js'
 import SelectTariffModal from '@/components/CustomModals/ProfileModals/SelectTariffModal.vue'
 import AddTokenModal from '@/components/CustomModals/ProfileModals/AddTokenModal.vue'
 
@@ -39,35 +41,6 @@ const profileForm = reactive({
   full_name: '',
   tax_percent: 0,
   timezone: 'Europe/Moscow',
-})
-
-const costProducts = ref([])
-const isCostsLoading = ref(false)
-const isCostSaving = ref(false)
-const costForm = reactive({
-  nm_id: '',
-  seller_sku: '',
-  product_name: '',
-  cost_price: '',
-  effective_from: '',
-  comment: '',
-})
-const costFileInput = ref(null)
-
-const expenses = ref([])
-const isExpensesLoading = ref(false)
-const isExpenseSaving = ref(false)
-const expenseFilterTokenId = ref('')
-const expensePeriodStart = ref('')
-const expensePeriodEnd = ref('')
-const editingExpenseId = ref(null)
-const expenseForm = reactive({
-  token_id: '',
-  date: '',
-  category: '',
-  amount: '',
-  nm_id: '',
-  description: '',
 })
 
 const sellerTabs = [
@@ -119,11 +92,6 @@ const availableTokens = computed(() => tokens.value.filter(token =>
   tokenConnectionStatus(token) === 'active'
 ))
 
-const totalExpenses = computed(() => expenses.value.reduce(
-  (sum, item) => sum + Number(item.amount || 0),
-  0,
-))
-
 const money = (value) => {
   const number = Number(value)
   if (!Number.isFinite(number)) return '—'
@@ -143,6 +111,13 @@ const inputDate = (date) => {
   const day = String(date.getDate()).padStart(2, '0')
   return `${year}-${month}-${day}`
 }
+
+const {
+  costProducts, isCostsLoading, isCostSaving, costForm, costFileInput, resetCostForm, loadCosts, editCost, saveCost, deleteCost, chooseCostFile, uploadCosts,
+} = useProfileCosts({ SellerInputsService, notify, inputDate })
+const {
+  expenses, isExpensesLoading, isExpenseSaving, expenseFilterTokenId, expensePeriodStart, expensePeriodEnd, editingExpenseId, expenseForm, totalExpenses, resetExpenseForm, loadExpenses, editExpense, saveExpense, deleteExpense,
+} = useProfileExpenses({ SellerInputsService, notify, inputDate, money, availableTokens })
 
 function tokenConnectionStatus(token) {
   if (token.connection_status) return token.connection_status
@@ -198,25 +173,6 @@ function syncProfileForm() {
   profileForm.full_name = user.value.full_name || ''
   profileForm.tax_percent = Number((Number(user.value.tax_rate ?? 0) * 100).toPrecision(15))
   profileForm.timezone = user.value.timezone || 'Europe/Moscow'
-}
-
-function resetCostForm() {
-  costForm.nm_id = ''
-  costForm.seller_sku = ''
-  costForm.product_name = ''
-  costForm.cost_price = ''
-  costForm.effective_from = inputDate(new Date())
-  costForm.comment = ''
-}
-
-function resetExpenseForm() {
-  editingExpenseId.value = null
-  expenseForm.token_id = availableTokens.value[0]?.id || ''
-  expenseForm.date = inputDate(new Date())
-  expenseForm.category = ''
-  expenseForm.amount = ''
-  expenseForm.nm_id = ''
-  expenseForm.description = ''
 }
 
 async function loadProfile() {
@@ -437,215 +393,6 @@ async function deleteToken(id) {
     notify.success('Подключение удалено')
   } catch (error) {
     notify.error(error.response?.data?.error?.message || 'Не удалось удалить подключение')
-  }
-}
-
-async function loadCosts() {
-  isCostsLoading.value = true
-  try {
-    const end = new Date()
-    const start = new Date(end)
-    start.setDate(start.getDate() - 89)
-    const response = await SellerInputsService.getCostProducts({
-      start_date: inputDate(start),
-      end_date: inputDate(end),
-      limit: 200,
-      offset: 0,
-    })
-    const result = response.data
-    if (result.status === 'error') throw new Error(result.error?.message || 'Не удалось загрузить товары')
-    costProducts.value = result.data?.items || []
-  } catch (error) {
-    notify.error(error.response?.data?.error?.message || error.message || 'Не удалось загрузить себестоимость')
-  } finally {
-    isCostsLoading.value = false
-  }
-}
-
-function editCost(item) {
-  costForm.nm_id = String(item.nm_id || '')
-  costForm.seller_sku = item.seller_sku || ''
-  costForm.product_name = item.product_name || ''
-  costForm.cost_price = item.cost_price || ''
-  costForm.effective_from = item.cost_effective_from || inputDate(new Date())
-  costForm.comment = ''
-  document.querySelector('.cost-form')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-}
-
-async function saveCost() {
-  const nmId = Number(costForm.nm_id)
-  const cost = Number(costForm.cost_price)
-  if (!Number.isInteger(nmId) || nmId <= 0) {
-    notify.error('Укажите корректный nmId Wildberries')
-    return
-  }
-  if (!Number.isFinite(cost) || cost < 0) {
-    notify.error('Себестоимость не может быть отрицательной')
-    return
-  }
-  if (!costForm.effective_from) {
-    notify.error('Укажите дату, с которой действует себестоимость')
-    return
-  }
-
-  isCostSaving.value = true
-  try {
-    const response = await SellerInputsService.saveCostPrices([{
-      nm_id: nmId,
-      seller_sku: costForm.seller_sku || null,
-      product_name: costForm.product_name || null,
-      cost_price: cost,
-      effective_from: costForm.effective_from,
-      comment: costForm.comment || null,
-      currency: 'RUB',
-    }])
-    if (response.data.status === 'error') {
-      notify.error(response.data.error?.message || 'Не удалось сохранить себестоимость')
-      return
-    }
-    notify.success('Себестоимость сохранена с указанной даты')
-    resetCostForm()
-    await loadCosts()
-  } catch (error) {
-    notify.error(error.response?.data?.error?.message || 'Не удалось сохранить себестоимость')
-  } finally {
-    isCostSaving.value = false
-  }
-}
-
-async function deleteCost(item) {
-  if (!confirm(`Удалить всю историю себестоимости для nmId ${item.nm_id}?`)) return
-  try {
-    const response = await SellerInputsService.deleteCostPrice(item.nm_id)
-    if (response.data.status === 'error') {
-      notify.error(response.data.error?.message || 'Не удалось удалить себестоимость')
-      return
-    }
-    notify.success('История себестоимости удалена')
-    await loadCosts()
-  } catch (error) {
-    notify.error(error.response?.data?.error?.message || 'Не удалось удалить себестоимость')
-  }
-}
-
-function chooseCostFile() {
-  costFileInput.value?.click()
-}
-
-async function uploadCosts(event) {
-  const file = event.target.files?.[0]
-  if (!file) return
-  isCostSaving.value = true
-  try {
-    const response = await SellerInputsService.uploadCostPrices(file)
-    if (response.data.status === 'error') {
-      notify.error(response.data.error?.message || 'Не удалось загрузить CSV')
-      return
-    }
-    notify.success(`Загружено строк: ${response.data.data?.uploaded_count || 0}`)
-    await loadCosts()
-  } catch (error) {
-    notify.error(error.response?.data?.error?.message || 'Не удалось загрузить CSV')
-  } finally {
-    isCostSaving.value = false
-    event.target.value = ''
-  }
-}
-
-async function loadExpenses() {
-  isExpensesLoading.value = true
-  try {
-    const params = {
-      start_date: expensePeriodStart.value,
-      end_date: expensePeriodEnd.value,
-    }
-    if (expenseFilterTokenId.value) params.token_id = expenseFilterTokenId.value
-
-    const response = await SellerInputsService.getExpenses(params)
-    const result = response.data
-    if (result.status === 'error') throw new Error(result.error?.message || 'Не удалось загрузить расходы')
-    expenses.value = result.data?.items || []
-  } catch (error) {
-    notify.error(error.response?.data?.error?.message || error.message || 'Не удалось загрузить расходы')
-  } finally {
-    isExpensesLoading.value = false
-  }
-}
-
-function editExpense(item) {
-  editingExpenseId.value = item.id
-  expenseForm.token_id = item.token_id
-  expenseForm.date = item.date
-  expenseForm.category = item.category
-  expenseForm.amount = item.amount
-  expenseForm.nm_id = item.nm_id || ''
-  expenseForm.description = item.description || ''
-  document.querySelector('.expense-form')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-}
-
-async function saveExpense() {
-  const amount = Number(expenseForm.amount)
-  if (!expenseForm.token_id) {
-    notify.error('Выберите кабинет Wildberries')
-    return
-  }
-  if (!expenseForm.date || !expenseForm.category.trim()) {
-    notify.error('Укажите дату и категорию расхода')
-    return
-  }
-  if (!Number.isFinite(amount) || amount <= 0) {
-    notify.error('Сумма расхода должна быть больше нуля')
-    return
-  }
-
-  const nmId = expenseForm.nm_id === '' ? null : Number(expenseForm.nm_id)
-  if (nmId !== null && (!Number.isInteger(nmId) || nmId <= 0)) {
-    notify.error('nmId должен быть положительным числом')
-    return
-  }
-
-  const payload = {
-    token_id: expenseForm.token_id,
-    date: expenseForm.date,
-    category: expenseForm.category.trim(),
-    amount,
-    currency: 'RUB',
-    nm_id: nmId,
-    description: expenseForm.description.trim() || null,
-  }
-
-  isExpenseSaving.value = true
-  try {
-    const response = editingExpenseId.value
-      ? await SellerInputsService.updateExpense(editingExpenseId.value, payload)
-      : await SellerInputsService.createExpense(payload)
-    if (response.data.status === 'error') {
-      notify.error(response.data.error?.message || 'Не удалось сохранить расход')
-      return
-    }
-    notify.success(editingExpenseId.value ? 'Расход обновлён' : 'Расход добавлен')
-    resetExpenseForm()
-    await loadExpenses()
-  } catch (error) {
-    notify.error(error.response?.data?.error?.message || 'Не удалось сохранить расход')
-  } finally {
-    isExpenseSaving.value = false
-  }
-}
-
-async function deleteExpense(item) {
-  if (!confirm(`Удалить расход «${item.category}» на ${money(item.amount)}?`)) return
-  try {
-    const response = await SellerInputsService.deleteExpense(item.id)
-    if (response.data.status === 'error') {
-      notify.error(response.data.error?.message || 'Не удалось удалить расход')
-      return
-    }
-    if (editingExpenseId.value === item.id) resetExpenseForm()
-    notify.success('Расход удалён')
-    await loadExpenses()
-  } catch (error) {
-    notify.error(error.response?.data?.error?.message || 'Не удалось удалить расход')
   }
 }
 
