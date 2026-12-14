@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from math import isfinite
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -91,7 +92,9 @@ def sanitize_operation_data(value: Any, *, _depth: int = 0) -> Any:
 
     if _depth >= _MAX_DEPTH:
         return "[ОБРЕЗАНО]"
-    if value is None or isinstance(value, (bool, int, float)):
+    if isinstance(value, float):
+        return value if isfinite(value) else None
+    if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, UUID):
         return str(value)

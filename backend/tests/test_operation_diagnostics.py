@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from core.access_control import Permission, has_permission
@@ -37,6 +38,18 @@ def test_operation_sanitizer_hides_secrets_but_preserves_identifiers():
     assert payload["token_id"] == "safe-id"
     assert payload["payment_id"] == "pay-id"
     assert payload["nested"]["order_id"] == "order-1"
+
+
+def test_operation_sanitizer_emits_valid_json_for_non_finite_metrics():
+    payload = sanitize_operation_data(
+        {"summary": {"nm_id": float("nan"), "profit": 12.75, "orders": 0},
+         "changes": [float("inf"), float("-inf"), 3.5], "profit_complete": True}
+    )
+    assert json.loads(json.dumps(payload, allow_nan=False)) == {
+        "summary": {"nm_id": None, "profit": 12.75, "orders": 0},
+        "changes": [None, None, 3.5],
+        "profit_complete": True,
+    }
 
 
 def test_diagnostics_permission_is_support_capability_not_client_capability():
