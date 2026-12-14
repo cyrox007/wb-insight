@@ -423,6 +423,136 @@ async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
             Database._engine = Database._engine_loop = Database._async_session_maker = None
 
 
+async def _check_parallel_showcase_reads(engine, foreign_token_id):
+    """Проверка 20 независимых сессий на уже импортированной тестовой базе."""
+    import asyncio
+    import re
+    from decimal import Decimal
+
+    from httpx import ASGITransport, AsyncClient
+    from sqlalchemy import text
+
+    from app import create_app
+    from core.database import Database
+    from services.demo_provisioning import load_ready_showcase
+
+    paths = (
+        "/dashboard/", "/dashboard/unity/", "/dashboard/prices/",
+        "/dashboard/stocks/", "/dashboard/finance/", "/dashboard/ads/",
+    )
+    async with AsyncSession(engine) as session:
+        installation = await load_ready_showcase(session)
+        assert installation is not None
+        token_id = str(installation.token_id)
+
+    async def snapshot():
+        # Сравниваем содержимое, а не только число строк; исходные данные не выводятся.
+        async with AsyncSession(engine) as session:
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            tables = (await session.execute(text(
+                "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename"
+            ))).scalars().all()
+            assert tables
+            quote = engine.dialect.identifier_preparer.quote
+            result = {}
+            for table in tables:
+                stmt = text(
+                    "SELECT count(*), md5(coalesce(string_agg(md5(to_jsonb(t)::text), "
+                    "'' ORDER BY md5(to_jsonb(t)::text)), '')) "
+                    f"FROM public.{quote(table)} AS t"
+                )
+                result[table] = tuple((await session.execute(stmt)).one())
+            return result
+
+    app = create_app()
+    methods = {"POST", "PUT", "PATCH", "DELETE"}
+    mutations = {
+        (method.upper(), path)
+        for path, operations in app.openapi()["paths"].items()
+        for method in operations if method.upper() in methods
+    }
+    mutations.update(
+        (method, route.path)
+        for route in app.routes if hasattr(route, "path")
+        for method in (getattr(route, "methods", None) or ()) if method in methods
+    )
+    assert ("POST", "/demo/start") in mutations
+    assert len(mutations) > 1
+
+    def read_payload(response):
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert "set-cookie" not in response.headers
+        payload = response.json()
+        assert payload["status"] == "success"
+        assert payload["meta"]["demo"] is True
+        assert payload["meta"]["read_only"] is True
+        assert (payload["meta"]["date_from"], payload["meta"]["date_to"]) == (
+            "2026-08-25", "2026-11-22",
+        )
+        payload["meta"].pop("timestamp", None)
+        payload["meta"].pop("request_id", None)
+        return payload
+
+    async def session_reads(index):
+        # Два loopback-адреса по 10 входов; штатный лимит 12 не отключается.
+        ip = "127.0.0.2" if index < 10 else "127.0.0.3"
+        transport = ASGITransport(app=app, client=(ip, 10000 + index))
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post("/demo/start")
+            payload = read_payload(response)
+            assert payload["expires_in"] == 1800
+            token = payload["access_token"]
+            headers = {"Authorization": f"Bearer {token}"}
+            results = {}
+            for path in paths:
+                results[path] = read_payload(await client.get(path, headers=headers))
+            denied = await client.get(
+                paths[index % len(paths)], headers=headers,
+                params={"token_id": str(foreign_token_id)},
+            )
+            assert denied.status_code == 403
+            if index == 0:
+                for method, template in sorted(mutations):
+                    path = re.sub(r"\{[^}]+\}", str(foreign_token_id), template)
+                    response = await client.request(method, path, headers=headers, json={})
+                    assert response.status_code == 403, (method, template)
+                    assert response.json()["error"]["code"] == "DEMO_READ_ONLY"
+            assert not client.cookies
+            return token, results
+
+    before = await snapshot()
+    try:
+        sessions = await asyncio.wait_for(
+            asyncio.gather(*(session_reads(index) for index in range(20))), timeout=90,
+        )
+        if len({token for token, _ in sessions}) != 20:
+            pytest.fail("Демонстрационные сеансы должны иметь разные токены")
+        baseline = sessions[0][1]
+        assert all(results == baseline for _, results in sessions)
+        overview = baseline["/dashboard/"]["stats"]
+        economy = baseline["/dashboard/unity/"]["data"]
+        prices = baseline["/dashboard/prices/"]["data"]
+        stocks = baseline["/dashboard/stocks/"]["data"]
+        finance = baseline["/dashboard/finance/"]["data"]
+        ads = baseline["/dashboard/ads/"]["data"]
+        assert Decimal(str(overview["revenue"]["value"])) == Decimal("12594717.90")
+        assert Decimal(str(overview["profit"]["value"])) == Decimal("3452289.08")
+        assert Decimal(str(economy["summary"]["profit"])) == Decimal("3452289.08")
+        assert len(economy["table"]) == len(prices["products"]) == len(stocks["items"]) == 8
+        assert all(row["token_id"] == token_id for row in prices["products"])
+        assert stocks["summary"]["stock_units"] == 910
+        assert len(finance["reports"]) == finance["summary"]["partial_reports"] == 13
+        assert Decimal(str(finance["summary"]["for_pay"])) == Decimal("10902769.52")
+        assert finance["summary"]["bank_payment"] is None
+        assert ads["spend_only"] and ads["funnel"]["ad_orders"] is None
+        assert Decimal(str(ads["conversions"]["expenses"])) == Decimal("213963.57")
+        assert len(ads["articles_table"]) == 8 and len(ads["dynamics_chart"]) == 90
+        assert await snapshot() == before
+    finally:
+        await Database.dispose()
+
+
 def _demo_broker_tasks(celery_app, tasks, inspect, tmp_path):
     """Run the same contracts through a real broker and independent test worker."""
     import subprocess
@@ -1108,6 +1238,22 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
         assert child.returncode == 0, stderr.decode()
         assert json.loads(stdout)["inserted_rows"] == no_rows
         assert json.loads(stdout)["financial_readback"] == "verified"
+
+        # Готовность включается только в одноразовой базе, после штатного seed.
+        async with AsyncSession(engine) as session, session.begin():
+            installation = await session.scalar(select(DemoInstallation).join(
+                User, User.id == DemoInstallation.user_id,
+            ).where(User.email == SHOWCASE_EMAIL))
+            assert installation.state == "installing"
+            installation.state = "ready"
+            installation_id = installation.id
+        try:
+            await _check_parallel_showcase_reads(engine, live_token_id)
+        finally:
+            async with AsyncSession(engine) as session, session.begin():
+                installation = await session.get(DemoInstallation, installation_id)
+                installation.state = "installing"
+
         async with AsyncSession(engine) as session, session.begin():
             installation = await session.scalar(select(DemoInstallation).join(User, User.id == DemoInstallation.user_id).where(User.email == SHOWCASE_EMAIL))
             assert installation.state == "installing"

@@ -117,6 +117,7 @@ jobs:
       - name: Exercise showcase isolation and price history on PostgreSQL
         env:
           WB_TEST_DEMO_POSTGRES: '1'
+          REDIS_URL: redis://127.0.0.1:56379/0
           PYTHONPATH: .
         run: pytest -q tests/test_demo_isolation_postgres.py tests/test_wb_prices.py
 
