@@ -91,7 +91,7 @@ jobs:
       - name: Install API dependencies
         run: pip install -r ../backend/requirements.txt
 
-      - name: Check four demo sections on FastAPI and test PostgreSQL
+      - name: Проверка шести разделов демо на FastAPI и тестовой PostgreSQL
         working-directory: .
         timeout-minutes: 3
         env:
