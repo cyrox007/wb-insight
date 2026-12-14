@@ -4,6 +4,7 @@ import CP_Mail from '@/API/ControlPanel/CP_Mail'
 import BaseButton from '@/components/UI/Buttons/BaseButton.vue'
 import Modal from '@/components/UI/Modal.vue'
 import MailComposer from '@/components/ControlPanel/MailComposer.vue'
+import { escapeHtml, useMailCampaignEditor } from '@/composables/useMailCampaignEditor.js'
 
 const activeTab = ref('campaigns')
 const meta = ref({ roles: [], tariffs: [], subscription_statuses: [], can_manage: false, gateway: null })
@@ -22,25 +23,11 @@ const loading = ref(false)
 const error = ref('')
 const actionMessage = ref('')
 const actionIsError = ref(false)
-const editing = ref(false)
-const editingId = ref('')
-const audiencePreview = ref(null)
 const testEmail = ref('')
 const scheduleAt = ref('')
 const confirmAction = ref(null)
 const gatewayBusy = ref(false)
 const gatewayTestEmail = ref('')
-
-const form = reactive({
-	name: '',
-	subject: '',
-	body_html: '',
-	verified_only: true,
-	active_mode: 'active',
-	roles: [],
-	tariff_codes: [],
-	subscription_statuses: [],
-})
 
 const gatewayForm = reactive({
 	provider: 'smtp',
@@ -120,103 +107,30 @@ const confirmTitle = computed(() => confirmAction.value === 'cancel' ? 'Оста
 const confirmText = computed(() => confirmAction.value === 'cancel'
 	? 'Все ещё неотправленные письма этой кампании будут отменены. Уже отправленные письма отозвать нельзя.'
 	: 'Кампания будет зафиксирована на текущую аудиторию и поставлена в очередь доставки.')
+const {
+	editing, editingId, audiencePreview, form, starterTemplates, resetEditor, newCampaign, applyTemplate, editCampaign, saveCampaign, previewAudienceForForm,
+} = useMailCampaignEditor({
+	CP_Mail, setMessage,
+	onSaved: async campaign => {
+		campaignOffset.value = 0
+		campaignStatus.value = ''
+		await loadCampaigns()
+		await openCampaign(campaign)
+	},
+})
+
 const selectedPreviewDocument = computed(() => {
 	const body = selected.value?.body_html || `<p>${escapeHtml(selected.value?.body || '')}</p>`
 	return mailPreviewDocument(body)
 })
 
-const starterTemplates = [
-	{
-		code: 'promo',
-		name: 'Промо',
-		subject: 'Специальное предложение для продавцов Wildberries',
-		html: '<h2>Есть идея, как улучшить ваш результат на Wildberries</h2><p>Мы подготовили новые возможности WB Insight, которые помогут быстрее увидеть точки роста и контролировать прибыль.</p><p><strong>Что можно сделать прямо сейчас:</strong></p><ul><li>проверить прибыль и выплаты;</li><li>найти товары с риском по остаткам;</li><li>оценить эффективность рекламы.</li></ul><p><a href="https://wb.jsinteractive.ru" data-mail-button="1">Открыть WB Insight</a></p>',
-	},
-	{
-		code: 'update',
-		name: 'Обновление продукта',
-		subject: 'Что нового в WB Insight',
-		html: '<h2>WB Insight стал удобнее</h2><p>Мы обновили сервис и добавили новые инструменты для ежедневной работы с кабинетом Wildberries.</p><h3>В этом обновлении</h3><ul><li>улучшенная аналитика;</li><li>новые состояния интерфейса;</li><li>более понятное управление данными.</li></ul><p><a href="https://wb.jsinteractive.ru" data-mail-button="1">Посмотреть обновление</a></p>',
-	},
-	{
-		code: 'service',
-		name: 'Сервисное сообщение',
-		subject: 'Важная информация от WB Insight',
-		html: '<h2>Важная информация</h2><p>Здравствуйте!</p><p>Сообщаем об изменении, которое может повлиять на работу вашего аккаунта WB Insight.</p><blockquote>Добавьте сюда главное сообщение, сроки и необходимые действия.</blockquote><p>Если у вас возникнут вопросы, ответьте на это письмо или обратитесь в поддержку.</p>',
-	},
-]
-
-function escapeHtml(value) {
-	return String(value || '')
-		.replaceAll('&', '&amp;')
-		.replaceAll('<', '&lt;')
-		.replaceAll('>', '&gt;')
-		.replaceAll('"', '&quot;')
-}
-
 function mailPreviewDocument(fragment) {
 	return `<!doctype html><html><body style="margin:0;padding:24px;background:#f5f6fb;font-family:Arial,sans-serif;color:#182033"><div style="max-width:640px;margin:auto;background:#fff;padding:32px;border-radius:16px;box-sizing:border-box">${fragment || '<p style="color:#94a3b8">Пустое письмо</p>'}</div></body></html>`
-}
-
-function segmentPayload() {
-	const segment = {
-		verified_only: form.verified_only,
-		roles: [...form.roles],
-		tariff_codes: [...form.tariff_codes],
-		subscription_statuses: [...form.subscription_statuses],
-	}
-	if (form.active_mode === 'active') segment.active = true
-	if (form.active_mode === 'inactive') segment.active = false
-	return segment
 }
 
 function setMessage(message, isError = false) {
 	actionMessage.value = message
 	actionIsError.value = isError
-}
-
-function resetEditor() {
-	editing.value = false
-	editingId.value = ''
-	audiencePreview.value = null
-	Object.assign(form, {
-		name: '',
-		subject: '',
-		body_html: '',
-		verified_only: true,
-		active_mode: 'active',
-		roles: [],
-		tariff_codes: [],
-		subscription_statuses: [],
-	})
-}
-
-function newCampaign() {
-	resetEditor()
-	editing.value = true
-}
-
-function applyTemplate(template) {
-	form.subject = template.subject
-	form.body_html = template.html
-}
-
-function editCampaign(campaign) {
-	editing.value = true
-	editingId.value = campaign.id
-	audiencePreview.value = null
-	const segment = campaign.segment || {}
-	Object.assign(form, {
-		name: campaign.name || '',
-		subject: campaign.subject || '',
-		body_html: campaign.body_html || (campaign.body ? `<p>${escapeHtml(campaign.body)}</p>` : ''),
-		verified_only: segment.verified_only !== false,
-		active_mode: segment.active === false ? 'inactive' : segment.active === true ? 'active' : 'all',
-		roles: [...(segment.roles || [])],
-		tariff_codes: [...(segment.tariff_codes || [])],
-		subscription_statuses: [...(segment.subscription_statuses || [])],
-	})
-	window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
 async function loadMeta() {
@@ -269,45 +183,6 @@ async function loadCampaigns() {
 		error.value = e.response?.data?.error?.message || e.message || 'Не удалось загрузить рассылки.'
 	} finally {
 		loading.value = false
-	}
-}
-
-async function saveCampaign() {
-	setMessage('')
-	try {
-		if (!form.name.trim() || !form.subject.trim() || !form.body_html.trim()) {
-			throw new Error('Заполните название кампании, тему и содержимое письма.')
-		}
-		const payload = {
-			name: form.name.trim(),
-			subject: form.subject.trim(),
-			body_html: form.body_html,
-			segment: segmentPayload(),
-		}
-		const { data } = editingId.value
-			? await CP_Mail.updateCampaign(editingId.value, payload)
-			: await CP_Mail.createCampaign(payload)
-		if (data?.status !== 'success' || !data?.campaign) throw new Error(data?.error?.message || 'Не удалось сохранить рассылку')
-		const campaign = data.campaign
-		resetEditor()
-		campaignOffset.value = 0
-		campaignStatus.value = ''
-		await loadCampaigns()
-		await openCampaign(campaign)
-		setMessage('Черновик сохранён.')
-	} catch (e) {
-		setMessage(e.response?.data?.error?.message || e.message || 'Не удалось сохранить рассылку.', true)
-	}
-}
-
-async function previewAudienceForForm() {
-	setMessage('')
-	try {
-		const { data } = await CP_Mail.previewAudience(segmentPayload())
-		if (data?.status !== 'success') throw new Error(data?.error?.message || 'Не удалось рассчитать аудиторию')
-		audiencePreview.value = data
-	} catch (e) {
-		setMessage(e.response?.data?.error?.message || e.message || 'Не удалось рассчитать аудиторию.', true)
 	}
 }
 

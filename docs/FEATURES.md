@@ -79,6 +79,10 @@ Sync является account-scoped и использует persistent jobs, re
 
 Control Panel (`/control-panel`) доступен административным ролям и включает управление пользователями и тарифами. Super-admin backend также имеет aggregated operations health.
 
+### Почтовый редактор панели управления
+
+В существующем почтовом модуле управление черновиком, шаблонами, параметрами аудитории и сохранением вынесено в `useMailCampaignEditor.js`. Визуальный редактор `MailComposer.vue`, клиент `CP_Mail`, проверка прав, журнал доставки, запуск и расписание кампаний, настройки транспорта сохранены. Страница после сохранения обновляет список и выбранную кампанию в прежнем порядке. Профильная проверка: из каталога `frontend` после `npm ci` выполнить `npm run test:mail`. Тесты используют подставной API, не отправляют письма и входят в существующий Frontend build.
+
 ## Operations
 
 Проект имеет liveness/readiness endpoints, operational monitoring, alerts baseline и encrypted PostgreSQL backup/restore scripts.

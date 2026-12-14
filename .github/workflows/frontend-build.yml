@@ -78,6 +78,9 @@ jobs:
       - name: Проверка операций профиля продавца
         run: npm run test:profile
 
+      - name: Проверка редактора черновиков рассылок
+        run: npm run test:mail
+
       - name: Build
         run: npm run build
 
