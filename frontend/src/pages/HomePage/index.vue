@@ -335,11 +335,11 @@ const faqs = [
               <form v-if="viewUsesSelectedPeriod" class="demo-period-filter" aria-label="Период демо"
                 @submit.prevent="applyDemoPeriod">
                 <label>Начало периода
-                  <input v-model="selectedFrom" type="date" required :disabled="periodBusy"
+                  <input v-model="selectedFrom" type="date" required :readonly="periodBusy"
                     :min="visibleFixturePeriod.date_from" :max="selectedTo || visibleFixturePeriod.date_to" />
                 </label>
                 <label>Конец периода
-                  <input v-model="selectedTo" type="date" required :disabled="periodBusy"
+                  <input v-model="selectedTo" type="date" required :readonly="periodBusy"
                     :min="selectedFrom || visibleFixturePeriod.date_from" :max="visibleFixturePeriod.date_to" />
                 </label>
                 <button type="submit" class="cta cta--secondary" :aria-disabled="periodBusy || !datesAreValid || !rangeChanged">
