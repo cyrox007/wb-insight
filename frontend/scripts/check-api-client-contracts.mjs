@@ -95,6 +95,8 @@ const cpTariffsSource = fs.readFileSync(cpTariffsPath, 'utf8')
 const paymentsSource = fs.readFileSync(paymentsPath, 'utf8')
 const registrationSource = fs.readFileSync(registrationPath, 'utf8')
 const sellerProfileSource = fs.readFileSync(sellerProfilePath, 'utf8')
+const profileSettingsSource = fs.readFileSync(path.join(root, 'composables/useProfileSettings.js'), 'utf8')
+const profileConnectionsSource = fs.readFileSync(path.join(root, 'composables/useProfileConnections.js'), 'utf8')
 const accountLifecycleSource = fs.readFileSync(accountLifecyclePath, 'utf8')
 const sellerOnboardingSource = fs.readFileSync(sellerOnboardingPath, 'utf8')
 const addTokenModalSource = fs.readFileSync(addTokenModalPath, 'utf8')
@@ -331,6 +333,7 @@ const sellerProfileIdentityChecks = [
   {
     ok:
       !sellerProfileSource.includes('payload.entity_type') &&
+      !profileSettingsSource.includes('payload.entity_type') &&
       !sellerProfileSource.includes('v-model="profileForm.entity_type"'),
     message: 'Self-service профиль не должен отправлять или редактировать тип продавца.',
   },
@@ -349,13 +352,15 @@ for (const check of sellerProfileIdentityChecks) {
 const emailChangeChecks = [
   {
     ok:
-      sellerProfileSource.includes('ProfileServices.requestEmailChange(email)') &&
+      sellerProfileSource.includes('useProfileSettings(') &&
+      profileSettingsSource.includes('ProfileServices.requestEmailChange(email)') &&
       sellerProfileSource.includes('user.pending_email'),
     message: 'Профиль должен использовать подтверждаемую смену email и показывать pending-адрес.',
   },
   {
     ok:
-      sellerProfileSource.includes('ProfileServices.cancelEmailChange()') &&
+      sellerProfileSource.includes('useProfileSettings(') &&
+      profileSettingsSource.includes('ProfileServices.cancelEmailChange()') &&
       sellerProfileSource.includes('Отменить смену'),
     message: 'Профиль должен позволять безопасно отменить ожидающую смену email.',
   },
@@ -441,7 +446,8 @@ const staffWbConnectionChecks = [
   },
   {
     ok:
-      sellerProfileSource.includes('ProfileServices.check_user_token(id)') &&
+      sellerProfileSource.includes('useProfileConnections(') &&
+      profileConnectionsSource.includes('ProfileServices.check_user_token(id)') &&
       sellerProfileSource.includes('Проверить статус') &&
       sellerProfileSource.includes('<AddTokenModal v-if="showAddTokenModal"'),
     message: 'Вкладка подключений должна позволять staff-пользователю добавить токен и повторно проверить его статус.',

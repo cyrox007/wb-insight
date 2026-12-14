@@ -26,7 +26,7 @@ const persistSelectedTokenId = (value) => {
     }
 }
 
-const connectionStatus = (token) => {
+export const connectionStatus = (token) => {
     if (token.connection_status) return token.connection_status
     if (token.is_revoked) return 'revoked'
     if (token.expires_at && new Date(token.expires_at) < new Date()) return 'expired'

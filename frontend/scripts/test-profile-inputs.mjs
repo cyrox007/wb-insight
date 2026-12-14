@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import { ref } from 'vue'
 import { useProfileCosts } from '../src/composables/useProfileCosts.js'
 import { useProfileExpenses } from '../src/composables/useProfileExpenses.js'
+import { useProfileSettings } from '../src/composables/useProfileSettings.js'
+import { useProfileConnections } from '../src/composables/useProfileConnections.js'
 
 const ok = (data = {}) => ({ data: { status: 'success', data } })
 const inputDate = () => '2026-11-22'
@@ -94,4 +96,144 @@ test('Ошибки API: формы сохраняются, индикаторы 
   assert.equal(b.expenseForm.amount, '20')
   assert.equal(b.isExpenseSaving.value, false)
   assert.equal(h.notices.filter(([kind]) => kind === 'error').length, 2)
+})
+
+function settingsHarness() {
+  const calls = []
+  const notices = []
+  const storage = new Map([['user', JSON.stringify({ id: 'user-1', roles: ['user'] })]])
+  const isStaff = ref(false)
+  const ProfileServices = {
+    updateProfile: async payload => {
+      calls.push(['profile', payload])
+      return { data: { status: 'success', user: { ...payload, id: 'user-1' } } }
+    },
+    requestEmailChange: async email => {
+      calls.push(['email', email])
+      return { data: { status: 'success', pending_email: email } }
+    },
+    cancelEmailChange: async () => {
+      calls.push(['cancel-email'])
+      return ok()
+    },
+  }
+  return {
+    calls, notices, ProfileServices, isStaff,
+    authStore: { login: user => calls.push(['login', user]) },
+    notify: {
+      error: message => notices.push(['error', message]),
+      success: message => notices.push(['success', message]),
+    },
+    getStorage: () => ({ getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) }),
+    confirmAction: () => true,
+    storage,
+  }
+}
+
+test('Персональные настройки: налог 0%, валидация и отсутствие налога у сотрудника', async () => {
+  const h = settingsHarness()
+  const a = useProfileSettings(h)
+  const b = useProfileSettings(h)
+  a.user.value = { full_name: 'Продавец', tax_rate: 0, timezone: 'UTC' }
+  a.syncProfileForm()
+  assert.equal(a.profileForm.tax_percent, 0)
+  assert.equal(b.profileForm.full_name, '')
+  a.profileForm.tax_percent = ''
+  await a.saveProfile()
+  assert.equal(h.calls.length, 0)
+  a.profileForm.tax_percent = 0
+  await a.saveProfile()
+  assert.deepEqual(h.calls[0], ['profile', { full_name: 'Продавец', timezone: 'UTC', tax_rate: 0 }])
+  assert.deepEqual(JSON.parse(h.storage.get('user')).roles, ['user'])
+  h.isStaff.value = true
+  a.profileForm.tax_percent = 101
+  await a.saveProfile()
+  assert.deepEqual(h.calls[2], ['profile', { full_name: 'Продавец', timezone: 'UTC' }])
+  assert.equal(a.isSavingProfile.value, false)
+})
+
+test('Email: подтверждение нового адреса, отмена и ошибка без потери действующего адреса', async () => {
+  const h = settingsHarness()
+  const a = useProfileSettings(h)
+  a.user.value = { email: 'old@example.invalid', pending_email: null }
+  a.openEmailChange()
+  a.emailChangeValue.value = 'не адрес'
+  await a.requestEmailChange()
+  assert.equal(h.calls.length, 0)
+  a.emailChangeValue.value = ' NEW@EXAMPLE.INVALID '
+  await a.requestEmailChange()
+  assert.deepEqual(h.calls[0], ['email', 'new@example.invalid'])
+  assert.equal(a.user.value.email, 'old@example.invalid')
+  assert.equal(a.user.value.pending_email, 'new@example.invalid')
+  assert.equal(a.showEmailChange.value, false)
+  h.ProfileServices.cancelEmailChange = async () => { throw new Error('Сбой') }
+  await a.cancelPendingEmailChange()
+  assert.equal(a.user.value.pending_email, 'new@example.invalid')
+  assert.equal(a.isEmailChangeCancelling.value, false)
+  h.ProfileServices.cancelEmailChange = async () => ok()
+  await a.cancelPendingEmailChange()
+  assert.equal(a.user.value.pending_email, null)
+  assert.equal(a.user.value.email, 'old@example.invalid')
+})
+
+function connectionsHarness() {
+  const calls = []
+  const notices = []
+  return {
+    calls, notices, user: ref({ id: 'user-1' }), tokens: ref([{ id: 'cabinet-1' }, { id: 'cabinet-2' }]),
+    notify: Object.fromEntries(['error', 'info', 'success'].map(kind =>
+      [kind, message => notices.push([kind, message])])),
+    ProfileServices: {
+      checkTokenPermission: async id => { calls.push(['permission', id]); return ok() },
+      check_user_token: async id => { calls.push(['check', id]); return ok({ valid: true }) },
+      delete_user_token: async id => { calls.push(['delete', id]); return ok() },
+    },
+    loadProfile: async () => calls.push(['profile']),
+    refreshDashboardAccounts: async options => calls.push(['refresh', options]),
+    onTokenDeleted: id => calls.push(['reset-expense', id]),
+    confirmAction: () => true,
+  }
+}
+
+test('Подключения: тарифный лимит, добавление и обновление списка кабинетов', async () => {
+  const h = connectionsHarness()
+  const a = useProfileConnections(h)
+  const b = useProfileConnections(h)
+  h.ProfileServices.checkTokenPermission = async () => {
+    throw { response: { status: 403, data: { error: { code: 'TOKEN_LIMIT_EXCEEDED', message: 'Лимит' } } } }
+  }
+  await a.openAddTokenModal()
+  assert.equal(a.showTariffModal.value, true)
+  assert.equal(a.showAddTokenModal.value, false)
+  assert.equal(b.showTariffModal.value, false)
+  assert.equal(a.addBtnLoading.value, false)
+  h.ProfileServices.checkTokenPermission = async id => { h.calls.push(['permission', id]); return ok() }
+  await a.openAddTokenModal()
+  assert.equal(a.showAddTokenModal.value, true)
+  await a.handleTokenAdded()
+  assert.deepEqual(h.calls, [['permission', 'user-1'], ['profile'], ['refresh', { force: true }]])
+  assert.equal(a.showAddTokenModal.value, false)
+})
+
+test('Подключения: параллельная проверка блокируется, удаление обновляет расходы и кэш', async () => {
+  const h = connectionsHarness()
+  const a = useProfileConnections(h)
+  let finish
+  h.ProfileServices.check_user_token = async id => {
+    h.calls.push(['check', id])
+    return new Promise(resolve => { finish = resolve })
+  }
+  const pending = a.checkToken('cabinet-1')
+  await a.checkToken('cabinet-2')
+  assert.deepEqual(h.calls, [['check', 'cabinet-1']])
+  finish(ok({ valid: false }))
+  await pending
+  assert.equal(a.checkingTokenId.value, '')
+  assert.equal(h.notices[0][0], 'info')
+  await a.deleteToken('cabinet-1')
+  assert.deepEqual(h.tokens.value, [{ id: 'cabinet-2' }])
+  assert.deepEqual(h.calls.slice(-3), [['delete', 'cabinet-1'], ['reset-expense', 'cabinet-1'], ['refresh', { force: true }]])
+  h.ProfileServices.delete_user_token = async () => ({ data: { status: 'error' } })
+  await a.deleteToken('cabinet-2')
+  assert.deepEqual(h.tokens.value, [{ id: 'cabinet-2' }])
 })

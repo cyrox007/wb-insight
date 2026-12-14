@@ -1,14 +1,16 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { isStaffUser, ROLE_LABELS } from '@/security/roles'
 import { notify } from '@/composables/notification'
-import { useDashboardAccount } from '@/composables/dashboardAccount.js'
+import { useDashboardAccount, connectionStatus as tokenConnectionStatus } from '@/composables/dashboardAccount.js'
 import ProfileServices from '@/API/Dashboard/ProfileServices'
 import SellerInputsService from '@/API/Dashboard/SellerInputsService'
 import { useProfileCosts } from '@/composables/useProfileCosts.js'
 import { useProfileExpenses } from '@/composables/useProfileExpenses.js'
+import { useProfileSettings } from '@/composables/useProfileSettings.js'
+import { useProfileConnections } from '@/composables/useProfileConnections.js'
 import SelectTariffModal from '@/components/CustomModals/ProfileModals/SelectTariffModal.vue'
 import AddTokenModal from '@/components/CustomModals/ProfileModals/AddTokenModal.vue'
 
@@ -23,25 +25,12 @@ const staffRoleLabels = computed(() =>
 )
 const activeTab = ref('profile')
 const isLoading = ref(true)
-const isSavingProfile = ref(false)
-const isEmailChangeSaving = ref(false)
-const isEmailChangeCancelling = ref(false)
-const showEmailChange = ref(false)
-const emailChangeValue = ref('')
-const addBtnLoading = ref(false)
-const checkingTokenId = ref('')
-const showAddTokenModal = ref(false)
-const showTariffModal = ref(false)
-
-const user = ref({})
 const subscription = ref(null)
 const tokens = ref([])
 
-const profileForm = reactive({
-  full_name: '',
-  tax_percent: 0,
-  timezone: 'Europe/Moscow',
-})
+const {
+  user, profileForm, isSavingProfile, isEmailChangeSaving, isEmailChangeCancelling, showEmailChange, emailChangeValue, syncProfileForm, saveProfile, openEmailChange, closeEmailChange, cancelPendingEmailChange, requestEmailChange,
+} = useProfileSettings({ ProfileServices, notify, authStore, isStaff })
 
 const sellerTabs = [
   { key: 'profile', label: 'Профиль и налог' },
@@ -119,14 +108,14 @@ const {
   expenses, isExpensesLoading, isExpenseSaving, expenseFilterTokenId, expensePeriodStart, expensePeriodEnd, editingExpenseId, expenseForm, totalExpenses, resetExpenseForm, loadExpenses, editExpense, saveExpense, deleteExpense,
 } = useProfileExpenses({ SellerInputsService, notify, inputDate, money, availableTokens })
 
-function tokenConnectionStatus(token) {
-  if (token.connection_status) return token.connection_status
-  if (token.is_revoked) return 'revoked'
-  if (token.expires_at && new Date(token.expires_at) < new Date()) return 'expired'
-  if (token.is_active === false || token.is_valid === false) return 'inactive'
-  if (token.dashboard_available === false) return 'outside_tariff'
-  return 'active'
-}
+const {
+  addBtnLoading, checkingTokenId, showAddTokenModal, showTariffModal, openAddTokenModal, handleTokenAdded, checkToken, deleteToken,
+} = useProfileConnections({
+  ProfileServices, notify, user, tokens, loadProfile, refreshDashboardAccounts,
+  onTokenDeleted: id => {
+    if (expenseForm.token_id === id) resetExpenseForm()
+  },
+})
 
 function isTokenExpired(token) {
   return ['revoked', 'expired', 'inactive'].includes(tokenConnectionStatus(token))
@@ -169,12 +158,6 @@ function tokenLabel(tokenId) {
   return token?.label || (tokenId ? `WB · ${String(tokenId).slice(0, 8)}` : '—')
 }
 
-function syncProfileForm() {
-  profileForm.full_name = user.value.full_name || ''
-  profileForm.tax_percent = Number((Number(user.value.tax_rate ?? 0) * 100).toPrecision(15))
-  profileForm.timezone = user.value.timezone || 'Europe/Moscow'
-}
-
 async function loadProfile() {
   isLoading.value = true
   try {
@@ -194,205 +177,6 @@ async function loadProfile() {
     notify.error(error.response?.data?.error?.message || error.message || 'Ошибка загрузки профиля')
   } finally {
     isLoading.value = false
-  }
-}
-
-async function saveProfile() {
-  const rawTaxPercent = String(profileForm.tax_percent ?? '').trim()
-  const taxPercent = rawTaxPercent === '' ? NaN : Number(rawTaxPercent)
-  if (!profileForm.full_name.trim()) {
-    notify.error(isStaff.value ? 'Укажите имя' : 'Укажите имя или название компании')
-    return
-  }
-  if (!isStaff.value && (!Number.isFinite(taxPercent) || taxPercent < 0 || taxPercent > 100)) {
-    notify.error('Налоговая ставка должна быть от 0 до 100%')
-    return
-  }
-
-  isSavingProfile.value = true
-  try {
-    const payload = {
-      full_name: profileForm.full_name.trim(),
-      timezone: profileForm.timezone,
-    }
-    if (!isStaff.value) {
-      payload.tax_rate = taxPercent / 100
-    }
-
-    const response = await ProfileServices.updateProfile(payload)
-    const result = response.data
-    if (result.status === 'error') {
-      notify.error(result.error?.message || 'Не удалось сохранить настройки')
-      return
-    }
-
-    user.value = result.user
-    const storedUser = JSON.parse(localStorage.getItem('user') || '{}')
-    const nextStoredUser = { ...storedUser, ...result.user }
-    localStorage.setItem('user', JSON.stringify(nextStoredUser))
-    authStore.login(nextStoredUser)
-    syncProfileForm()
-    notify.success('Настройки сохранены')
-  } catch (error) {
-    notify.error(error.response?.data?.error?.message || 'Не удалось сохранить настройки')
-  } finally {
-    isSavingProfile.value = false
-  }
-}
-
-function openEmailChange() {
-  emailChangeValue.value = user.value.pending_email || ''
-  showEmailChange.value = true
-}
-
-function closeEmailChange() {
-  showEmailChange.value = false
-  emailChangeValue.value = ''
-}
-
-async function cancelPendingEmailChange() {
-  if (!user.value.pending_email || isEmailChangeCancelling.value) return
-  if (!confirm('Отменить смену email? Отправленные ранее ссылки подтверждения перестанут действовать.')) return
-
-  isEmailChangeCancelling.value = true
-  try {
-    const response = await ProfileServices.cancelEmailChange()
-    const result = response.data || {}
-    if (result.status === 'error') {
-      notify.error(result.error?.message || 'Не удалось отменить смену email')
-      return
-    }
-
-    user.value = {
-      ...user.value,
-      pending_email: null,
-    }
-    closeEmailChange()
-    notify.success(result.message || 'Смена email отменена')
-  } catch (error) {
-    notify.error(
-      error.response?.data?.error?.message ||
-      'Не удалось отменить смену email'
-    )
-  } finally {
-    isEmailChangeCancelling.value = false
-  }
-}
-
-async function requestEmailChange() {
-  const email = emailChangeValue.value.trim().toLowerCase()
-  if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    notify.error('Укажите корректный email')
-    return
-  }
-
-  isEmailChangeSaving.value = true
-  try {
-    const response = await ProfileServices.requestEmailChange(email)
-    const result = response.data || {}
-    if (result.status === 'error') {
-      notify.error(result.error?.message || 'Не удалось запросить смену email')
-      return
-    }
-
-    user.value = {
-      ...user.value,
-      pending_email: result.pending_email || email,
-    }
-    notify.success(
-      result.message ||
-      'Письмо подтверждения поставлено в очередь. Текущий email действует до подтверждения нового адреса.'
-    )
-    closeEmailChange()
-  } catch (error) {
-    notify.error(
-      error.response?.data?.error?.message ||
-      'Не удалось запросить смену email'
-    )
-  } finally {
-    isEmailChangeSaving.value = false
-  }
-}
-
-async function openAddTokenModal() {
-  addBtnLoading.value = true
-  try {
-    const response = await ProfileServices.checkTokenPermission(user.value.id)
-    if (response.data.status === 'error') {
-      notify.error(response.data.error?.message || 'Достигнут лимит кабинетов')
-      return
-    }
-    showAddTokenModal.value = true
-  } catch (error) {
-    const status = error.response?.status
-    const code = error.response?.data?.error?.code
-    const message = error.response?.data?.error?.message || 'Не удалось проверить лимит кабинетов'
-
-    if (status === 403 && (code === 'TOKEN_LIMIT_EXCEEDED' || code === 'TARIFF_LIMIT_EXCEEDED')) {
-      notify.info(message)
-      showTariffModal.value = true
-      return
-    }
-
-    notify.error(message)
-  } finally {
-    addBtnLoading.value = false
-  }
-}
-
-async function handleTokenAdded() {
-  await Promise.all([
-    loadProfile(),
-    refreshDashboardAccounts({ force: true }),
-  ])
-  showAddTokenModal.value = false
-}
-
-async function checkToken(id) {
-  if (checkingTokenId.value) return
-
-  checkingTokenId.value = id
-  try {
-    const response = await ProfileServices.check_user_token(id)
-    const result = response.data || {}
-    if (result.status === 'error') {
-      notify.error(result.error?.message || 'Не удалось проверить подключение Wildberries')
-      return
-    }
-
-    if (result.data?.valid === false) {
-      notify.info(result.message || 'Подключение Wildberries требует замены')
-    } else {
-      notify.success(result.message || 'Подключение Wildberries активно')
-    }
-  } catch (error) {
-    notify.error(
-      error.response?.data?.error?.message ||
-      'Не удалось проверить подключение Wildberries'
-    )
-  } finally {
-    await Promise.all([
-      loadProfile(),
-      refreshDashboardAccounts({ force: true }),
-    ])
-    checkingTokenId.value = ''
-  }
-}
-
-async function deleteToken(id) {
-  if (!confirm('Удалить подключение Wildberries? Это действие нельзя отменить.')) return
-  try {
-    const response = await ProfileServices.delete_user_token(id)
-    if (response.data.status === 'error') {
-      notify.error(response.data.error?.message || 'Не удалось удалить подключение')
-      return
-    }
-    tokens.value = tokens.value.filter(token => token.id !== id)
-    if (expenseForm.token_id === id) resetExpenseForm()
-    await refreshDashboardAccounts({ force: true })
-    notify.success('Подключение удалено')
-  } catch (error) {
-    notify.error(error.response?.data?.error?.message || 'Не удалось удалить подключение')
   }
 }
 
