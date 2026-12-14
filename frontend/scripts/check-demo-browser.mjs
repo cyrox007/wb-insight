@@ -87,24 +87,32 @@ async function check(browser, origin, width, leaveLauncher = false) {
         if (!leaveLauncher) {
             const filter = panel.getByRole('form', { name: 'Период демо' })
             const apply = filter.getByRole('button')
-            await filter.getByLabel('Начало периода').fill('2026-09-01')
+            const from = filter.getByLabel('Начало периода')
+            const to = filter.getByLabel('Конец периода')
+            // Проверяем Enter из поля даты и отдельно с кнопки отправки.
+            const trigger = width === 390 ? from : apply
+            await from.fill('2026-09-01')
             await expect(apply).toBeEnabled()
             const periodRequested = page.waitForRequest(request =>
                 new URL(request.url()).searchParams.get('start_date') === '2026-09-01')
             try {
-                await apply.press('Enter')
+                await trigger.press('Enter')
                 const request = await periodRequested
                 assert.equal(request.method(), 'GET')
                 assert.equal(new URL(request.url()).searchParams.get('end_date'), '2026-11-22')
                 await expect(apply).toHaveText('Обновляем…')
-                await expect(apply).toBeFocused({ timeout: 1800 })
+                await expect(trigger).toBeFocused({ timeout: 1800 })
+                await expect(from).not.toBeEditable()
+                await expect(to).not.toBeEditable()
                 await page.keyboard.press('Enter')
             } finally {
                 releasePeriod()
             }
             await expect(panel.getByText('Период: 2026-09-01 — 2026-11-22.', { exact: false })).toBeVisible()
             await expect(apply).toBeDisabled()
-            await expect(apply).toBeFocused()
+            await expect(trigger).toBeFocused()
+            await expect(from).toBeEditable()
+            await expect(to).toBeEditable()
             await page.keyboard.press('Enter')
         }
         for (const [section, caption] of [
