@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { useMailCampaignEditor } from '../src/composables/useMailCampaignEditor.js'
 import { ref } from 'vue'
 import { useMailGateway } from '../src/composables/useMailGateway.js'
+import { useMailCampaignList } from '../src/composables/useMailCampaignList.js'
 
 const ok = data => ({ data: { status: 'success', ...data } })
 const initialForm = {
@@ -282,4 +283,133 @@ test('Диагностика шлюза: пустой адрес, индикат
 	await g.testGateway()
 	assert.deepEqual(h.notices.at(-1), ['Отказ', true])
 	assert.equal(g.gatewayBusy.value, false)
+})
+
+function listHarness() {
+	const calls = []
+	const notices = []
+	const audiencePreview = ref(null)
+	const scheduleAt = ref('')
+	const CP_Mail = {
+		getCampaigns: async params => {
+			calls.push(['campaigns', { ...params }])
+			return ok({ campaigns: [{ id: 'draft-1', name: 'Черновик' }], total: 45 })
+		},
+		getCampaign: async id => { calls.push(['detail', id]); return ok({ campaign: { id, name: 'Подробности' } }) },
+		getMessages: async (id, params) => {
+			calls.push(['messages', id, { ...params }])
+			return ok({ messages: [{ id: 'message-1' }], total: 120 })
+		},
+		previewCampaign: async id => {
+			calls.push(['preview-selected', id])
+			return ok({ deliverable_count: 7 })
+		},
+	}
+	const options = { CP_Mail, audiencePreview, scheduleAt, setMessage: (message, isError = false) => notices.push([message, isError]) }
+	return { list: useMailCampaignList(options), CP_Mail, calls, notices, audiencePreview, scheduleAt, options }
+}
+
+test('Список кампаний: загрузка, границы страниц, фильтр и независимое состояние', async () => {
+	const h = listHarness()
+	const l = h.list
+	const other = useMailCampaignList(h.options)
+	assert.equal(l.campaignPage.value, 1)
+	assert.equal(l.campaignPages.value, 1)
+	let finish
+	const getCampaigns = h.CP_Mail.getCampaigns
+	h.CP_Mail.getCampaigns = params => {
+		h.calls.push(['campaigns', { ...params }])
+		return new Promise(resolve => { finish = resolve })
+	}
+	const pending = l.loadCampaigns()
+	assert.equal(l.loading.value, true)
+	finish(ok({ campaigns: [{ id: 'draft-1' }], total: 45 }))
+	await pending
+	h.CP_Mail.getCampaigns = getCampaigns
+	assert.equal(l.loading.value, false)
+	assert.equal(l.campaignPages.value, 3)
+	assert.deepEqual(h.calls[0], ['campaigns', { limit: 20, offset: 0 }])
+	await l.campaignPageDelta(-1)
+	assert.equal(h.calls.length, 1)
+	await l.campaignPageDelta(1)
+	await l.campaignPageDelta(1)
+	await l.campaignPageDelta(1)
+	assert.equal(l.campaignPage.value, 3)
+	assert.deepEqual(h.calls.at(-1), ['campaigns', { limit: 20, offset: 40 }])
+	assert.equal(h.calls.length, 3)
+	l.campaignStatus.value = 'draft'
+	await l.applyCampaignFilter()
+	assert.deepEqual(h.calls.at(-1), ['campaigns', { limit: 20, offset: 0, status: 'draft' }])
+	assert.equal(other.campaigns.value.length, 0)
+	assert.equal(other.campaignOffset.value, 0)
+})
+
+test('Открытие кампании: сброс связанных полей, запрос подробностей и журнала', async () => {
+	const h = listHarness()
+	const l = h.list
+	await l.loadMessages()
+	await l.previewSelectedAudience()
+	assert.equal(h.calls.length, 0)
+	h.audiencePreview.value = { deliverable_count: 9 }
+	h.scheduleAt.value = '2026-12-20T10:00'
+	l.messages.value = [{ id: 'old' }]
+	l.messageOffset.value = 50
+	l.messageStatus.value = 'failed'
+	await l.openCampaign({ id: 'draft-1' })
+	assert.equal(h.audiencePreview.value, null)
+	assert.equal(h.scheduleAt.value, '')
+	assert.equal(l.messageStatus.value, '')
+	assert.equal(l.messageOffset.value, 0)
+	assert.deepEqual(l.selected.value, { id: 'draft-1', name: 'Подробности' })
+	assert.deepEqual(l.messages.value, [{ id: 'message-1' }])
+	assert.deepEqual(h.calls, [['detail', 'draft-1'], ['messages', 'draft-1', { limit: 50, offset: 0 }]])
+	await l.loadCampaigns()
+	assert.equal(l.selected.value.name, 'Черновик')
+	l.selected.value = { id: 'off-page' }
+	await l.loadCampaigns()
+	assert.equal(l.selected.value.id, 'off-page')
+})
+
+test('Журнал: пагинация, фильтр и общий предпросмотр аудитории', async () => {
+	const h = listHarness()
+	const l = h.list
+	await l.openCampaign({ id: 'draft-1' })
+	assert.equal(l.messagePages.value, 3)
+	await l.messagePageDelta(-1)
+	await l.messagePageDelta(1)
+	await l.messagePageDelta(1)
+	await l.messagePageDelta(1)
+	assert.equal(l.messagePage.value, 3)
+	assert.equal(h.calls.length, 4)
+	assert.deepEqual(h.calls.at(-1), ['messages', 'draft-1', { limit: 50, offset: 100 }])
+	l.messageStatus.value = 'failed'
+	await l.applyMessageFilter()
+	assert.deepEqual(h.calls.at(-1), ['messages', 'draft-1', { limit: 50, offset: 0, status: 'failed' }])
+	await l.previewSelectedAudience()
+	assert.deepEqual(h.calls.at(-1), ['preview-selected', 'draft-1'])
+	assert.equal(h.audiencePreview.value.deliverable_count, 7)
+})
+
+test('Ошибки списка и журнала: сохранение прежних данных и исходных сообщений', async () => {
+	const h = listHarness()
+	const l = h.list
+	await l.loadCampaigns()
+	h.CP_Mail.getCampaigns = async () => ({ data: { status: 'success', campaigns: null } })
+	await l.loadCampaigns()
+	assert.equal(l.error.value, 'Некорректный ответ API')
+	assert.equal(l.loading.value, false)
+	assert.equal(l.campaigns.value.length, 1)
+	await l.openCampaign({ id: 'draft-1' })
+	h.CP_Mail.getMessages = async () => { throw { response: { data: { error: { message: 'Отказ журнала' } } } } }
+	await l.loadMessages()
+	assert.deepEqual(h.notices.at(-1), ['Отказ журнала', true])
+	assert.equal(l.messages.value.length, 1)
+	h.CP_Mail.previewCampaign = async () => { throw new Error('Сбой') }
+	await l.previewSelectedAudience()
+	assert.deepEqual(h.notices.at(-1), ['Не удалось рассчитать аудиторию.', true])
+	h.CP_Mail.getCampaign = async () => { throw new Error('Сбой') }
+	await l.openCampaign({ id: 'draft-2' })
+	assert.equal(l.selected.value.id, 'draft-2')
+	assert.deepEqual(l.messages.value, [])
+	assert.deepEqual(h.notices.at(-1), ['Не удалось открыть рассылку.', true])
 })
