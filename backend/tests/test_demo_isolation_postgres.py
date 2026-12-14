@@ -576,6 +576,7 @@ async def _check_policy_periods(session, installation, fixture, monkeypatch):
     from pathlib import Path
     from zoneinfo import ZoneInfo
 
+    from services.dashboard.account_scope import DashboardAccountScope
     from services.dashboard.financial_semantics import calculate_financial_metrics_scoped
     from services.dashboard.inventory_replenishment import get_inventory_replenishment
     from services.dashboard.price_monitoring import get_price_monitoring
