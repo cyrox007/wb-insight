@@ -567,6 +567,119 @@ async def _check_parallel_showcase_reads(engine, foreign_token_id, monkeypatch):
             await redis.aclose()
 
 
+async def _check_policy_periods(session, installation, fixture, monkeypatch):
+    """Независимые эталоны из JSON, фактические значения из штатных сервисов БД."""
+    import json
+    from copy import deepcopy
+    from datetime import date, datetime, time, timedelta
+    from decimal import Decimal
+    from pathlib import Path
+    from zoneinfo import ZoneInfo
+
+    from services.dashboard.financial_semantics import calculate_financial_metrics_scoped
+    from services.dashboard.inventory_replenishment import get_inventory_replenishment
+    from services.dashboard.price_monitoring import get_price_monitoring
+    from services.dashboard.semantic_metrics import get_order_totals
+
+    root = Path(__file__).resolve().parents[2]
+    with monkeypatch.context() as imports:
+        imports.syspath_prepend(str(root / "ops"))
+        from data_accuracy_acceptance import evaluate
+
+    policy = json.loads((root / "ops/acceptance/wb_v1_metric_policy.json").read_text())
+    assert len(policy["metrics"]) == 21
+    assert policy["policy_version"] == "1.0"
+    end = date(2026, 11, 22)
+    scope = DashboardAccountScope((installation.token_id,), installation.token_id, synthetic_demo=True)
+    sku = min(row["demo_nm_id"] for row in fixture["products"])
+    snapshot = max((row for row in fixture["price_snapshots"]
+                    if row["demo_nm_id"] == sku and row["changed_at"] <= end.isoformat()),
+                   key=lambda row: row["changed_at"])
+    price = (Decimal(snapshot["price"]) * (100 - Decimal(snapshot["discount_percent"])) / 100).quantize(Decimal("0.01"))
+    stock = sum(row["stock_end"] for row in fixture["stock_snapshots"] if row["date"] == end.isoformat())
+    rate = Decimal(fixture["demo_seller"]["tax_rate"])
+    inventory = await get_inventory_replenishment(
+        session, user_id=installation.user_id, scope=scope, today=end + timedelta(days=1),
+    )
+    tz = ZoneInfo("Europe/Moscow")
+    prices = await get_price_monitoring(
+        session, user_id=installation.user_id, scope=scope,
+        now=datetime.combine(end, time.max, tz),
+        history_start=datetime.combine(date(2026, 8, 25), time.min, tz),
+    )
+    observed_price = next(row["discounted_price"]["min"] for row in prices["products"] if row["nm_id"] == sku)
+    periods = []
+    # Общая дата окончания нужна для честного сравнения текущих остатков и цены;
+    # периоды включают разные версии себестоимости и границы московских суток.
+    for start in (date(2026, 8, 25), date(2026, 9, 1), date(2026, 10, 8)):
+        rows = [row for row in fixture["daily_product_metrics"]
+                if start.isoformat() <= row["date"] <= end.isoformat()]
+
+        def total(key):
+            return sum((Decimal(row[key]) for row in rows), Decimal(0))
+
+        revenue = total("net_sales_with_spp")
+        without_spp = total("net_sales_without_spp")
+        refunds = sum(
+            ((Decimal(row["net_sales_with_spp"]) * row["returned_units"] / row["sold_units_net"]).quantize(Decimal("0.01"))
+             for row in rows if row["sold_units_net"]), Decimal(0),
+        )
+        expenses = sum((Decimal(row["amount"]) for row in fixture["seller_expenses"]
+                        if start.isoformat() <= row["date"] <= end.isoformat()), Decimal(0))
+        tax = revenue * rate
+        costs = total("cogs") + total("wb_commission") + total("logistics") + total("storage") + total("advertising_spend") + expenses + tax
+        profit = without_spp - costs
+        shipped = total("shipped_units")
+        expected = {
+            "ordered_amount": total("ordered_amount"), "ordered_units": total("ordered_units"),
+            "sales_amount": revenue + refunds, "sales_units": shipped, "returns_amount": refunds,
+            "revenue": revenue, "wb_commission": total("wb_commission"), "logistics": total("logistics"),
+            "paid_storage": total("storage"), "advertising_spend": total("advertising_spend"),
+            "cogs": total("cogs"), "seller_expenses": expenses, "taxes": tax, "profit": profit,
+            "to_pay": total("payout"), "stock_units": stock, "current_price": price,
+            "buyout_rate": Decimal(100), "marginality": profit / without_spp * 100,
+            "profitability": profit / costs * 100, "drr": total("advertising_spend") / revenue * 100,
+        }
+        # В синтетическом наборе каждая продажа имеет одну доставку, а выкуп
+        # финансового отчёта — не когортная конверсия заказов.
+        orders = await get_order_totals(session, installation.user_id, start, end, scope)
+        financial = await calculate_financial_metrics_scoped(
+            session, installation.user_id, start, end, scope,
+        )
+        assert financial.profit_complete
+        aggregate = financial.metrics.iloc[0]
+        actual = {
+            "ordered_amount": orders.amount, "ordered_units": orders.count,
+            "sales_amount": Decimal(str(aggregate["sales_with_spp"])) + Decimal(str(aggregate["returns_amount"])),
+            "sales_units": aggregate["sales_quantity"], "returns_amount": aggregate["returns_amount"],
+            "revenue": aggregate["sales_with_spp"], "wb_commission": aggregate["ppvz_sales_commission"],
+            "logistics": aggregate["delivery_rub"], "paid_storage": aggregate["storage_fee"],
+            "advertising_spend": aggregate["advertising_cost"], "cogs": aggregate["product_cost"],
+            "seller_expenses": aggregate["other_expenses"], "taxes": aggregate["tax"],
+            "profit": aggregate["profit"], "to_pay": aggregate["ppvz_for_pay"],
+            "stock_units": inventory["summary"]["stock_units"], "current_price": observed_price,
+            "buyout_rate": aggregate["buyout_percent"], "marginality": aggregate["margin"],
+            "profitability": aggregate["roi"], "drr": aggregate["drr"],
+        }
+        assert expected.keys() == actual.keys() == policy["metrics"].keys()
+        periods.append({
+            "label": start.isoformat(), "start_date": start.isoformat(), "end_date": end.isoformat(),
+            "metrics": [{"metric": key, "source": "Синтетический набор и штатный сервис",
+                         "expected": str(value), "actual": str(actual[key])}
+                        for key, value in expected.items()],
+        })
+    data = {"dataset_id": "synthetic-policy-v1", "seller_alias": "DEMO", "periods": periods}
+    report = evaluate(data, policy)
+    assert report["required_observation_count"] == 63
+    assert report["counts"] == {"pass": 63, "fail": 0, "missing": 0, "skipped": 0}, report["results"]
+    missing = deepcopy(data)
+    missing["periods"][0]["metrics"].pop()
+    assert evaluate(missing, policy)["counts"]["missing"] == 1
+    wrong = deepcopy(data)
+    wrong["periods"][0]["metrics"][0]["actual"] = str(Decimal(wrong["periods"][0]["metrics"][0]["expected"]) + 1)
+    assert evaluate(wrong, policy)["counts"]["fail"] == 1
+
+
 def _demo_broker_tasks(celery_app, tasks, inspect, tmp_path):
     """Run the same contracts through a real broker and independent test worker."""
     import subprocess
@@ -1274,6 +1387,7 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
             assert installation.state == "installing"
             assert (await session.get(User, installation.user_id)).tax_rate == 0.06
             assert (await session.get(User, live_user_id)).tax_rate == 0.17
+            await _check_policy_periods(session, installation, fixture, monkeypatch)
             actual_history = (await session.execute(select(
                 DemoStockDaily.snapshot_date, DemoStockDaily.nm_id, DemoStockDaily.stock_end,
             ).where(DemoStockDaily.installation_id == installation.id))).all()
