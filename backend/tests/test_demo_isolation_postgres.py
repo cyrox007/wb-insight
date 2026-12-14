@@ -423,7 +423,7 @@ async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
             Database._engine = Database._engine_loop = Database._async_session_maker = None
 
 
-async def _check_parallel_showcase_reads(engine, foreign_token_id):
+async def _check_parallel_showcase_reads(engine, foreign_token_id, monkeypatch):
     """Проверка 20 независимых сессий на уже импортированной тестовой базе."""
     import asyncio
     import re
@@ -434,6 +434,7 @@ async def _check_parallel_showcase_reads(engine, foreign_token_id):
 
     from app import create_app
     from core.database import Database
+    from services import auth_rate_limit_service
     from services.demo_provisioning import load_ready_showcase
 
     paths = (
@@ -522,10 +523,20 @@ async def _check_parallel_showcase_reads(engine, foreign_token_id):
             return token, results
 
     before = await snapshot()
+    # pytest-asyncio создаёт отдельный цикл для каждого теста. Не используем
+    # глобальную фабрику сессий или Redis-клиент, оставшиеся от другого цикла.
+    monkeypatch.setattr(Database, "_engine", None)
+    monkeypatch.setattr(Database, "_engine_loop", None)
+    monkeypatch.setattr(Database, "_async_session_maker", None)
+    monkeypatch.setattr(auth_rate_limit_service, "_redis", None)
+    redis = auth_rate_limit_service._get_redis()
     try:
-        sessions = await asyncio.wait_for(
-            asyncio.gather(*(session_reads(index) for index in range(20))), timeout=90,
-        )
+        await redis.ping()
+        # TaskGroup дожидается отмены всех запросов перед закрытием пула.
+        async with asyncio.timeout(90):
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(session_reads(index)) for index in range(20)]
+        sessions = [task.result() for task in tasks]
         if len({token for token, _ in sessions}) != 20:
             pytest.fail("Демонстрационные сеансы должны иметь разные токены")
         baseline = sessions[0][1]
@@ -550,7 +561,10 @@ async def _check_parallel_showcase_reads(engine, foreign_token_id):
         assert len(ads["articles_table"]) == 8 and len(ads["dynamics_chart"]) == 90
         assert await snapshot() == before
     finally:
-        await Database.dispose()
+        try:
+            await Database.dispose()
+        finally:
+            await redis.aclose()
 
 
 def _demo_broker_tasks(celery_app, tasks, inspect, tmp_path):
@@ -1248,7 +1262,8 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
             installation.state = "ready"
             installation_id = installation.id
         try:
-            await _check_parallel_showcase_reads(engine, live_token_id)
+            with monkeypatch.context() as isolated:
+                await _check_parallel_showcase_reads(engine, live_token_id, isolated)
         finally:
             async with AsyncSession(engine) as session, session.begin():
                 installation = await session.get(DemoInstallation, installation_id)
