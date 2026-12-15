@@ -273,3 +273,130 @@ async def test_concurrent_catalog_edit_persists_one_version():
             assert [(r.version, r.snapshot["title"]) for r in history] == [(1, ""), (2, "Первая запись")]
     finally:
         await engine.dispose()
+
+
+async def test_catalog_http_writes_only_own_drafts_with_current_entitlement(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from httpx import ASGITransport, AsyncClient
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app import create_app
+    from core.database import Database
+    from models.subscription_model import Subscription, SubscriptionStatus
+    from models.tariffs_model import TariffLimit, TariffPlan
+    from utils.jwt import create_access_token, create_demo_token
+
+    url = make_url(config.database_url(async_mode=True))
+    assert url.host == "127.0.0.1" and url.database.endswith("_test"), "Нужна одноразовая БД"
+    engine = create_async_engine(url)
+    sessions = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
+    monkeypatch.setattr(Database, "_async_session_maker", sessions)
+    monkeypatch.setattr(config, "CATALOG_DRAFT_WRITE_ENABLED", False)
+    now = datetime.now(timezone.utc)
+    ids = {key: uuid4() for key in ("owner", "other", "none", "expired", "demo", "future")}
+    tariff_id, no_grant_id = uuid4(), uuid4()
+    endpoint = "/catalog/products"
+
+    def headers(role, version=1):
+        token = create_access_token({"sub": str(ids[role]), "sv": version})
+        return {"Authorization": f"Bearer {token}"}
+
+    try:
+        async with sessions() as db, db.begin():
+            for key, user_id in ids.items():
+                db.add(User(
+                    id=user_id, email=f"{user_id}@example.invalid", phone=str(user_id.int)[-11:],
+                    full_name="Тестовый продавец", entity_type="individual", hashed_password="fixture",
+                    account_kind="showcase_demo" if key == "demo" else "seller",
+                ))
+            for plan_id in (tariff_id, no_grant_id):
+                db.add(TariffPlan(
+                    id=plan_id, code=f"test-{plan_id}", name="Тестовый тариф",
+                    description="Синтетический тариф", is_public=False,
+                ))
+            await db.flush()
+            db.add(TariffLimit(tariff_id=tariff_id, limit_type="catalog_write", limit_value=1))
+            for key in ("owner", "other", "none", "expired", "future"):
+                db.add(Subscription(
+                    user_id=ids[key], tariff_id=no_grant_id if key == "none" else tariff_id,
+                    status=SubscriptionStatus.ACTIVE,
+                    current_period_start=now + timedelta(days=1 if key == "future" else -2),
+                    current_period_end=now + timedelta(days=-1 if key == "expired" else 2),
+                ))
+
+        async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+            def create(data=None, role="owner"):
+                return client.post(endpoint, json={"kind": "simple"} if data is None else data, headers=headers(role))
+
+            assert (await create()).status_code == 404
+            monkeypatch.setattr(config, "CATALOG_DRAFT_WRITE_ENABLED", True)
+            assert (await client.post(endpoint, json={"kind": "simple"})).status_code == 401
+            demo_token = create_demo_token(ids["demo"])
+            denied_demo = await client.post(endpoint, json={"kind": "simple"}, headers={"Authorization": f"Bearer {demo_token}"})
+            assert denied_demo.status_code in {401, 403}
+            for role in ("none", "expired", "future"):
+                assert (await create(role=role)).status_code == 403
+            for forbidden in ("user_id", "status", "version", "marketplace_account_id"):
+                assert (await create({"kind": "simple", forbidden: str(ids["other"])})).status_code == 422
+            assert (await create({"kind": "invalid"})).status_code == 422
+
+            created = []
+            for kind in ("simple", "variable", "fixed_bundle", "variable_bundle"):
+                response = await create({"kind": kind, "title": "  Новый товар  ", "brand": "Марка"})
+                assert response.status_code == 201, response.text
+                created.append(response.json())
+                assert response.json() == {
+                    "id": response.json()["id"], "version": 1, "status": "draft", "kind": kind,
+                    "title": "Новый товар", "description": None, "brand": "Марка", "manufacturer": None,
+                }
+            pid = created[0]["id"]
+            update_url = f"{endpoint}/{pid}"
+            for victim in (pid, str(uuid4())):
+                hidden = await client.patch(f"{endpoint}/{victim}", json={"expected_version": 1}, headers=headers("other"))
+                assert hidden.status_code == 404
+                assert hidden.json()["error"]["code"] == "PRODUCT_NOT_FOUND"
+                assert hidden.json()["error"]["details"] == {}
+            for payload in (
+                {"expected_version": True}, {"expected_version": "1"}, {"expected_version": 0},
+                {"expected_version": 1, "kind": "variable"}, {"expected_version": 1, "title": None},
+            ):
+                assert (await client.patch(update_url, json=payload, headers=headers("owner"))).status_code == 422
+
+            amended = await client.patch(update_url, json={"expected_version": 1, "brand": None}, headers=headers("owner"))
+            assert amended.status_code == 200 and amended.json()["version"] == 2 and amended.json()["brand"] is None
+            assert amended.json()["title"] == "Новый товар"
+            duplicate = await client.patch(update_url, json={"expected_version": 2, "brand": None}, headers=headers("owner"))
+            assert duplicate.status_code == 200 and duplicate.json() == amended.json()
+            stale = await client.patch(update_url, json={"expected_version": 1, "title": "Старая вкладка"}, headers=headers("owner"))
+            assert stale.status_code == 409
+            assert stale.json()["error"]["code"] == "VERSION_CONFLICT"
+            assert stale.json()["error"]["details"] == {"current_version": 2}
+
+            async with sessions() as db, db.begin():
+                grant = await db.get(TariffLimit, (tariff_id, "catalog_write"))
+                grant.limit_value = 0
+            denied = await client.patch(update_url, json={"expected_version": 2, "title": "Без права"}, headers=headers("owner"))
+            assert denied.status_code == 403
+            async with sessions() as db, db.begin():
+                grant = await db.get(TariffLimit, (tariff_id, "catalog_write"))
+                grant.limit_value = 1
+                tariff = await db.get(TariffPlan, tariff_id)
+                tariff.is_active = False
+            assert (await create()).status_code == 403
+            assert (await client.post(endpoint, json={"kind": "simple"}, headers=headers("owner", 2))).status_code == 401
+
+        async with sessions() as db:
+            rows = (await db.scalars(select(CatalogProduct).where(CatalogProduct.user_id.in_(ids.values())))).all()
+            assert len(rows) == 4 and all(row.status == "draft" for row in rows)
+            selected = next(row for row in rows if str(row.id) == pid)
+            assert selected.version == 2 and selected.title == "Новый товар" and selected.brand is None
+            revisions = (await db.scalars(select(CatalogProductRevision).where(
+                CatalogProductRevision.user_id.in_(ids.values())
+            ))).all()
+            assert len(revisions) == 5
+            assert all(rev.user_id == ids["owner"] and rev.actor_id == rev.user_id for rev in revisions)
+            assert len({rev.request_id for rev in revisions}) == 5
+            assert await db.scalar(select(func.count(CatalogOffer.id)).where(CatalogOffer.user_id.in_(ids.values()))) == 0
+    finally:
+        await engine.dispose()

@@ -1,0 +1,97 @@
+"""Локальный каталог: запись черновика не запускает публикацию."""
+
+from datetime import datetime, timezone
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import JSONResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from core.dependencies import get_db_session
+from core.middleware import auth_middle
+from models.subscription_model import SubscriptionStatus
+from schemas.catalog import CatalogDraftCreate, CatalogDraftPatch, CatalogDraftResult
+from services.catalog_draft_service import CatalogDraftError, create_catalog_draft, update_catalog_draft
+from services.subscription_service import get_active_subscription
+from services.tariff_service import get_limit, get_tariff_by_id, is_system_tariff
+from settings import config
+from utils.responce_helps import response_error
+
+
+router = APIRouter(prefix="/catalog/products", tags=["Catalog"])
+_STATUS_BY_CODE = {
+    "CATALOG_FORBIDDEN": status.HTTP_403_FORBIDDEN,
+    "PRODUCT_NOT_FOUND": status.HTTP_404_NOT_FOUND,
+    "VERSION_CONFLICT": status.HTTP_409_CONFLICT,
+    "PRODUCT_NOT_DRAFT": status.HTTP_409_CONFLICT,
+}
+
+
+async def _catalog_actor(
+    request: Request,
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+) -> UUID:
+    if not config.CATALOG_DRAFT_WRITE_ENABLED:
+        raise HTTPException(status_code=404, detail="Маршрут недоступен")
+    await auth_middle(request)
+    identity = request.state.user
+    if identity.get("type") != "access":
+        raise HTTPException(status_code=403, detail="Изменять каталог может только продавец")
+    try:
+        user_id = UUID(str(identity.get("sub")))
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=401, detail="Недействительная сессия") from None
+    subscription = await get_active_subscription(session, user_id)
+    if (
+        subscription is not None
+        and subscription.status == SubscriptionStatus.ACTIVE
+        and subscription.current_period_start <= datetime.now(timezone.utc)
+    ):
+        tariff = await get_tariff_by_id(session, subscription.tariff_id)
+        if tariff is not None and tariff.is_active and not is_system_tariff(tariff):
+            allowed = await get_limit(session, tariff.id, "catalog_write")
+            if allowed is not None and allowed.limit_value > 0:
+                return user_id
+    raise HTTPException(
+        status_code=403,
+        detail={"code": "CATALOG_FORBIDDEN", "message": "Тариф не разрешает изменение каталога"},
+    )
+
+
+def _draft_error(exc: CatalogDraftError) -> JSONResponse:
+    details = {} if exc.current_version is None else {"current_version": exc.current_version}
+    return JSONResponse(
+        status_code=_STATUS_BY_CODE.get(exc.code, status.HTTP_422_UNPROCESSABLE_CONTENT),
+        content=response_error(code=exc.code, message=str(exc), details=details),
+    )
+
+
+@router.post("", response_model=CatalogDraftResult, status_code=201)
+async def create_product(
+    payload: CatalogDraftCreate,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        return await create_catalog_draft(
+            session, owner_id=owner_id, request_id=uuid4(), fields=payload.model_dump(exclude_unset=True),
+        )
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@router.patch("/{product_id}", response_model=CatalogDraftResult)
+async def update_product(
+    product_id: UUID,
+    payload: CatalogDraftPatch,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        return await update_catalog_draft(
+            session, owner_id=owner_id, product_id=product_id, request_id=uuid4(),
+            expected_version=payload.expected_version,
+            fields=payload.model_dump(exclude_unset=True, exclude={"expected_version"}),
+        )
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
