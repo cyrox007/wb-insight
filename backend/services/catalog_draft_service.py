@@ -46,14 +46,50 @@ def _normalize(fields: dict, *, allow_kind: bool) -> dict:
     return result
 
 
-async def _require_active_seller(session: AsyncSession, owner_id: UUID) -> None:
-    owner = await session.scalar(
-        select(User.id).where(
-            User.id == owner_id, User.account_kind == "seller", User.is_active.is_(True),
-        ).with_for_update(read=True)
-    )
+async def _require_active_seller(session: AsyncSession, owner_id: UUID, *, lock: bool = True) -> None:
+    stmt = select(User.id).where(User.id == owner_id, User.account_kind == "seller", User.is_active.is_(True))
+    owner = await session.scalar(stmt.with_for_update(read=True) if lock else stmt)
     if owner is None:
-        raise CatalogDraftError("CATALOG_FORBIDDEN", "Изменять каталог может только активный продавец")
+        raise CatalogDraftError("CATALOG_FORBIDDEN", "Каталог доступен только активному продавцу")
+
+
+def _own_drafts(owner_id: UUID):
+    return select(CatalogProduct).where(
+        CatalogProduct.user_id == owner_id,
+        CatalogProduct.status == "draft",
+        CatalogProduct.deleted_at.is_(None),
+    )
+
+
+async def read_catalog_draft(session: AsyncSession, *, owner_id: UUID, product_id: UUID) -> CatalogProduct:
+    await _require_active_seller(session, owner_id, lock=False)
+    product = await session.scalar(_own_drafts(owner_id).where(CatalogProduct.id == product_id))
+    if product is None:
+        raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
+    return product
+
+
+async def list_catalog_drafts(
+    session: AsyncSession, *, owner_id: UUID, limit: int, offset: int,
+    kind: str | None = None, q: str | None = None,
+) -> tuple[list[CatalogProduct], bool]:
+    if not 1 <= limit <= 100 or not 0 <= offset <= 10_000:
+        raise CatalogDraftError("INVALID_PAGE", "Некорректные границы страницы")
+    await _require_active_seller(session, owner_id, lock=False)
+    stmt = _own_drafts(owner_id)
+    if kind is not None:
+        stmt = stmt.where(CatalogProduct.kind == kind)
+    if q is not None:
+        q = q.strip()
+        if len(q) > 100 or "\0" in q or any(0xD800 <= ord(c) <= 0xDFFF for c in q):
+            raise CatalogDraftError("INVALID_QUERY", "Некорректное название для поиска")
+        if q:
+            stmt = stmt.where(CatalogProduct.title.icontains(q, autoescape=True))
+    rows = (await session.scalars(
+        stmt.order_by(CatalogProduct.created_at.desc(), CatalogProduct.id.desc())
+        .offset(offset).limit(limit + 1)
+    )).all()
+    return list(rows[:limit]), len(rows) > limit
 
 
 async def _append_revision(

@@ -2,7 +2,7 @@
 
 import asyncio
 import os
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import delete, func, select, text, update
@@ -275,7 +275,7 @@ async def test_concurrent_catalog_edit_persists_one_version():
         await engine.dispose()
 
 
-async def test_catalog_http_writes_only_own_drafts_with_current_entitlement(monkeypatch):
+async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitlement(monkeypatch):
     from datetime import datetime, timedelta, timezone
 
     from httpx import ASGITransport, AsyncClient
@@ -330,6 +330,7 @@ async def test_catalog_http_writes_only_own_drafts_with_current_entitlement(monk
                 return client.post(endpoint, json={"kind": "simple"} if data is None else data, headers=headers(role))
 
             assert (await create()).status_code == 404
+            assert (await client.get(endpoint, headers=headers('owner'))).status_code == 404
             monkeypatch.setattr(config, "CATALOG_DRAFT_WRITE_ENABLED", True)
             assert (await client.post(endpoint, json={"kind": "simple"})).status_code == 401
             demo_token = create_demo_token(ids["demo"])
@@ -350,8 +351,40 @@ async def test_catalog_http_writes_only_own_drafts_with_current_entitlement(monk
                     "id": response.json()["id"], "version": 1, "status": "draft", "kind": kind,
                     "title": "Новый товар", "description": None, "brand": "Марка", "manufacturer": None,
                 }
+            assert (await client.get(endpoint)).status_code == 401
+            assert (await client.get(endpoint, headers={"Authorization": f"Bearer {demo_token}"})).status_code in {401, 403}
+            first = (await client.get(endpoint, headers=headers("owner"), params={"limit": 2})).json()
+            second = (await client.get(endpoint, headers=headers("owner"), params={"limit": 2, "offset": 2})).json()
+            assert first["has_more"] and not second["has_more"]
+            assert (first["limit"], first["offset"], second["offset"]) == (2, 0, 2)
+            summaries = first["items"] + second["items"]
+            assert {row["id"] for row in summaries} == {row["id"] for row in created}
+            assert all(set(row) == {"id", "kind", "status", "version", "title"} for row in summaries)
+            assert first == (await client.get(endpoint, headers=headers("owner"), params={"limit": 2})).json()
+            filtered = await client.get(endpoint, headers=headers("owner"), params={"q": " товар ", "kind": "fixed_bundle"})
+            assert [row["id"] for row in filtered.json()["items"]] == [created[2]["id"]]
+            assert (await client.get(endpoint, headers=headers("owner"), params={"q": "%_"})).json()["items"] == []
+            assert (await client.get(endpoint, headers=headers("other"))).json()["items"] == []
+            for query in ({"limit": 101}, {"offset": -1}, {"offset": 10_001}, {"kind": "invalid"},
+                          {"q": "x" * 101}, {"user_id": str(ids["owner"])}):
+                assert (await client.get(endpoint, headers=headers("owner"), params=query)).status_code == 422
+
             pid = created[0]["id"]
             update_url = f"{endpoint}/{pid}"
+            assert (await client.get(update_url, headers=headers("owner"))).json() == created[0]
+            foreign = await client.get(update_url, headers=headers("other"))
+            missing = await client.get(f"{endpoint}/{uuid4()}", headers=headers("other"))
+            assert foreign.status_code == missing.status_code == 404
+            assert foreign.json()["error"] == missing.json()["error"]
+            async with sessions() as db, db.begin():
+                hidden_product = await db.get(CatalogProduct, UUID(pid))
+                hidden_product.deleted_at = now
+            assert (await client.get(update_url, headers=headers("owner"))).status_code == 404
+            assert pid not in {row["id"] for row in (await client.get(endpoint, headers=headers("owner"))).json()["items"]}
+            async with sessions() as db, db.begin():
+                hidden_product = await db.get(CatalogProduct, UUID(pid))
+                hidden_product.deleted_at = None
+
             for victim in (pid, str(uuid4())):
                 hidden = await client.patch(f"{endpoint}/{victim}", json={"expected_version": 1}, headers=headers("other"))
                 assert hidden.status_code == 404
@@ -378,6 +411,7 @@ async def test_catalog_http_writes_only_own_drafts_with_current_entitlement(monk
                 grant.limit_value = 0
             denied = await client.patch(update_url, json={"expected_version": 2, "title": "Без права"}, headers=headers("owner"))
             assert denied.status_code == 403
+            assert (await client.get(update_url, headers=headers("owner"))).status_code == 403
             async with sessions() as db, db.begin():
                 grant = await db.get(TariffLimit, (tariff_id, "catalog_write"))
                 grant.limit_value = 1

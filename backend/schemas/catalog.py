@@ -24,7 +24,7 @@ class CatalogDraftPatch(CatalogDraftFields):
     expected_version: Annotated[int, Field(ge=1, le=2_147_483_647)]
 
 
-class CatalogDraftResult(BaseModel):
+class CatalogDraftSummary(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
@@ -32,6 +32,25 @@ class CatalogDraftResult(BaseModel):
     status: Literal["draft"]
     version: int
     title: str
+
+
+class CatalogDraftResult(CatalogDraftSummary):
     description: str | None
     brand: str | None
     manufacturer: str | None
+
+
+class CatalogDraftPage(BaseModel):
+    items: list[CatalogDraftSummary]
+    limit: int
+    offset: int
+    has_more: bool
+
+
+class CatalogDraftQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    limit: int = Field(default=30, ge=1, le=100)
+    offset: int = Field(default=0, ge=0, le=10_000)
+    kind: ProductKind | None = None
+    q: str | None = Field(default=None, max_length=100)
