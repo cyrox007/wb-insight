@@ -26,8 +26,8 @@ async function checkForm(page, legal) {
     await launcher.click()
     const dialog = page.getByRole('dialog').filter({ has: page.getByRole('heading', { name: 'Регистрация', exact: true }) })
     await expect(dialog).toBeVisible()
-    const next = dialog.getByRole('button', { name: 'Далее', exact: true })
-    const back = dialog.getByRole('button', { name: 'Назад', exact: true })
+    const next = dialog.getByRole('button', { name: /Далее/ })
+    const back = dialog.getByRole('button', { name: /Назад/ })
     const step = async number => {
         await expect(dialog.locator('.step-counter')).toHaveText('Шаг ' + number + ' из 5')
         await expect(dialog.locator('.step-item.active .step-number')).toHaveText(String(number))
@@ -121,7 +121,7 @@ async function checkForm(page, legal) {
     }
     await next.press('Enter')
     await step(5)
-    const submit = dialog.getByRole('button', { name: 'Зарегистрироваться', exact: true })
+    const submit = dialog.getByRole('button', { name: /Зарегистрироваться/ })
     const terms = dialog.locator('#terms-agreement')
     const privacy = dialog.locator('#privacy-agreement')
     const processing = dialog.locator('#data-processing')
