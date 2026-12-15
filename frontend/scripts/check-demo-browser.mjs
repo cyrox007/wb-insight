@@ -5,13 +5,15 @@ import { checkSeller } from './seller-browser-scenario.mjs'
 import { checkRegistration } from './registration-browser-scenario.mjs'
 import { checkUsers } from './users-browser-scenario.mjs'
 import { checkProfile } from './profile-browser-scenario.mjs'
+import { checkMail } from './mail-browser-scenario.mjs'
 
 const sellerOnly = process.argv.includes('--seller')
 const registrationOnly = process.argv.includes('--registration')
 const usersOnly = process.argv.includes('--users')
 const profileOnly = process.argv.includes('--profile')
-// Сценарии продавца, регистрации, пользователей и профиля используют только подставные ответы.
-const upstream = sellerOnly || registrationOnly || usersOnly || profileOnly ? undefined : process.env.WB_DEMO_BROWSER_API
+const mailOnly = process.argv.includes('--mail')
+// Сценарии продавца, регистрации, пользователей, профиля и почты используют только подставные ответы.
+const upstream = sellerOnly || registrationOnly || usersOnly || profileOnly || mailOnly ? undefined : process.env.WB_DEMO_BROWSER_API
 if (upstream && (process.env.APP_ENV !== 'test' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(upstream))) {
     throw new Error('The live demo smoke requires APP_ENV=test and a loopback API.')
 }
@@ -213,7 +215,10 @@ let browser
 try {
     const origin = 'http://127.0.0.1:' + server.httpServer.address().port
     browser = await chromium.launch({ executablePath: process.env.WB_QA_BROWSER || undefined })
-    if (profileOnly) {
+    if (mailOnly) {
+        await checkMail(browser, origin, 390)
+        await checkMail(browser, origin, 1440)
+    } else if (profileOnly) {
         await checkProfile(browser, origin, 390)
         await checkProfile(browser, origin, 1440)
     } else if (usersOnly) {

@@ -116,6 +116,10 @@ jobs:
         timeout-minutes: 3
         run: npm run check:profile-browser
 
+      - name: Браузерная проверка редактора черновиков рассылок
+        timeout-minutes: 3
+        run: npm run check:mail-browser
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
