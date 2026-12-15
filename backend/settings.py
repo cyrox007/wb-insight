@@ -83,6 +83,9 @@ class Config:
         and os.getenv("ALLOW_FAKE_BILLING", "false").lower() == "true"
     )
 
+    # Черновики PIM доступны только при явном включении и выдаче права тарифу.
+    CATALOG_DRAFT_WRITE_ENABLED = os.getenv("CATALOG_DRAFT_WRITE_ENABLED", "false").strip().lower() == "true"
+
     SBER_ACQUIRING_ENABLED = os.getenv("SBER_ACQUIRING_ENABLED", "false").lower() == "true"
     SBER_API_BASE_URL = os.getenv(
         "SBER_API_BASE_URL",
