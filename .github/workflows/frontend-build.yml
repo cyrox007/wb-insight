@@ -84,6 +84,9 @@ jobs:
       - name: Проверка полей и согласий регистрации
         run: npm run test:registration
 
+      - name: Проверка представления показателей демовитрины
+        run: npm run test:demo-presentation
+
       - name: Build
         run: npm run build
 
