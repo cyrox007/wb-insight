@@ -7,6 +7,7 @@ from sqlalchemy import (
     CheckConstraint, Computed, DateTime, ForeignKeyConstraint, Index, Integer, String,
     Text, UniqueConstraint, Uuid, func,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from core.database import Database
@@ -77,3 +78,25 @@ class CatalogOffer(Database.Base):
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),
     )
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class CatalogProductRevision(Database.Base):
+    """Снимок полей товара; обновление и удаление запрещены миграцией."""
+
+    __tablename__ = "catalog_product_revisions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ("user_id", "product_id"), ("catalog_products.user_id", "catalog_products.id"),
+            name="fk_catalog_product_revisions_owner_product",
+        ),
+        CheckConstraint("version > 0", name="ck_catalog_product_revisions_version"),
+    )
+
+    user_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    product_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    actor_id: Mapped[UUID] = mapped_column(Uuid)
+    request_id: Mapped[UUID] = mapped_column(Uuid)
+    action: Mapped[str] = mapped_column(String(32))
+    snapshot: Mapped[dict] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

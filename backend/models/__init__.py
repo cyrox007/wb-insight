@@ -1,6 +1,6 @@
 from .users_model import User
 from .tokens_model import APIToken, MarketplaceAccount
-from .catalog import CatalogProduct, CatalogOffer
+from .catalog import CatalogProduct, CatalogOffer, CatalogProductRevision
 from .demo_installation import DemoInstallation
 from .wb_report import WbRealizationReport
 from .wb_stock import WbStock
