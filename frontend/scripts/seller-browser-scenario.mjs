@@ -58,7 +58,7 @@ async function checkKpis(page, expected) {
     }
 }
 
-export async function checkSeller(browser, origin, width) {
+export async function checkSeller(browser, origin, width, capture = null) {
     const context = await browser.newContext({
         viewport: { width, height: 900 }, reducedMotion: 'reduce', serviceWorkers: 'block',
     })
@@ -86,6 +86,7 @@ export async function checkSeller(browser, origin, width) {
         })
 
         const page = await context.newPage()
+        if (capture) await page.clock.setFixedTime(new Date('2026-12-15T12:00:00Z'))
         page.on('pageerror', error => pageErrors.push(error.message))
         await page.goto(origin + '/dashboard')
         await expect(page.getByRole('heading', { name: 'Обзор бизнеса' })).toBeVisible()
@@ -115,6 +116,7 @@ export async function checkSeller(browser, origin, width) {
         await expect(page.getByText('Прибыль рассчитана не полностью.', { exact: true })).toBeVisible()
         await expect(page.locator('.status-banner--error')).toContainText('Покрытие себестоимостью: 50%')
         await expect(page.locator('.status-banner--error')).toContainText('без себестоимости: 1 операций')
+        if (capture) await capture(page, 'seller', width, page.locator('.kpi-grid'))
 
         await from.fill('')
         await expect(apply).toBeDisabled()

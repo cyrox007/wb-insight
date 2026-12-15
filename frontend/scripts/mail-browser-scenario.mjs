@@ -43,7 +43,7 @@ function fixtureResponse(method, path, authorization, params, body) {
     return null
 }
 
-export async function checkMail(browser, origin, width) {
+export async function checkMail(browser, origin, width, capture = null) {
     const context = await browser.newContext({
         viewport: { width, height: 900 }, reducedMotion: 'reduce', serviceWorkers: 'block',
     })
@@ -76,6 +76,7 @@ export async function checkMail(browser, origin, width) {
         })
 
         const page = await context.newPage()
+        if (capture) await page.clock.setFixedTime(new Date('2026-12-15T12:00:00Z'))
         page.on('pageerror', error => pageErrors.push(error.message))
         await page.goto(origin + '/control-panel/mail', { waitUntil: 'domcontentloaded' })
         const view = page.locator('.mail-page')
@@ -129,6 +130,7 @@ export async function checkMail(browser, origin, width) {
         await expect(content.getByRole('heading', { name: 'WB Insight стал удобнее' })).toBeVisible()
         await expect(rendered.getByRole('heading', { name: 'WB Insight стал удобнее' })).toBeVisible()
         await expect(frame).toHaveAttribute('sandbox', '')
+        if (capture) await capture(page, 'mail', width, editor)
         await editor.getByRole('button', { name: 'Mobile', exact: true }).press('Enter')
         await expect(frame).toHaveClass('is-mobile')
         await editor.getByRole('button', { name: 'Desktop', exact: true }).press('Enter')

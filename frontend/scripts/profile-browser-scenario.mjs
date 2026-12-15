@@ -29,7 +29,7 @@ function fixtureResponse(method, path, authorization, params) {
     return null
 }
 
-export async function checkProfile(browser, origin, width) {
+export async function checkProfile(browser, origin, width, capture = null) {
     const context = await browser.newContext({
         viewport: { width, height: 900 }, reducedMotion: 'reduce', serviceWorkers: 'block',
     })
@@ -68,6 +68,7 @@ export async function checkProfile(browser, origin, width) {
         })
 
         const page = await context.newPage()
+        if (capture) await page.clock.setFixedTime(new Date('2026-12-15T12:00:00Z'))
         page.on('pageerror', error => pageErrors.push(error.message))
         await page.goto(origin + '/dashboard/profile', { waitUntil: 'domcontentloaded' })
         const view = page.locator('.settings-page')
@@ -92,6 +93,7 @@ export async function checkProfile(browser, origin, width) {
         await expect(view.getByText(user.email, { exact: true })).toBeVisible()
         await expect(view.getByText('Ожидает подтверждения: ' + user.pending_email)).toBeVisible()
         await expect(view.getByText(user.phone, { exact: true })).toBeVisible()
+        if (capture) await capture(page, 'profile', width, view)
 
         await name.fill('Несохранённое имя')
         await tax.fill('8.25')
@@ -111,6 +113,7 @@ export async function checkProfile(browser, origin, width) {
         await expect(connection).toHaveCount(1)
         await expect(connection).toContainText(account.label)
         await expect(connection.locator('.connection-status')).toHaveText('Активен')
+        if (capture) await capture(page, 'profile-connections', width, view)
         await selectTab('Профиль и налог')
         await expect(name).toHaveValue('Несохранённое имя')
         await expect(tax).toHaveValue('8.25')
@@ -123,6 +126,7 @@ export async function checkProfile(browser, origin, width) {
         await expect(costRow).toHaveCount(1)
         await expect(costRow).toContainText(product.product_name)
         await expect(costRow).toContainText('850 ₽')
+        if (capture) await capture(page, 'profile-costs', width, view)
         await costRow.getByRole('button', { name: 'Изменить', exact: true }).click()
         await expect(view.getByPlaceholder('123456789')).toHaveValue(String(product.nm_id))
         await expect(view.getByPlaceholder('850')).toHaveValue(String(product.cost_price))
@@ -141,6 +145,7 @@ export async function checkProfile(browser, origin, width) {
         await expect(view.getByRole('heading', { name: 'Учтённые расходы · 125 ₽', exact: true })).toBeVisible()
         await expect(view.locator('tbody tr')).toContainText(expense.category)
         await expect(view.locator('.expense-form select')).toHaveValue(account.id)
+        if (capture) await capture(page, 'profile-expenses', width, view)
         const filters = view.locator('.expense-filters')
         await filters.locator('select').selectOption(account.id)
         await filters.locator('input[type=date]').nth(0).fill('2026-09-01')

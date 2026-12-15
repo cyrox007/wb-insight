@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { resolve, join } from 'node:path'
 import { chromium, expect } from 'playwright/test'
 import { preview } from 'vite'
 import { checkSeller } from './seller-browser-scenario.mjs'
@@ -12,8 +14,9 @@ const registrationOnly = process.argv.includes('--registration')
 const usersOnly = process.argv.includes('--users')
 const profileOnly = process.argv.includes('--profile')
 const mailOnly = process.argv.includes('--mail')
+const visualOnly = process.argv.includes('--visual')
 // Сценарии продавца, регистрации, пользователей, профиля и почты используют только подставные ответы.
-const upstream = sellerOnly || registrationOnly || usersOnly || profileOnly || mailOnly ? undefined : process.env.WB_DEMO_BROWSER_API
+const upstream = sellerOnly || registrationOnly || usersOnly || profileOnly || mailOnly || visualOnly ? undefined : process.env.WB_DEMO_BROWSER_API
 if (upstream && (process.env.APP_ENV !== 'test' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(upstream))) {
     throw new Error('The live demo smoke requires APP_ENV=test and a loopback API.')
 }
@@ -31,8 +34,8 @@ const data = {
 }
 const sections = ['Обзор', 'Юнит-экономика', 'Цены', 'Остатки', 'Финансы', 'Реклама']
 
-async function check(browser, origin, width, leaveLauncher = false) {
-    const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: 'reduce' })
+async function check(browser, origin, width, leaveLauncher = false, capture = null) {
+    const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: 'reduce', ...(capture ? { serviceWorkers: 'block' } : {}) })
     try {
         let releaseOverview
         const overviewMayFinish = new Promise(resolve => { releaseOverview = resolve })
@@ -85,6 +88,7 @@ async function check(browser, origin, width, leaveLauncher = false) {
         })
 
         const page = await context.newPage()
+        if (capture) await page.clock.setFixedTime(new Date('2026-12-15T12:00:00Z'))
         await page.goto(origin)
         const panel = page.getByRole('region', { name: 'Демонстрационный интерфейс WB Insight' })
         const launch = panel.getByRole('button', { name: 'Открыть демо', exact: true })
@@ -116,6 +120,7 @@ async function check(browser, origin, width, leaveLauncher = false) {
         await expect(nav.getByRole('button')).toHaveText(sections)
         await expect(leaveLauncher ? outside : panel.getByRole('heading', { name: 'Обзор' })).toBeFocused()
         await expect(panel.getByText('Прибыль после налога', { exact: true })).toBeVisible()
+        if (capture) await capture(page, 'showcase', width, panel)
         if (!leaveLauncher) {
             const filter = panel.getByRole('form', { name: 'Период демо' })
             const apply = filter.getByRole('button')
@@ -208,6 +213,110 @@ async function check(browser, origin, width, leaveLauncher = false) {
     }
 }
 
+// Сравниваем декодированные пиксели, а не сжатые байты PNG. Различия не маскируются.
+async function compareImages(page, before, after) {
+    return page.evaluate(async ({ before, after }) => {
+        const decode = async base64 => {
+            const image = new Image()
+            image.src = 'data:image/png;base64,' + base64
+            await image.decode()
+            const canvas = document.createElement('canvas')
+            canvas.width = image.width
+            canvas.height = image.height
+            const ctx = canvas.getContext('2d')
+            ctx.drawImage(image, 0, 0)
+            return { canvas, ctx, pixels: ctx.getImageData(0, 0, image.width, image.height) }
+        }
+        const a = await decode(before)
+        const b = await decode(after)
+        const sizeA = [a.canvas.width, a.canvas.height]
+        const sizeB = [b.canvas.width, b.canvas.height]
+        if (sizeA.some((size, index) => size !== sizeB[index])) return { sizeA, sizeB, different: null }
+        let different = 0
+        for (let i = 0; i < a.pixels.data.length; i += 4) {
+            if ([0, 1, 2, 3].some(offset => a.pixels.data[i + offset] !== b.pixels.data[i + offset])) {
+                different++
+                a.pixels.data.set([255, 0, 0, 255], i)
+            } else {
+                a.pixels.data[i + 3] = 90
+            }
+        }
+        if (!different) return { sizeA, sizeB, different }
+        a.ctx.putImageData(a.pixels, 0, 0)
+        return { sizeA, sizeB, different, diff: a.canvas.toDataURL('image/png').split(',')[1] }
+    }, { before: before.toString('base64'), after: after.toString('base64') })
+}
+
+async function runVisual(browser, currentOrigin) {
+    assert.ok(process.env.WB_VISUAL_BASELINE, 'Укажите каталог frontend исходной сборки')
+    assert.ok(process.env.WB_VISUAL_OUTPUT, 'Укажите каталог результатов визуальной проверки')
+    const output = resolve(process.env.WB_VISUAL_OUTPUT)
+    const baseline = resolve(process.env.WB_VISUAL_BASELINE)
+    assert.notEqual(baseline, resolve('.'), 'Исходная сборка должна быть отдельной')
+    await mkdir(output, { recursive: true })
+    await readFile(join(baseline, 'dist/index.html'))
+    const baselineServer = await preview({
+        root: baseline, configFile: false, preview: { host: '127.0.0.1', port: 0 },
+    })
+    const scenarios = [
+        ['showcase', (b, o, w, c) => check(b, o, w, false, c)],
+        ['seller', checkSeller], ['registration', checkRegistration], ['users', checkUsers],
+        ['profile', checkProfile], ['mail', checkMail],
+    ]
+    const labels = ['showcase', 'seller', 'registration-person', 'registration-company', 'users',
+        'profile', 'profile-connections', 'profile-costs', 'profile-expenses', 'mail']
+    const widths = [390, 1440]
+    const failures = []
+    const results = []
+    const expected = widths.flatMap(width => labels.map(label => label + '-' + width))
+    const capture = variant => async (page, label, width, target) => {
+        await page.evaluate(() => document.fonts.ready)
+        for (const frame of page.frames()) await frame.evaluate(() => document.fonts.ready)
+        await target.screenshot({ path: join(output, variant, label + '-' + width + '.png'),
+            animations: 'disabled', caret: 'hide', scale: 'css' })
+    }
+    try {
+        const baselineOrigin = 'http://127.0.0.1:' + baselineServer.httpServer.address().port
+        for (const [variant, origin] of [['before', baselineOrigin], ['after', currentOrigin]]) {
+            await mkdir(join(output, variant), { recursive: true })
+            for (const width of widths) {
+                for (const [name, scenario] of scenarios) {
+                    try {
+                        await scenario(browser, origin, width, capture(variant))
+                    } catch (error) {
+                        failures.push({ variant, name, width, error: String(error) })
+                    }
+                }
+            }
+        }
+        const page = await browser.newPage()
+        try {
+            await mkdir(join(output, 'diff'), { recursive: true })
+            for (const name of expected) {
+                try {
+                    const before = await readFile(join(output, 'before', name + '.png'))
+                    const after = await readFile(join(output, 'after', name + '.png'))
+                    const { diff, ...comparison } = await compareImages(page, before, after)
+                    results.push({ name, ...comparison })
+                    if (diff) await writeFile(join(output, 'diff', name + '.png'), Buffer.from(diff, 'base64'))
+                } catch (error) {
+                    failures.push({ name, error: String(error) })
+                }
+            }
+        } finally {
+            await page.close()
+        }
+        await writeFile(join(output, 'report.json'), JSON.stringify({ expected, results, failures }, null, 2))
+        const mismatches = results.filter(result => result.different !== 0)
+        console.log('Визуальная проверка: совпало ' + (results.length - mismatches.length) + ' из ' + expected.length)
+        assert.deepEqual(failures, [], 'Ошибки сценариев или отсутствующие скриншоты')
+        assert.equal(results.length, expected.length, 'Получены не все пары')
+        assert.deepEqual(mismatches, [], 'Обнаружены визуальные различия')
+    } finally {
+        await baselineServer.close()
+    }
+}
+
 // The default smoke is self-contained; CI supplies a real loopback API and seeded test database.
 const proxy = upstream ? { '/api/': { target: upstream, rewrite: path => path.slice(4) } } : undefined
 const server = await preview({ configFile: false, preview: { host: '127.0.0.1', port: 0, proxy } })
@@ -215,7 +324,9 @@ let browser
 try {
     const origin = 'http://127.0.0.1:' + server.httpServer.address().port
     browser = await chromium.launch({ executablePath: process.env.WB_QA_BROWSER || undefined })
-    if (mailOnly) {
+    if (visualOnly) {
+        await runVisual(browser, origin)
+    } else if (mailOnly) {
         await checkMail(browser, origin, 390)
         await checkMail(browser, origin, 1440)
     } else if (profileOnly) {

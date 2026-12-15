@@ -40,7 +40,7 @@ function fixtureResponse(method, path, authorization, params) {
     return null
 }
 
-export async function checkUsers(browser, origin, width) {
+export async function checkUsers(browser, origin, width, capture = null) {
     const context = await browser.newContext({
         viewport: { width, height: 900 }, reducedMotion: 'reduce', serviceWorkers: 'block',
     })
@@ -78,6 +78,7 @@ export async function checkUsers(browser, origin, width) {
         })
 
         const page = await context.newPage()
+        if (capture) await page.clock.setFixedTime(new Date('2026-12-15T12:00:00Z'))
         page.on('pageerror', error => pageErrors.push(error.message))
         await page.goto(origin + '/control-panel/users')
         const view = page.locator('.cp-page').filter({ has: page.getByRole('heading', { name: 'Пользователи', exact: true }) })
@@ -100,6 +101,7 @@ export async function checkUsers(browser, origin, width) {
         await expect(back).toBeDisabled()
         await expect(next).toBeDisabled()
         await request({ limit: 50, offset: 0, sort_by: 'created_at', sort_order: 'desc' })
+        if (capture) await capture(page, 'users', width, view)
 
         await view.locator('.user-page-size select').selectOption('25')
         await expect(rows).toHaveCount(25)

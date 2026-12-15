@@ -21,7 +21,7 @@ function fixtureResponse(method, path, body) {
     return null
 }
 
-async function checkForm(page, legal) {
+async function checkForm(page, legal, width, capture) {
     const launcher = page.locator('.auth-actions').getByRole('button', { name: 'Регистрация', exact: true })
     await launcher.click()
     const dialog = page.getByRole('dialog').filter({ has: page.getByRole('heading', { name: 'Регистрация', exact: true }) })
@@ -43,6 +43,7 @@ async function checkForm(page, legal) {
     await next.press('Enter')
     await step(2)
     await expect(next).toBeDisabled()
+    if (capture) await capture(page, legal ? 'registration-company' : 'registration-person', width, dialog)
 
     const name = dialog.getByPlaceholder(legal ? 'ООО «Ромашка»' : 'Иванов Иван Иванович')
     const email = dialog.getByPlaceholder('example@domain.com')
@@ -155,7 +156,7 @@ async function checkForm(page, legal) {
     await expect(dialog).toHaveCount(0)
 }
 
-export async function checkRegistration(browser, origin, width) {
+export async function checkRegistration(browser, origin, width, capture = null) {
     const context = await browser.newContext({
         viewport: { width, height: 900 }, reducedMotion: 'reduce', serviceWorkers: 'block',
     })
@@ -178,10 +179,11 @@ export async function checkRegistration(browser, origin, width) {
             return route.fulfill(payload)
         })
         const page = await context.newPage()
+        if (capture) await page.clock.setFixedTime(new Date('2026-12-15T12:00:00Z'))
         page.on('pageerror', error => pageErrors.push(error.message))
         await page.goto(origin)
-        await checkForm(page, false)
-        await checkForm(page, true)
+        await checkForm(page, false, width, capture)
+        await checkForm(page, true, width, capture)
         for (const [path, key, value] of [
             ['/api/auth/check-email', 'email', takenEmail],
             ['/api/auth/check-email', 'email', availableEmail],

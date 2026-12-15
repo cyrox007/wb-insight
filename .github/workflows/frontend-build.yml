@@ -179,3 +179,32 @@ jobs:
           PYTHON
 
           npm --prefix frontend run check:demo-browser
+
+      - name: Подготовка исходной сборки до декомпозиции #261
+        timeout-minutes: 5
+        working-directory: .
+        run: |
+          set -euo pipefail
+          baseline=2207cb77a51284d57879513e94027a12338b470b
+          git fetch --no-tags --depth=1 origin "$baseline"
+          git worktree add --detach "$RUNNER_TEMP/wb-visual-baseline" "$baseline"
+          cmp frontend/package-lock.json "$RUNNER_TEMP/wb-visual-baseline/frontend/package-lock.json"
+          npm --prefix "$RUNNER_TEMP/wb-visual-baseline/frontend" ci
+          npm --prefix "$RUNNER_TEMP/wb-visual-baseline/frontend" run build
+
+      - name: Сравнение скриншотов шести областей до и после #261
+        timeout-minutes: 10
+        env:
+          TZ: UTC
+          WB_VISUAL_BASELINE: ${{ runner.temp }}/wb-visual-baseline/frontend
+          WB_VISUAL_OUTPUT: ${{ runner.temp }}/wb-visual-results
+        run: npm run check:visual-browser
+
+      - name: Сохранение результатов визуальной проверки
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-visual-261
+          path: ${{ runner.temp }}/wb-visual-results/
+          if-no-files-found: warn
+          retention-days: 14
