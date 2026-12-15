@@ -87,6 +87,9 @@ jobs:
       - name: Проверка представления показателей демовитрины
         run: npm run test:demo-presentation
 
+      - name: Проверка списка пользователей панели управления
+        run: npm run test:users
+
       - name: Build
         run: npm run build
 

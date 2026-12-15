@@ -85,6 +85,7 @@ const authServiceSource = fs.readFileSync(authServicePath, 'utf8')
 const authStoreSource = fs.readFileSync(authStorePath, 'utf8')
 const cpUsersSource = fs.readFileSync(cpUsersPath, 'utf8')
 const cpUsersIndexSource = fs.readFileSync(cpUsersIndexPath, 'utf8')
+const cpUserListSource = fs.readFileSync(path.join(root, 'composables/useControlPanelUserList.js'), 'utf8')
 const createStaffUserSource = fs.readFileSync(createStaffUserPath, 'utf8')
 const editUserSource = fs.readFileSync(editUserPath, 'utf8')
 const rolesPageSource = fs.readFileSync(rolesPagePath, 'utf8')
@@ -495,7 +496,9 @@ for (const check of controlPanelUserCrudChecks) {
 const controlPanelUserListUxChecks = [
   {
     ok:
+      cpUsersIndexSource.includes('useControlPanelUserList({ CP_Users })') &&
       cpUsersIndexSource.includes('scheduleFilterReload') &&
+      cpUserListSource.includes('function scheduleFilterReload()') &&
       cpUsersIndexSource.includes('watch(') &&
       !cpUsersIndexSource.includes('text="Показать"'),
     message: 'Фильтры списка пользователей должны применяться автоматически без отдельной кнопки «Показать».',
@@ -505,8 +508,8 @@ const controlPanelUserListUxChecks = [
       cpUsersIndexSource.includes("toggleSort('user')") &&
       cpUsersIndexSource.includes("toggleSort('email')") &&
       cpUsersIndexSource.includes("toggleSort('created_at')") &&
-      cpUsersIndexSource.includes('sort_by: sorting.by') &&
-      cpUsersIndexSource.includes('sort_order: sorting.order'),
+      cpUserListSource.includes('sort_by: sorting.by') &&
+      cpUserListSource.includes('sort_order: sorting.order'),
     message: 'Список пользователей должен передавать backend двустороннюю сортировку основных колонок.',
   },
   {
@@ -518,8 +521,8 @@ const controlPanelUserListUxChecks = [
   },
   {
     ok:
-      cpUsersIndexSource.includes('let loadGeneration = 0') &&
-      cpUsersIndexSource.includes('generation !== loadGeneration'),
+      cpUserListSource.includes('let loadGeneration = 0') &&
+      cpUserListSource.includes('generation !== loadGeneration'),
     message: 'Автофильтрация должна отбрасывать поздние ответы предыдущих запросов.',
   },
 ]
