@@ -3,7 +3,10 @@ from uuid import UUID as UUIDType, uuid4
 
 from enum import Enum as PyEnum
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, String, Text, CheckConstraint, UniqueConstraint
+from sqlalchemy import (
+    Boolean, CheckConstraint, DateTime, Enum, ForeignKey, ForeignKeyConstraint,
+    Index, String, Text, UniqueConstraint, func,
+)
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -25,6 +28,31 @@ class TokenTypeWB(PyEnum):
     SERVICE = "service"
 
 
+class MarketplaceAccount(Database.Base):
+    """Постоянный кабинет PIM и логистики, не зависящий от срока жизни ключа."""
+
+    __tablename__ = "marketplace_accounts"
+    __table_args__ = (
+        UniqueConstraint("id", "user_id", "marketplace", name="uq_marketplace_accounts_scope"),
+        UniqueConstraint(
+            "user_id", "marketplace", "external_account_id",
+            name="uq_marketplace_accounts_owner_provider_external",
+        ),
+        CheckConstraint(
+            "external_account_id = btrim(external_account_id) AND external_account_id <> ''",
+            name="ck_marketplace_accounts_external_id",
+        ),
+    )
+
+    id: Mapped[UUIDType] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    user_id: Mapped[UUIDType] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False,
+    )
+    marketplace: Mapped[Marketplace] = mapped_column(Enum(Marketplace, name="marketplace_enum"))
+    external_account_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class APIToken(Database.Base):
     """
     Зашифрованные реквизиты кабинета маркетплейса.
@@ -37,12 +65,23 @@ class APIToken(Database.Base):
     __tablename__ = "api_tokens"
     __table_args__ = (
         UniqueConstraint('id', 'user_id', 'data_origin', name='uq_api_tokens_id_owner_origin'),
+        ForeignKeyConstraint(
+            ("marketplace_account_id", "user_id", "marketplace"),
+            ("marketplace_accounts.id", "marketplace_accounts.user_id", "marketplace_accounts.marketplace"),
+            name="fk_api_tokens_marketplace_account_scope",
+        ),
+        CheckConstraint(
+            "marketplace_account_id IS NULL OR data_origin = 'live'",
+            name="ck_api_tokens_linked_live",
+        ),
+        Index("ix_api_tokens_marketplace_account_id", "marketplace_account_id"),
         CheckConstraint(
             "(data_origin = 'live' AND encrypted_token IS NOT NULL) OR "
             "(data_origin = 'synthetic_demo' AND encrypted_token IS NULL AND NOT is_active "
             "AND is_revoked AND token_type IS NOT NULL AND token_type = 'demo_fixture' "
             "AND external_account_id IS NULL)", name="ck_api_tokens_origin_credential"),
     )
+    marketplace_account_id: Mapped[UUIDType | None] = mapped_column(PG_UUID(as_uuid=True))
     data_origin: Mapped[str] = mapped_column(String(20), nullable=False, server_default="live")
 
     id: Mapped[UUIDType] = mapped_column(

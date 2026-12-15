@@ -1,5 +1,5 @@
 from .users_model import User
-from .tokens_model import APIToken
+from .tokens_model import APIToken, MarketplaceAccount
 from .demo_installation import DemoInstallation
 from .wb_report import WbRealizationReport
 from .wb_stock import WbStock
