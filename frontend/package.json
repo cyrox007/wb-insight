@@ -13,6 +13,7 @@
     "format": "prettier --write --experimental-cli src/",
     "check:api-contracts": "node scripts/check-api-client-contracts.mjs",
     "check:demo-browser": "node scripts/check-demo-browser.mjs",
+    "check:seller-browser": "node scripts/check-demo-browser.mjs --seller",
     "test:profile": "node --test scripts/test-profile-inputs.mjs",
     "test:mail": "node --test scripts/test-mail-campaign-editor.mjs",
     "test:registration": "node --test scripts/test-registration-validation.mjs",

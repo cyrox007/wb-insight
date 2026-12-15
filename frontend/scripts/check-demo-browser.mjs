@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import { chromium, expect } from 'playwright/test'
 import { preview } from 'vite'
+import { checkSeller } from './seller-browser-scenario.mjs'
 
-const upstream = process.env.WB_DEMO_BROWSER_API
+const sellerOnly = process.argv.includes('--seller')
+// Сценарий продавца всегда использует только подставные ответы.
+const upstream = sellerOnly ? undefined : process.env.WB_DEMO_BROWSER_API
 if (upstream && (process.env.APP_ENV !== 'test' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(upstream))) {
     throw new Error('The live demo smoke requires APP_ENV=test and a loopback API.')
 }
@@ -204,12 +207,17 @@ let browser
 try {
     const origin = 'http://127.0.0.1:' + server.httpServer.address().port
     browser = await chromium.launch({ executablePath: process.env.WB_QA_BROWSER || undefined })
-    const mobileToken = await check(browser, origin, 390)
-    const desktopToken = await check(browser, origin, 1440)
-    const mobileMovedToken = await check(browser, origin, 390, true)
-    const desktopMovedToken = await check(browser, origin, 1440, true)
-    if (upstream) assert.equal(new Set([mobileToken, desktopToken, mobileMovedToken, desktopMovedToken]).size, 4,
-        'Browser sessions must have distinct credentials.')
+    if (sellerOnly) {
+        await checkSeller(browser, origin, 390)
+        await checkSeller(browser, origin, 1440)
+    } else {
+        const mobileToken = await check(browser, origin, 390)
+        const desktopToken = await check(browser, origin, 1440)
+        const mobileMovedToken = await check(browser, origin, 390, true)
+        const desktopMovedToken = await check(browser, origin, 1440, true)
+        if (upstream) assert.equal(new Set([mobileToken, desktopToken, mobileMovedToken, desktopMovedToken]).size, 4,
+            'Browser sessions must have distinct credentials.')
+    }
 } finally {
     try { await browser?.close() } finally { await server.close() }
 }
