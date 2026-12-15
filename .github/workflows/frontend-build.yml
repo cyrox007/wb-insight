@@ -104,6 +104,10 @@ jobs:
         timeout-minutes: 2
         run: npm run check:seller-browser
 
+      - name: Браузерная проверка формы регистрации
+        timeout-minutes: 3
+        run: npm run check:registration-browser
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

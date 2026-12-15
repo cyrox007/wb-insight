@@ -2,10 +2,12 @@ import assert from 'node:assert/strict'
 import { chromium, expect } from 'playwright/test'
 import { preview } from 'vite'
 import { checkSeller } from './seller-browser-scenario.mjs'
+import { checkRegistration } from './registration-browser-scenario.mjs'
 
 const sellerOnly = process.argv.includes('--seller')
-// Сценарий продавца всегда использует только подставные ответы.
-const upstream = sellerOnly ? undefined : process.env.WB_DEMO_BROWSER_API
+const registrationOnly = process.argv.includes('--registration')
+// Сценарии продавца и регистрации используют только подставные ответы.
+const upstream = sellerOnly || registrationOnly ? undefined : process.env.WB_DEMO_BROWSER_API
 if (upstream && (process.env.APP_ENV !== 'test' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(upstream))) {
     throw new Error('The live demo smoke requires APP_ENV=test and a loopback API.')
 }
@@ -207,7 +209,10 @@ let browser
 try {
     const origin = 'http://127.0.0.1:' + server.httpServer.address().port
     browser = await chromium.launch({ executablePath: process.env.WB_QA_BROWSER || undefined })
-    if (sellerOnly) {
+    if (registrationOnly) {
+        await checkRegistration(browser, origin, 390)
+        await checkRegistration(browser, origin, 1440)
+    } else if (sellerOnly) {
         await checkSeller(browser, origin, 390)
         await checkSeller(browser, origin, 1440)
     } else {
