@@ -11,9 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.dependencies import get_db_session
 from core.middleware import auth_middle
 from models.subscription_model import SubscriptionStatus
-from schemas.catalog import CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch, CatalogDraftQuery, CatalogDraftResult
+from schemas.catalog import (
+    CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch, CatalogDraftQuery, CatalogDraftResult,
+    CatalogOfferDraftCreate, CatalogOfferDraftResult,
+)
 from services.catalog_draft_service import (
-    CatalogDraftError, create_catalog_draft, list_catalog_drafts, read_catalog_draft, update_catalog_draft,
+    CatalogDraftError, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
+    read_catalog_draft, update_catalog_draft,
 )
 from services.subscription_service import get_active_subscription
 from services.tariff_service import get_limit, get_tariff_by_id, is_system_tariff
@@ -27,6 +31,7 @@ _STATUS_BY_CODE = {
     "PRODUCT_NOT_FOUND": status.HTTP_404_NOT_FOUND,
     "VERSION_CONFLICT": status.HTTP_409_CONFLICT,
     "PRODUCT_NOT_DRAFT": status.HTTP_409_CONFLICT,
+    "SKU_CONFLICT": status.HTTP_409_CONFLICT,
 }
 
 
@@ -122,6 +127,21 @@ async def update_product(
             session, owner_id=owner_id, product_id=product_id, request_id=uuid4(),
             expected_version=payload.expected_version,
             fields=payload.model_dump(exclude_unset=True, exclude={"expected_version"}),
+        )
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@router.post("/{product_id}/offers", response_model=CatalogOfferDraftResult, status_code=201)
+async def create_offer(
+    product_id: UUID,
+    payload: CatalogOfferDraftCreate,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        return await create_catalog_offer_draft(
+            session, owner_id=owner_id, product_id=product_id, request_id=uuid4(), sku=payload.sku,
         )
     except CatalogDraftError as exc:
         return _draft_error(exc)
