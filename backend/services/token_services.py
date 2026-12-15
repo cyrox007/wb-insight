@@ -12,7 +12,7 @@ from integrations.wildberries.token_metadata import (
     validate_cloud_service_token,
 )
 from integrations.wildberries.token_validation import validate_wb_token_live
-from models.tokens_model import APIToken, Marketplace
+from models.tokens_model import APIToken, Marketplace, MarketplaceAccount
 from models.users_model import User
 from settings import config
 from utils.token_crypto import (
@@ -244,3 +244,81 @@ async def sync_credential_rejection(
     if account_kind != "seller" or origin != "live" or not eligible:
         return SYNC_CREDENTIAL_UNAVAILABLE
     return None
+
+
+class MarketplaceAccountBindingError(ValueError):
+    def __init__(self, code: str, message: str):
+        self.code = code
+        super().__init__(message)
+
+
+async def bind_verified_wb_account(
+    session: AsyncSession, user_id: UUID, token_id: UUID, *,
+    verified_seller_id: str, account_id: UUID | None = None,
+) -> MarketplaceAccount:
+    """Внутренний шаг: ID получен сервером от WB для именно этого ключа.
+
+    Не вызывать из HTTP с данными формы, JWT или APIToken.external_account_id.
+    Не вызывает WB, не переносит факты и не фиксирует транзакцию.
+    Для повторного подключения нужен выбранный ID существующего кабинета.
+    """
+    try:
+        if not isinstance(verified_seller_id, str):
+            raise ValueError
+        external_id = str(UUID(verified_seller_id))
+        if UUID(external_id).int == 0:
+            raise ValueError
+    except ValueError:
+        raise MarketplaceAccountBindingError(
+            "ACCOUNT_ID_UNVERIFIED", "Идентификатор кабинета Wildberries не подтверждён"
+        ) from None
+
+    # Операции привязки одного владельца сериализуются, даже если его новый
+    # кабинет ещё не существует. Затем блокируем только его собственный ключ.
+    owner = await session.scalar(select(User.id).where(User.id == user_id).with_for_update())
+    token = await session.scalar(
+        select(APIToken).where(APIToken.id == token_id, APIToken.user_id == user_id)
+        .with_for_update().execution_options(populate_existing=True)
+    ) if owner is not None else None
+    if token is None or await sync_credential_rejection(session, user_id, token_id):
+        raise MarketplaceAccountBindingError(
+            "CREDENTIAL_UNAVAILABLE", "Подключение Wildberries недоступно"
+        )
+
+    if token.marketplace_account_id is not None:
+        if account_id is not None and token.marketplace_account_id != account_id:
+            raise MarketplaceAccountBindingError(
+                "CREDENTIAL_ALREADY_BOUND", "Подключение уже связано с другим кабинетом"
+            )
+        account_id = token.marketplace_account_id
+
+    scope = (
+        MarketplaceAccount.user_id == user_id,
+        MarketplaceAccount.marketplace == Marketplace.WILDBERRIES,
+    )
+    if account_id is not None:
+        account = await session.scalar(select(MarketplaceAccount).where(
+            *scope, MarketplaceAccount.id == account_id,
+        ).with_for_update())
+        if account is None or account.external_account_id != external_id:
+            raise MarketplaceAccountBindingError(
+                "ACCOUNT_MISMATCH", "Подтверждённый идентификатор не совпадает с выбранным кабинетом"
+            )
+    else:
+        existing_id = await session.scalar(select(MarketplaceAccount.id).where(
+            *scope, MarketplaceAccount.external_account_id == external_id,
+        ))
+        if existing_id is not None:
+            raise MarketplaceAccountBindingError(
+                "ACCOUNT_SELECTION_REQUIRED", "Явно выберите существующий кабинет для привязки"
+            )
+        account = MarketplaceAccount(
+            user_id=user_id, marketplace=Marketplace.WILDBERRIES,
+            external_account_id=external_id,
+        )
+        session.add(account)
+        await session.flush()
+
+    token.marketplace_account_id = account.id
+    await session.flush()
+    return account
