@@ -329,6 +329,8 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             def create(data=None, role="owner"):
                 return client.post(endpoint, json={"kind": "simple"} if data is None else data, headers=headers(role))
 
+            off_offer = f"{endpoint}/{uuid4()}/offers"
+            assert (await client.post(off_offer, json={"sku": "NOT-ENABLED"}, headers=headers("owner"))).status_code == 404
             assert (await create()).status_code == 404
             assert (await client.get(endpoint, headers=headers('owner'))).status_code == 404
             monkeypatch.setattr(config, "CATALOG_DRAFT_WRITE_ENABLED", True)
@@ -396,6 +398,38 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             ):
                 assert (await client.patch(update_url, json=payload, headers=headers("owner"))).status_code == 422
 
+            offer_url = f"{update_url}/offers"
+            offer_body = {"sku": "  QA-Test-01  "}
+            assert (await client.post(offer_url, json=offer_body)).status_code == 401
+            assert (await client.post(
+                offer_url, json=offer_body, headers={"Authorization": f"Bearer {demo_token}"},
+            )).status_code in {401, 403}
+            for denied_role in ("none", "expired", "future"):
+                assert (await client.post(offer_url, json=offer_body, headers=headers(denied_role))).status_code == 403
+            foreign_offer = await client.post(offer_url, json=offer_body, headers=headers("other"))
+            missing_offer = await client.post(
+                f"{endpoint}/{uuid4()}/offers", json=offer_body, headers=headers("other"),
+            )
+            assert foreign_offer.status_code == missing_offer.status_code == 404
+            assert foreign_offer.json()["error"] == missing_offer.json()["error"]
+            for payload in (
+                {}, {"sku": 123}, {"sku": " "}, {"sku": "x" * 129},
+                *({"sku": "QA-Test-01", field: "foreign"} for field in
+                  ("user_id", "product_id", "status", "version", "marketplace_account_id")),
+            ):
+                assert (await client.post(offer_url, json=payload, headers=headers("owner"))).status_code == 422
+            offer_created = await client.post(offer_url, json=offer_body, headers=headers("owner"))
+            assert offer_created.status_code == 201, offer_created.text
+            offer_id = UUID(offer_created.json()["id"])
+            assert offer_created.json() == {
+                "id": str(offer_id), "product_id": pid, "sku": "QA-Test-01", "status": "draft", "version": 1,
+            }
+            sku_conflict = await client.post(
+                f"{endpoint}/{created[1]['id']}/offers", json={"sku": " qa-test-01 "}, headers=headers("owner"),
+            )
+            assert sku_conflict.status_code == 409 and sku_conflict.json()["error"]["code"] == "SKU_CONFLICT"
+            assert (await client.get(update_url, headers=headers("owner"))).json() == created[0]
+
             amended = await client.patch(update_url, json={"expected_version": 1, "brand": None}, headers=headers("owner"))
             assert amended.status_code == 200 and amended.json()["version"] == 2 and amended.json()["brand"] is None
             assert amended.json()["title"] == "Новый товар"
@@ -412,6 +446,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             denied = await client.patch(update_url, json={"expected_version": 2, "title": "Без права"}, headers=headers("owner"))
             assert denied.status_code == 403
             assert (await client.get(update_url, headers=headers("owner"))).status_code == 403
+            assert (await client.post(offer_url, json={"sku": "NO-LONGER-GRANTED"}, headers=headers("owner"))).status_code == 403
             async with sessions() as db, db.begin():
                 grant = await db.get(TariffLimit, (tariff_id, "catalog_write"))
                 grant.limit_value = 1
@@ -431,7 +466,13 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert len(revisions) == 5
             assert all(rev.user_id == ids["owner"] and rev.actor_id == rev.user_id for rev in revisions)
             assert len({rev.request_id for rev in revisions}) == 5
-            assert await db.scalar(select(func.count(CatalogOffer.id)).where(CatalogOffer.user_id.in_(ids.values()))) == 0
+            offers = (await db.scalars(select(CatalogOffer).where(CatalogOffer.user_id.in_(ids.values())))).all()
+            assert [(offer.id, offer.user_id, offer.product_id, offer.sku_normalized, offer.status, offer.version)
+                    for offer in offers] == [(offer_id, ids["owner"], UUID(pid), "qa-test-01", "draft", 1)]
+            revision = await db.get(CatalogOfferRevision, (ids["owner"], offer_id, 1))
+            assert revision.actor_id == ids["owner"] and revision.snapshot == {
+                "sku": "QA-Test-01", "sku_normalized": "qa-test-01", "status": "draft",
+            }
     finally:
         await engine.dispose()
 

@@ -54,3 +54,19 @@ class CatalogDraftQuery(BaseModel):
     offset: int = Field(default=0, ge=0, le=10_000)
     kind: ProductKind | None = None
     q: str | None = Field(default=None, max_length=100)
+
+
+class CatalogOfferDraftCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    sku: str = Field(min_length=1, max_length=128)
+
+
+class CatalogOfferDraftResult(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    product_id: UUID
+    sku: str
+    status: Literal["draft"]
+    version: int
