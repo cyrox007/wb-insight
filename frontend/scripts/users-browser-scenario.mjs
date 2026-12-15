@@ -135,7 +135,11 @@ export async function checkUsers(browser, origin, width) {
         await expect(count).toHaveText('1–1 из 1')
         await expect(meta).toHaveText('Страница 1 из 1')
         await request({ search: 'user26', offset: 0 })
-        await view.getByLabel('Активность', { exact: true }).selectOption('true')
+        const activity = view.locator('label.cp-field-label').filter({
+            has: page.locator('span').filter({ hasText: /^Активность$/ }),
+        }).locator('select')
+        await expect(activity).toHaveCount(1)
+        await activity.selectOption('true')
         await expect(view.getByText('По выбранным условиям пользователей не найдено.')).toBeVisible()
         await request({ search: 'user26', active: 'true', offset: 0 })
         await reset.click()
