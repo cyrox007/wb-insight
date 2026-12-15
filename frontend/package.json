@@ -17,7 +17,8 @@
     "test:mail": "node --test scripts/test-mail-campaign-editor.mjs",
     "test:registration": "node --test scripts/test-registration-validation.mjs",
     "test:demo-presentation": "node --test scripts/test-demo-presentation.mjs",
-    "test:users": "node --test scripts/test-control-panel-user-list.mjs"
+    "test:users": "node --test scripts/test-control-panel-user-list.mjs",
+    "test:dashboard-presentation": "node --test scripts/test-dashboard-presentation.mjs"
   },
   "dependencies": {
     "axios": "^1.18.0",

@@ -90,6 +90,9 @@ jobs:
       - name: Проверка списка пользователей панели управления
         run: npm run test:users
 
+      - name: Проверка представления показателей основного экрана аналитики
+        run: npm run test:dashboard-presentation
+
       - name: Build
         run: npm run build
 
