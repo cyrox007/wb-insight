@@ -1,17 +1,20 @@
-"""Локальный каталог: запись черновика не запускает публикацию."""
+"""Локальный каталог черновиков, без публикации и запросов на площадки."""
 
 from datetime import datetime, timezone
+from typing import Annotated
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.dependencies import get_db_session
 from core.middleware import auth_middle
 from models.subscription_model import SubscriptionStatus
-from schemas.catalog import CatalogDraftCreate, CatalogDraftPatch, CatalogDraftResult
-from services.catalog_draft_service import CatalogDraftError, create_catalog_draft, update_catalog_draft
+from schemas.catalog import CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch, CatalogDraftQuery, CatalogDraftResult
+from services.catalog_draft_service import (
+    CatalogDraftError, create_catalog_draft, list_catalog_drafts, read_catalog_draft, update_catalog_draft,
+)
 from services.subscription_service import get_active_subscription
 from services.tariff_service import get_limit, get_tariff_by_id, is_system_tariff
 from settings import config
@@ -36,7 +39,7 @@ async def _catalog_actor(
     await auth_middle(request)
     identity = request.state.user
     if identity.get("type") != "access":
-        raise HTTPException(status_code=403, detail="Изменять каталог может только продавец")
+        raise HTTPException(status_code=403, detail="Каталог доступен только продавцу")
     try:
         user_id = UUID(str(identity.get("sub")))
     except (ValueError, TypeError):
@@ -54,7 +57,7 @@ async def _catalog_actor(
                 return user_id
     raise HTTPException(
         status_code=403,
-        detail={"code": "CATALOG_FORBIDDEN", "message": "Тариф не разрешает изменение каталога"},
+        detail={"code": "CATALOG_FORBIDDEN", "message": "Тариф не разрешает доступ к каталогу"},
     )
 
 
@@ -64,6 +67,33 @@ def _draft_error(exc: CatalogDraftError) -> JSONResponse:
         status_code=_STATUS_BY_CODE.get(exc.code, status.HTTP_422_UNPROCESSABLE_CONTENT),
         content=response_error(code=exc.code, message=str(exc), details=details),
     )
+
+
+@router.get("", response_model=CatalogDraftPage)
+async def list_products(
+    query: Annotated[CatalogDraftQuery, Query()],
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        items, has_more = await list_catalog_drafts(
+            session, owner_id=owner_id, limit=query.limit, offset=query.offset, kind=query.kind, q=query.q,
+        )
+        return {"items": items, "limit": query.limit, "offset": query.offset, "has_more": has_more}
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@router.get("/{product_id}", response_model=CatalogDraftResult)
+async def read_product(
+    product_id: UUID,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        return await read_catalog_draft(session, owner_id=owner_id, product_id=product_id)
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
 
 
 @router.post("", response_model=CatalogDraftResult, status_code=201)
