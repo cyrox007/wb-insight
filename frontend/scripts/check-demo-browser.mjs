@@ -233,9 +233,19 @@ async function compareImages(page, before, after) {
         const sizeB = [b.canvas.width, b.canvas.height]
         if (sizeA.some((size, index) => size !== sizeB[index])) return { sizeA, sizeB, different: null }
         let different = 0
+        let maxChannelDelta = 0
+        const bounds = [sizeA[0], sizeA[1], -1, -1]
         for (let i = 0; i < a.pixels.data.length; i += 4) {
-            if ([0, 1, 2, 3].some(offset => a.pixels.data[i + offset] !== b.pixels.data[i + offset])) {
+            const delta = Math.max(...[0, 1, 2, 3].map(offset => Math.abs(a.pixels.data[i + offset] - b.pixels.data[i + offset])))
+            if (delta !== 0) {
                 different++
+                maxChannelDelta = Math.max(maxChannelDelta, delta)
+                const x = (i / 4) % sizeA[0]
+                const y = Math.floor(i / 4 / sizeA[0])
+                bounds[0] = Math.min(bounds[0], x)
+                bounds[1] = Math.min(bounds[1], y)
+                bounds[2] = Math.max(bounds[2], x)
+                bounds[3] = Math.max(bounds[3], y)
                 a.pixels.data.set([255, 0, 0, 255], i)
             } else {
                 a.pixels.data[i + 3] = 90
@@ -243,8 +253,21 @@ async function compareImages(page, before, after) {
         }
         if (!different) return { sizeA, sizeB, different }
         a.ctx.putImageData(a.pixels, 0, 0)
-        return { sizeA, sizeB, different, diff: a.canvas.toDataURL('image/png').split(',')[1] }
+        return { sizeA, sizeB, different, maxChannelDelta, bounds, diff: a.canvas.toDataURL('image/png').split(',')[1] }
     }, { before: before.toString('base64'), after: after.toString('base64') })
+}
+
+// Снимок принимается только после двух последовательных побайтно одинаковых кадров.
+// Не подбираем кадр по исходной версии: стабилизация каждой сборки независима.
+async function stableScreenshot(target) {
+    const options = { animations: 'disabled', caret: 'hide', scale: 'css' }
+    let previous = await target.screenshot(options)
+    for (let attempt = 1; attempt < 3; attempt++) {
+        const current = await target.screenshot(options)
+        if (previous.equals(current)) return current
+        previous = current
+    }
+    throw new Error('Не удалось получить два одинаковых последовательных снимка за три попытки')
 }
 
 async function runVisual(browser, currentOrigin) {
@@ -272,8 +295,8 @@ async function runVisual(browser, currentOrigin) {
     const capture = variant => async (page, label, width, target) => {
         await page.evaluate(() => document.fonts.ready)
         for (const frame of page.frames()) await frame.evaluate(() => document.fonts.ready)
-        await target.screenshot({ path: join(output, variant, label + '-' + width + '.png'),
-            animations: 'disabled', caret: 'hide', scale: 'css' })
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+        await writeFile(join(output, variant, label + '-' + width + '.png'), await stableScreenshot(target))
     }
     try {
         const baselineOrigin = 'http://127.0.0.1:' + baselineServer.httpServer.address().port
@@ -323,7 +346,11 @@ const server = await preview({ configFile: false, preview: { host: '127.0.0.1', 
 let browser
 try {
     const origin = 'http://127.0.0.1:' + server.httpServer.address().port
-    browser = await chromium.launch({ executablePath: process.env.WB_QA_BROWSER || undefined })
+    browser = await chromium.launch({
+        executablePath: process.env.WB_QA_BROWSER || undefined,
+        // В парном режиме используем программную отрисовку, одинаковую для обеих сборок.
+        ...(visualOnly ? { args: ['--disable-gpu'] } : {}),
+    })
     if (visualOnly) {
         await runVisual(browser, origin)
     } else if (mailOnly) {
