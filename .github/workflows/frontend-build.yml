@@ -112,6 +112,10 @@ jobs:
         timeout-minutes: 3
         run: npm run check:users-browser
 
+      - name: Браузерная проверка профиля продавца
+        timeout-minutes: 3
+        run: npm run check:profile-browser
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
