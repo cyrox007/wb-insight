@@ -10,7 +10,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from models.catalog import CatalogOffer, CatalogProduct, CatalogProductRevision
+from models.catalog import CatalogOffer, CatalogOfferRevision, CatalogProduct, CatalogProductRevision
 from models.users_model import User
 from services import catalog_draft_service as drafts
 from settings import config
@@ -432,5 +432,120 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert all(rev.user_id == ids["owner"] and rev.actor_id == rev.user_id for rev in revisions)
             assert len({rev.request_id for rev in revisions}) == 5
             assert await db.scalar(select(func.count(CatalogOffer.id)).where(CatalogOffer.user_id.in_(ids.values()))) == 0
+    finally:
+        await engine.dispose()
+
+
+async def test_offer_draft_sku_scope_history_and_atomicity():
+    engine = _draft_test_engine()
+    try:
+        async with engine.connect() as connection:
+            outer = await connection.begin()
+            async with AsyncSession(bind=connection, join_transaction_mode="create_savepoint") as session:
+                owner, other = _seller_fixture(), _seller_fixture()
+                inactive = _seller_fixture(is_active=False)
+                demo = _seller_fixture(account_kind="showcase_demo")
+                session.add_all((owner, other, inactive, demo))
+                await session.flush()
+                products = [CatalogProduct(user_id=owner.id, kind=kind) for kind in
+                            ("simple", "variable", "fixed_bundle", "variable_bundle")]
+                active = CatalogProduct(user_id=owner.id, kind="simple", status="active")
+                archived = CatalogProduct(user_id=owner.id, kind="simple", status="archived")
+                other_product = CatalogProduct(user_id=other.id, kind="variable")
+                session.add_all([*products, active, archived, other_product])
+                await session.flush()
+                request_id = uuid4()
+
+                async def create(sku: str, **overrides):
+                    args = dict(owner_id=owner.id, product_id=products[0].id, request_id=request_id, sku=sku)
+                    return await drafts.create_catalog_offer_draft(session, **(args | overrides))
+
+                async def rejects(code, sku, **overrides):
+                    with pytest.raises(drafts.CatalogDraftError) as error:
+                        await create(sku, **overrides)
+                    assert error.value.code == code
+
+                first = await create(" \t SKU-01 \r\n")
+                assert (first.sku, first.sku_normalized, first.status, first.version) == ("SKU-01", "sku-01", "draft", 1)
+                history = await session.get(CatalogOfferRevision, (owner.id, first.id, 1))
+                assert (history.actor_id, history.request_id, history.action) == (owner.id, request_id, "create")
+                assert history.snapshot == {"sku": "SKU-01", "sku_normalized": "sku-01", "status": "draft"}
+                first_id = first.id
+                first.status = "archived"
+                await session.flush()
+                await rejects("SKU_CONFLICT", "sku-01", product_id=products[1].id)
+                same = await create("sku-01", owner_id=other.id, product_id=other_product.id)
+                assert same.sku_normalized == "sku-01" and same.id != first_id
+                for index, product in enumerate(products[1:], start=2):
+                    offer = await create(f"SKU-{index:02}", product_id=product.id)
+                    assert offer.product_id == product.id and offer.version == 1
+                for target in (active.id, archived.id, other_product.id, uuid4()):
+                    await rejects("PRODUCT_NOT_FOUND", "NEW", product_id=target)
+                for denied in (inactive.id, demo.id):
+                    await rejects("CATALOG_FORBIDDEN", "NEW", owner_id=denied)
+                for sku in ("", " \t", "\u00a0", "a\0b", "a\nb", "\ud800", "X" * 129):
+                    await rejects("INVALID_SKU", sku)
+
+                with pytest.raises(IntegrityError, match="неизменяема"):
+                    async with session.begin_nested():
+                        await session.execute(update(CatalogOfferRevision).where(
+                            CatalogOfferRevision.offer_id == first_id,
+                        ).values(action="changed"))
+                # Если запись истории не удалась, пара предложение/версия должна исчезнуть целиком.
+                await session.execute(text("""
+                    CREATE FUNCTION test_reject_offer_history() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'fixture-history-failure' USING ERRCODE = '23514'; END; $$;
+                """))
+                await session.execute(text("""
+                    CREATE TRIGGER test_reject_offer_history BEFORE INSERT ON catalog_offer_revisions
+                    FOR EACH ROW EXECUTE FUNCTION test_reject_offer_history()
+                """))
+                with pytest.raises(IntegrityError, match="fixture-history-failure"):
+                    await create("SHOULD-ROLL-BACK")
+                assert await session.scalar(select(CatalogOffer.id).where(
+                    CatalogOffer.sku_normalized == "should-roll-back",
+                )) is None
+                assert await session.scalar(select(func.count()).select_from(CatalogOfferRevision).where(
+                    CatalogOfferRevision.user_id.in_((owner.id, other.id)),
+                )) == 5
+            await outer.rollback()
+    finally:
+        await engine.dispose()
+
+
+async def test_offer_draft_concurrent_duplicate_on_different_products():
+    engine = _draft_test_engine()
+    owner = _seller_fixture()
+    owner_id = owner.id
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session, session.begin():
+            session.add(owner)
+            await session.flush()
+            products = [CatalogProduct(user_id=owner_id, kind="variable") for _ in range(2)]
+            session.add_all(products)
+            await session.flush()
+            ids = [p.id for p in products]
+
+        async def create(product_id, sku):
+            try:
+                async with AsyncSession(engine, expire_on_commit=False) as session, session.begin():
+                    await drafts.create_catalog_offer_draft(
+                        session, owner_id=owner_id, product_id=product_id, request_id=uuid4(), sku=sku,
+                    )
+                return "created"
+            except drafts.CatalogDraftError as exc:
+                return exc.code
+
+        results = await asyncio.wait_for(
+            asyncio.gather(create(ids[0], "RACE"), create(ids[1], " race ")), timeout=10,
+        )
+        assert sorted(results) == ["SKU_CONFLICT", "created"]
+        async with AsyncSession(engine) as session:
+            assert await session.scalar(select(func.count()).select_from(CatalogOffer).where(
+                CatalogOffer.user_id == owner_id,
+            )) == 1
+            assert await session.scalar(select(func.count()).select_from(CatalogOfferRevision).where(
+                CatalogOfferRevision.user_id == owner_id,
+            )) == 1
     finally:
         await engine.dispose()

@@ -3,9 +3,10 @@
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from models.catalog import CatalogProduct, CatalogProductRevision
+from models.catalog import CatalogOffer, CatalogOfferRevision, CatalogProduct, CatalogProductRevision
 from models.users_model import User
 
 
@@ -162,3 +163,43 @@ async def update_catalog_draft(
             setattr(product, name, value)
         product.version += 1
         return await _save_revision(session, product, request_id, "edit")
+
+
+async def create_catalog_offer_draft(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, request_id: UUID, sku: str,
+) -> CatalogOffer:
+    """Создаёт локальное предложение. Вызывающий код проверяет право каталога и завершает транзакцию."""
+    _require_request_id(request_id)
+    if not isinstance(sku, str):
+        raise CatalogDraftError("INVALID_SKU", "SKU должен быть строкой")
+    sku = sku.strip(" \t\r\n\v\f")
+    if not sku.strip() or len(sku) > 128 or any(
+        ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF for char in sku
+    ):
+        raise CatalogDraftError("INVALID_SKU", "Укажите корректный SKU длиной до 128 символов")
+
+    try:
+        async with session.begin_nested():
+            await _require_active_seller(session, owner_id)
+            product = await session.scalar(
+                _own_drafts(owner_id).where(CatalogProduct.id == product_id)
+                .with_for_update().execution_options(populate_existing=True)
+            )
+            if product is None:
+                raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
+            offer = CatalogOffer(user_id=owner_id, product_id=product.id, sku=sku)
+            session.add(offer)
+            await session.flush()
+            session.add(CatalogOfferRevision(
+                user_id=owner_id, offer_id=offer.id, version=offer.version,
+                actor_id=owner_id, request_id=request_id, action="create",
+                snapshot={"sku": offer.sku, "sku_normalized": offer.sku_normalized, "status": offer.status},
+            ))
+            await session.flush()
+            return offer
+    except IntegrityError as exc:
+        # asyncpg stores PostgreSQL's structured constraint name on the original error.
+        original = getattr(exc.orig, "__cause__", None)
+        if getattr(original, "constraint_name", None) == "uq_catalog_offers_owner_sku":
+            raise CatalogDraftError("SKU_CONFLICT", "Такой SKU уже есть в вашем каталоге") from None
+        raise

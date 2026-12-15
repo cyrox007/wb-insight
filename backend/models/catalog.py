@@ -100,3 +100,25 @@ class CatalogProductRevision(Database.Base):
     action: Mapped[str] = mapped_column(String(32))
     snapshot: Mapped[dict] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class CatalogOfferRevision(Database.Base):
+    """Неизменяемый снимок SKU и состояния предложения."""
+
+    __tablename__ = "catalog_offer_revisions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ("user_id", "offer_id"), ("catalog_offers.user_id", "catalog_offers.id"),
+            name="fk_catalog_offer_revisions_owner_offer",
+        ),
+        CheckConstraint("version > 0", name="ck_catalog_offer_revisions_version"),
+    )
+
+    user_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    offer_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    actor_id: Mapped[UUID] = mapped_column(Uuid)
+    request_id: Mapped[UUID] = mapped_column(Uuid)
+    action: Mapped[str] = mapped_column(String(32))
+    snapshot: Mapped[dict] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
