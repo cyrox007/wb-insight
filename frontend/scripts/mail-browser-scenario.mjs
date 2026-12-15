@@ -4,6 +4,9 @@ import { expect } from 'playwright/test'
 const token = 'mail-browser-fixture'
 const actor = { id: 'mail-admin-fixture', full_name: 'Тестовый администратор', email: 'admin@example.invalid', roles: ['admin'] }
 const mailPath = '/api/control-panel/mail'
+// Playwright с serviceWorkers: 'block' обращается к Navigator в изолированных iframe.
+// Разрешено только это точное сообщение о штатном запрете; прочие ошибки остаются фатальными.
+const sandboxServiceWorkerError = "Failed to read the 'serviceWorker' property from 'Navigator': Service worker is disabled because the context is sandboxed and lacks the 'allow-same-origin' flag."
 const campaign = {
     id: 'draft-fixture', name: 'Тестовый черновик', subject: 'Тестовая тема', body_html: '<p>Сохранённое письмо</p>',
     status: 'draft', audience_count: 0, sent_count: 0, failed_count: 0, suppressed_count: 0,
@@ -83,6 +86,7 @@ export async function checkMail(browser, origin, width) {
         await view.locator('.campaign-row').click()
         const detail = view.locator('.mail-detail')
         await expect(detail.getByRole('heading', { name: campaign.name, exact: true })).toBeVisible()
+        await expect(detail.locator('iframe[title="Предпросмотр кампании"]')).toHaveAttribute('sandbox', '')
         await expect(detail.frameLocator('iframe[title="Предпросмотр кампании"]').getByText('Сохранённое письмо', { exact: true })).toBeVisible()
         await expect(detail.getByText('Сообщений ещё нет.', { exact: true })).toBeVisible()
         await expect.poll(() => observed.some(entry => entry.path === mailPath + '/campaigns/' + campaign.id + '/messages')).toBe(true)
@@ -169,7 +173,7 @@ export async function checkMail(browser, origin, width) {
         assert.deepEqual(observed.filter(entry => entry.method !== 'GET').map(entry => entry.method + ' ' + entry.path),
             ['POST /api/auth/refresh', ...Array(3).fill('POST ' + mailPath + '/audience/preview')])
         assert.deepEqual(unexpected, [])
-        assert.deepEqual(pageErrors, [])
+        assert.deepEqual(pageErrors.filter(message => message !== sandboxServiceWorkerError), [])
         console.log(width + 'px: черновики, шаблон, предпросмотр, аудитория, ошибки и запрет отправки')
     } finally {
         releaseList()

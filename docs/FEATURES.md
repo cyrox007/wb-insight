@@ -113,6 +113,23 @@ Control Panel (`/control-panel`) доступен административны
 
 Загрузка, выбранная кампания, фильтры, пагинация и предпросмотр аудитории выделены в `useMailCampaignList.js`. Страница координирует редактор, шлюз и список, сохраняет действия запуска, остановки, планирования и тестовой отправки. Существующий `npm run test:mail` проверяет загрузку, границы страниц, ошибки и сброс общих полей при выборе кампании; никаких реальных отправок в тестах нет.
 
+## Техническая сверка декомпозиции фронтенда (#261)
+
+Срез: исходный коммит `2207cb77a51284d57879513e94027a12338b470b` (до #261) и `87e710e8bfa4706c77ba36666071ca14fae74677` (после шести итераций). Размеры — число строк исходного SFC, включая завершающую пустую строку. Сравнение полных блоков template и style для каждой строки таблицы дало посимвольное совпадение.
+
+| Область | Строки до → после | Граница выделенного кода и вызовы | Состояние / зависимости и оформление | Проверки |
+| --- | ---: | --- | --- | --- |
+| Dashboard/Profile | 1119 → 650 | useProfileSettings, useProfileConnections, useProfileCosts, useProfileExpenses: персональные данные/email, подключения/тарифы, версии цены/CSV, расходы/фильтр; ProfileServices и SellerInputsService | auth store, маршрут, доступные кабинеты, notify; загрузка профиля/товаров/расходов, пустые списки и ошибки; --card-bg, --border-color, --radius | test:profile (7), check:profile-browser |
+| ControlPanel/Mail | 1039 → 698 | useMailCampaignEditor, useMailGateway, useMailCampaignList: шаблоны/сегмент/сохранение, конфигурация/диагностика, список/журнал; CP_Mail | общие meta, выбранная кампания и предпросмотр; загрузка, пустой журнал, ошибки; --card-bg, --danger-color, --success-color | test:mail (14), check:mail-browser |
+| RegistrationModal | 1460 → 1220 | useRegistrationValidation: шаги, поля, форматирование, проверки email/телефона/ИНН, согласия; AuthService | props/isOpen, emit close/switch-to-login/success, форма, errors, computed; --border-color, --warning-color, --accent-color | test:registration (5), check:registration-browser |
+| HomePage | 835 → 775 | useDemoPresentation: метрики шести разделов, статусы и форматирование; сетевой доступ остаётся в demo store | useDemoStore, период, loading/empty/error; --text-color, --card-bg, --accent-color | test:demo-presentation (7), check:demo-browser |
+| ControlPanel/Users | 989 → 885 | useControlPanelUserList: фильтры, сортировка, задержка, пагинация и защита от устаревших ответов; CP_Users | auth store, router, loading/empty/error; --border-color, --success-color, --danger-color | test:users (6), check:users-browser |
+| Dashboard/Main | 962 → 886 | useDashboardPresentation: KPI, динамика, форматы; DashboardService остаётся на странице | состояние синхронизации, выбранный кабинет, период, ошибки и отсутствие данных; --content-width, --card-bg, --text-muted | test:dashboard-presentation (6), check:seller-browser |
+
+Маршрутные компоненты не получили новых props/emits; регистрация сохраняет прежний внешний интерфейс. Общая логика выбора кабинета не изменена: существующая функция connectionStatus только экспортирована для переиспользования. В diff #261 нет изменений backend-реализации, клиентов API, session store, маршрутов, зависимостей или lock-файла. Обновлены статические проверки расположения вызовов после выделения composables. 11 выделенных модулей покрыты шестью наборами тестов, 45 тестов прошли в Frontend build коммита 87e710e. Тесты запускаются реальным Vue и Chromium в существующем CI, без реальных операций записи. Скрипты lint/typecheck не объявлены без соответствующих инструментов.
+
+Ограничения сверки: исторические baseline-скриншоты до декомпозиции и их парное сравнение с текущей сборкой не представлены; посимвольное совпадение шаблонов/стилей и зелёные функциональные тесты не заменяют визуальную проверку. Шесть вертикальных итераций размещены отдельными коммитами в одном открытом PR #355 по указанию работать в текущей ветке, а не в шести отдельных PR. Сессионное хранилище не перерабатывалось, поскольку текущая работа ограничена валидацией формы. Внешняя приёмка и выпуск не входят в проверку. Общая задача #261 остаётся открытой до устранения оставшихся проверяемых несоответствий.
+
 ## Operations
 
 Проект имеет liveness/readiness endpoints, operational monitoring, alerts baseline и encrypted PostgreSQL backup/restore scripts.
