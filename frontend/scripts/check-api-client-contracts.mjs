@@ -94,6 +94,7 @@ const tariffsPageSource = fs.readFileSync(tariffsPagePath, 'utf8')
 const cpTariffsSource = fs.readFileSync(cpTariffsPath, 'utf8')
 const paymentsSource = fs.readFileSync(paymentsPath, 'utf8')
 const registrationSource = fs.readFileSync(registrationPath, 'utf8')
+const registrationValidationSource = fs.readFileSync(path.join(root, 'composables/useRegistrationValidation.js'), 'utf8')
 const sellerProfileSource = fs.readFileSync(sellerProfilePath, 'utf8')
 const profileSettingsSource = fs.readFileSync(path.join(root, 'composables/useProfileSettings.js'), 'utf8')
 const profileConnectionsSource = fs.readFileSync(path.join(root, 'composables/useProfileConnections.js'), 'utf8')
@@ -293,19 +294,23 @@ for (const check of paymentProviderUiChecks) {
 
 const registrationPreflightChecks = [
   {
+    ok: registrationSource.includes('useRegistrationValidation({ formData, errors, currentStep, steps, isLegalEntity, AuthService })'),
+    message: 'Форма регистрации должна подключать существующие проверки полей и согласий.',
+  },
+  {
     ok:
-      registrationSource.includes('Не удалось проверить email. Повторите попытку.') &&
-      registrationSource.includes('Не удалось проверить ИНН. Повторите попытку.'),
+      registrationValidationSource.includes('Не удалось проверить email. Повторите попытку.') &&
+      registrationValidationSource.includes('Не удалось проверить ИНН. Повторите попытку.'),
     message: 'Email и ИНН availability-проверки должны закрывать шаг регистрации при сетевой ошибке.',
   },
   {
     ok:
-      registrationSource.includes('Не удалось проверить номер телефона. Повторите попытку.') &&
-      registrationSource.includes('value = value.slice(0, 10)'),
+      registrationValidationSource.includes('Не удалось проверить номер телефона. Повторите попытку.') &&
+      registrationValidationSource.includes('value = value.slice(0, 10)'),
     message: 'Телефон должен fail-closed проверяться и ограничиваться десятью локальными цифрами.',
   },
   {
-    ok: !registrationSource.includes('console.log(value)'),
+    ok: !registrationSource.includes('console.log(value)') && !registrationValidationSource.includes('console.log(value)'),
     message: 'Форма регистрации не должна выводить номер телефона в browser console.',
   },
 ]

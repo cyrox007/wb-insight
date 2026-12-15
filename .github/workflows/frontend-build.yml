@@ -81,6 +81,9 @@ jobs:
       - name: Проверка редактора черновиков рассылок
         run: npm run test:mail
 
+      - name: Проверка полей и согласий регистрации
+        run: npm run test:registration
+
       - name: Build
         run: npm run build
 
