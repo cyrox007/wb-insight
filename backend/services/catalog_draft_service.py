@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from sqlalchemy import select, true
+from sqlalchemy import func, select, true
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -128,6 +128,59 @@ async def list_catalog_offer_drafts(
         raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
     items = [item for _, item in rows if item is not None]
     return items[:limit], len(items) > limit
+
+
+async def preview_catalog_draft_archive(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID,
+) -> dict:
+    await _require_active_seller(session, owner_id, lock=False)
+    own_offers = (
+        CatalogOffer.user_id == CatalogProduct.user_id,
+        CatalogOffer.product_id == CatalogProduct.id,
+    )
+    # Один снимок PostgreSQL для версии товара, предложений и обеих историй.
+    offer_counts = (
+        select(
+            *(func.count().filter(CatalogOffer.status == state, CatalogOffer.deleted_at.is_(None)).label(state)
+              for state in ("draft", "active", "archived")),
+            func.count().filter(CatalogOffer.deleted_at.is_not(None)).label("deleted"),
+        ).where(*own_offers).correlate(CatalogProduct).lateral()
+    )
+    product_revisions = (
+        select(func.count()).select_from(CatalogProductRevision).where(
+            CatalogProductRevision.user_id == CatalogProduct.user_id,
+            CatalogProductRevision.product_id == CatalogProduct.id,
+        ).correlate(CatalogProduct).scalar_subquery()
+    )
+    offer_revisions = (
+        select(func.count()).select_from(CatalogOffer).join(
+            CatalogOfferRevision,
+            (CatalogOfferRevision.user_id == CatalogOffer.user_id)
+            & (CatalogOfferRevision.offer_id == CatalogOffer.id),
+        ).where(*own_offers).correlate(CatalogProduct).scalar_subquery()
+    )
+    stmt = (
+        _own_drafts(owner_id).where(CatalogProduct.id == product_id)
+        .with_only_columns(
+            CatalogProduct.id, CatalogProduct.version,
+            offer_counts.c.draft, offer_counts.c.active, offer_counts.c.archived, offer_counts.c.deleted,
+            product_revisions.label("product_revisions"), offer_revisions.label("offer_revisions"),
+        )
+        .join(offer_counts, true())
+    )
+    row = (await session.execute(stmt)).one_or_none()
+    if row is None:
+        raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
+    return {
+        "product_id": row.id,
+        "product_version": row.version,
+        "offers_by_status": {state: getattr(row, state) for state in ("draft", "active", "archived", "deleted")},
+        "product_revisions": row.product_revisions,
+        "offer_revisions": row.offer_revisions,
+        # Не выводим отсутствие зависимостей из отсутствия связей в текущей схеме.
+        "unchecked_dependencies": ["marketplace_bindings", "bundles", "collections", "costs", "facts"],
+        "marketplace_sales_checked": False,
+    }
 
 
 async def _append_revision(
