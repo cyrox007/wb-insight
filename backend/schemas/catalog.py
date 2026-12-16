@@ -134,7 +134,7 @@ class CatalogProductRevisionSnapshot(BaseModel):
     manufacturer: str | None = None
 
 
-class CatalogProductRevisionResult(BaseModel):
+class CatalogRevisionResult(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     version: int
@@ -142,11 +142,33 @@ class CatalogProductRevisionResult(BaseModel):
     request_id: UUID
     action: str
     created_at: datetime
+
+
+class CatalogProductRevisionResult(CatalogRevisionResult):
     snapshot: CatalogProductRevisionSnapshot
 
 
 class CatalogProductRevisionPage(BaseModel):
     items: list[CatalogProductRevisionResult]
+    limit: int
+    offset: int
+    has_more: bool
+
+
+class CatalogOfferRevisionSnapshot(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    sku: str | None = None
+    sku_normalized: str | None = None
+    status: Literal["draft", "active", "archived"] | None = None
+
+
+class CatalogOfferRevisionResult(CatalogRevisionResult):
+    snapshot: CatalogOfferRevisionSnapshot
+
+
+class CatalogOfferRevisionPage(BaseModel):
+    items: list[CatalogOfferRevisionResult]
     limit: int
     offset: int
     has_more: bool

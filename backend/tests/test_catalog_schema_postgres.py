@@ -339,6 +339,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                 f"{endpoint}/{uuid4()}/preview-delete", headers=headers("owner"),
             )).status_code == 404
             assert (await client.get(f"{endpoint}/{uuid4()}/revisions", headers=headers("owner"))).status_code == 404
+            assert (await client.get(f"{endpoint}/{uuid4()}/offers/{uuid4()}/revisions", headers=headers("owner"))).status_code == 404
             assert (await create()).status_code == 404
             assert (await client.post(
                 f"{endpoint}/{uuid4()}/archive", json={"expected_version": 1}, headers=headers("owner"),
@@ -471,6 +472,66 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                                       headers=headers("owner"))
             assert noop.status_code == 200 and noop.json() == changed
 
+            offer_history_url = f"{offer_edit}/revisions"
+
+            async def offer_history(url=offer_history_url, role="owner", params=None):
+                return await client.get(url, headers=headers(role), params=params)
+
+            assert (await client.get(offer_history_url)).status_code == 401
+            assert (await client.get(offer_history_url, headers={
+                "Authorization": f"Bearer {demo_token}",
+            })).status_code in {401, 403}
+            for denied_role in ("none", "expired", "future"):
+                assert (await offer_history(role=denied_role)).status_code == 403
+            missing_offer_history = await offer_history(f"{offer_url}/{uuid4()}/revisions")
+            assert missing_offer_history.status_code == 404
+            assert missing_offer_history.json()["error"]["code"] == "OFFER_NOT_FOUND"
+            for inaccessible, role in (
+                (offer_history_url, "other"),
+                (f"{endpoint}/{created[1]['id']}/offers/{offer_id}/revisions", "owner"),
+                (f"{endpoint}/{uuid4()}/offers/{offer_id}/revisions", "owner"),
+            ):
+                hidden_history = await offer_history(inaccessible, role=role)
+                assert hidden_history.status_code == 404
+                assert hidden_history.json()["error"] == missing_offer_history.json()["error"]
+            for params in ({"limit": 0}, {"limit": 101}, {"offset": -1}, {"offset": 10_001},
+                           {"user_id": str(ids["other"])}, {"offer_id": str(uuid4())}):
+                assert (await offer_history(params=params)).status_code == 422
+            offer_first_reply = await offer_history(params={"limit": 1})
+            assert offer_first_reply.status_code == 200
+            assert offer_first_reply.headers["cache-control"] == "private, no-store"
+            offer_first_history = offer_first_reply.json()
+            offer_second_history = (await offer_history(params={"limit": 1, "offset": 1})).json()
+            assert offer_first_history["has_more"] is True and offer_second_history["has_more"] is False
+            assert (offer_first_history["limit"], offer_first_history["offset"], offer_second_history["offset"]) == (1, 0, 1)
+            saved_offer_history = offer_first_history["items"] + offer_second_history["items"]
+            assert [(item["version"], item["action"]) for item in saved_offer_history] == [(2, "edit"), (1, "create")]
+            assert [item["snapshot"] for item in saved_offer_history] == [
+                {"sku": "QA-Test-02", "sku_normalized": "qa-test-02", "status": "draft"},
+                {"sku": "QA-Test-01", "sku_normalized": "qa-test-01", "status": "draft"},
+            ]
+            assert all(item["actor_id"] == str(ids["owner"]) and set(item) == {
+                "version", "actor_id", "request_id", "action", "created_at", "snapshot",
+            } for item in saved_offer_history)
+            assert saved_offer_history[0]["request_id"] != saved_offer_history[1]["request_id"]
+            assert (await offer_history(params={"offset": 10_000})).json() == {
+                "items": [], "limit": 30, "offset": 10_000, "has_more": False,
+            }
+            assert (await offer_history()).json()["items"] == saved_offer_history
+            async with sessions() as db, db.begin():
+                hidden_offer = await db.get(CatalogOffer, offer_id)
+                hidden_offer.deleted_at = now
+            assert (await offer_history()).json()["error"] == missing_offer_history.json()["error"]
+            async with sessions() as db, db.begin():
+                hidden_offer = await db.get(CatalogOffer, offer_id)
+                hidden_offer.deleted_at = None
+                hidden_parent = await db.get(CatalogProduct, UUID(pid))
+                hidden_parent.deleted_at = now
+            assert (await offer_history()).json()["error"] == missing_offer_history.json()["error"]
+            async with sessions() as db, db.begin():
+                hidden_parent = await db.get(CatalogProduct, UUID(pid))
+                hidden_parent.deleted_at = None
+
             async def offer_page(url=offer_url, role="owner", params=None):
                 return await client.get(url, headers=headers(role), params=params)
 
@@ -599,6 +660,10 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                        and item["status"] == "draft" and item["product_id"] == pid
                        for item in page1["items"] + page2["items"])
             assert page1 == (await offer_page(params={"limit": 2})).json()
+            empty_offer_history = await offer_history(f"{offer_url}/{fixtures[0][0]}/revisions")
+            assert empty_offer_history.status_code == 200 and empty_offer_history.json() == {
+                "items": [], "limit": 30, "offset": 0, "has_more": False,
+            }
             assert (await offer_page(params={"offset": 10_000})).json()["items"] == []
             assert [item["id"] for item in (await offer_page(other_product_url)).json()["items"]] == [
                 str(fixtures[-1][0]),
@@ -716,6 +781,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (await offer_page()).status_code == 403
             assert (await archive_preview()).status_code == 403
             assert (await revision_page()).status_code == 403
+            assert (await offer_history()).status_code == 403
             assert (await archive(2)).status_code == 403
             async with sessions() as db, db.begin():
                 grant = await db.get(TariffLimit, (tariff_id, "catalog_write"))
@@ -738,6 +804,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert archived_history.status_code == 200
             assert [(item["version"], item["action"]) for item in archived_history.json()["items"]] == [(3, "archive"), (2, "edit"), (1, "create")]
             assert archived_history.json()["items"][0]["snapshot"]["status"] == "archived"
+            assert (await offer_history()).json()["items"] == saved_offer_history
             assert (await client.get(update_url, headers=headers("owner"))).status_code == 404
             assert (await offer_page()).status_code == 404
             assert (await archive_preview()).status_code == 404
@@ -792,6 +859,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert history[-1] == initial_revision
             assert history[0]["snapshot"]["status"] == "draft" and history[0]["snapshot"]["brand"] is None
             assert history_first == (await revision_page(params={"limit": 2})).json()
+            assert (await offer_history()).json()["items"] == saved_offer_history
             listing = await client.get(endpoint, headers=headers("owner"))
             assert listing.status_code == 200 and pid in [row["id"] for row in listing.json()["items"]]
             assert (await offer_page()).json()["items"] == [changed]

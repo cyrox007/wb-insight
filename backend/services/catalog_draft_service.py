@@ -166,6 +166,45 @@ async def list_catalog_product_revisions(
     return items[:limit], len(items) > limit
 
 
+async def list_catalog_offer_revisions(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, offer_id: UUID, limit: int, offset: int,
+) -> tuple[list[CatalogOfferRevision], bool]:
+    """Читает историю своего предложения в черновике или архиве без изменений."""
+    _validate_page(limit, offset)
+    await _require_active_seller(session, owner_id, lock=False)
+    page = (
+        select(CatalogOfferRevision)
+        .where(
+            CatalogOfferRevision.user_id == CatalogOffer.user_id,
+            CatalogOfferRevision.offer_id == CatalogOffer.id,
+        )
+        .correlate(CatalogOffer)
+        .order_by(CatalogOfferRevision.version.desc())
+        .offset(offset).limit(limit + 1)
+        .lateral()
+    )
+    revision = aliased(CatalogOfferRevision, page)
+    stmt = (
+        _own_products(owner_id).where(
+            CatalogProduct.id == product_id, CatalogProduct.status.in_(("draft", "archived")),
+        )
+        .join(CatalogOffer, (CatalogOffer.user_id == CatalogProduct.user_id)
+              & (CatalogOffer.product_id == CatalogProduct.id))
+        .where(
+            CatalogOffer.id == offer_id, CatalogOffer.deleted_at.is_(None),
+            CatalogOffer.status.in_(("draft", "archived")),
+        )
+        .with_only_columns(CatalogOffer.id, revision, maintain_column_froms=True)
+        .outerjoin(revision, true())
+        .order_by(revision.version.desc())
+    )
+    rows = (await session.execute(stmt)).all()
+    if not rows:
+        raise CatalogDraftError("OFFER_NOT_FOUND", "Предложение не найдено")
+    items = [item for _, item in rows if item is not None]
+    return items[:limit], len(items) > limit
+
+
 async def _catalog_draft_dependencies(
     session: AsyncSession, *, owner_id: UUID, product_id: UUID, for_deletion: bool = False,
 ) -> dict:
