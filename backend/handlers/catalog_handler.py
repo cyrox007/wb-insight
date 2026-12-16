@@ -12,13 +12,13 @@ from core.dependencies import get_db_session
 from core.middleware import auth_middle
 from models.subscription_model import SubscriptionStatus
 from schemas.catalog import (
-    CatalogActivationPreview, CatalogArchivePreview, CatalogArchiveResult, CatalogDeletePreview, CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch,
+    CatalogActivationPreview, CatalogActivationResult, CatalogArchivePreview, CatalogArchiveResult, CatalogDeletePreview, CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch,
     CatalogDraftQuery, CatalogDraftResult,
     CatalogOfferDraftCreate, CatalogOfferDraftPage, CatalogOfferDraftPatch, CatalogOfferDraftResult, CatalogOfferRevisionPage,
     CatalogPageQuery, CatalogProductRevisionPage, CatalogProductVersionCommand,
 )
 from services.catalog_draft_service import (
-    CatalogDraftError, archive_catalog_draft, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
+    CatalogDraftError, activate_catalog_draft, archive_catalog_draft, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
     list_catalog_offer_drafts, list_catalog_offer_revisions, list_catalog_product_revisions,
     preview_catalog_draft_activation, preview_catalog_draft_archive, preview_catalog_draft_delete,
     read_catalog_draft, restore_catalog_draft, update_catalog_draft, update_catalog_offer_draft,
@@ -36,6 +36,7 @@ _STATUS_BY_CODE = {
     "PRODUCT_NOT_FOUND": status.HTTP_404_NOT_FOUND,
     "VERSION_CONFLICT": status.HTTP_409_CONFLICT,
     "PRODUCT_NOT_DRAFT": status.HTTP_409_CONFLICT,
+    "PRODUCT_NOT_READY": status.HTTP_409_CONFLICT,
     "PRODUCT_NOT_RESTORABLE": status.HTTP_409_CONFLICT,
     "SKU_CONFLICT": status.HTTP_409_CONFLICT,
 }
@@ -167,6 +168,27 @@ async def preview_delete(
         result = await preview_catalog_draft_delete(session, owner_id=owner_id, product_id=product_id)
         response.headers["Cache-Control"] = "private, no-store"
         return result
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@router.post("/{product_id}/activate", response_model=CatalogActivationResult)
+async def activate_product(
+    product_id: UUID,
+    payload: CatalogProductVersionCommand,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        product, offer = await activate_catalog_draft(
+            session, owner_id=owner_id, product_id=product_id, request_id=uuid4(),
+            expected_version=payload.expected_version,
+        )
+        return {
+            "id": product.id, "status": product.status, "version": product.version,
+            "offer_id": offer.id, "offer_version": offer.version,
+            "marketplace_operation_performed": False,
+        }
     except CatalogDraftError as exc:
         return _draft_error(exc)
 

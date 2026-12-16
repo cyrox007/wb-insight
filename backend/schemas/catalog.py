@@ -99,6 +99,15 @@ class CatalogProductVersionCommand(BaseModel):
     expected_version: Annotated[int, Field(ge=1, le=2_147_483_647)]
 
 
+class CatalogActivationResult(BaseModel):
+    id: UUID
+    status: Literal["active"]
+    version: int
+    offer_id: UUID
+    offer_version: int
+    marketplace_operation_performed: Literal[False]
+
+
 class CatalogArchiveResult(BaseModel):
     id: UUID
     status: Literal["archived"]

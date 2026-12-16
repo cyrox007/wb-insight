@@ -450,6 +450,44 @@ async def archive_catalog_draft(
         return await _save_revision(session, product, request_id, "archive")
 
 
+async def activate_catalog_draft(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, request_id: UUID,
+    expected_version: int,
+) -> tuple[CatalogProduct, CatalogOffer]:
+    """Активирует локальный простой товар и его предложение в одной транзакции."""
+    _require_request_id(request_id)
+    _require_expected_version(expected_version)
+    async with session.begin_nested():
+        product = await _lock_product_for_change(session, owner_id, product_id, expected_version)
+        if product.status != "draft":
+            raise CatalogDraftError("PRODUCT_NOT_DRAFT", "Можно активировать только черновик")
+        # Все команды изменения ТП сначала блокируют родительский товар.
+        offers = (await session.scalars(
+            select(CatalogOffer).where(
+                CatalogOffer.user_id == owner_id, CatalogOffer.product_id == product.id,
+                CatalogOffer.deleted_at.is_(None),
+            ).order_by(CatalogOffer.id).with_for_update().execution_options(populate_existing=True)
+        )).all()
+        counts = {state: 0 for state in ("draft", "active", "archived", "deleted")}
+        for offer in offers:
+            counts[offer.status] += 1
+        issues = _activation_issues(product.kind, product.title, counts)
+        if issues:
+            raise CatalogDraftError("PRODUCT_NOT_READY", "; ".join(issue["message"] for issue in issues))
+        # Пока проверка комбинаций и состава не реализована, разрешён только простой товар.
+        if product.kind != "simple":
+            raise CatalogDraftError("PRODUCT_NOT_READY", "Активация этого вида товара пока недоступна")
+        offer = next(item for item in offers if item.status == "draft")
+        _normalize_offer_sku(offer.sku)
+        product.status = "active"
+        product.version += 1
+        offer.status = "active"
+        offer.version += 1
+        await _save_revision(session, product, request_id, "activate")
+        await _save_offer_revision(session, offer, request_id, "activate")
+        return product, offer
+
+
 async def restore_catalog_draft(
     session: AsyncSession, *, owner_id: UUID, product_id: UUID, request_id: UUID,
     expected_version: int,
@@ -509,7 +547,7 @@ async def _save_offer_revision(
 ) -> CatalogOffer:
     await session.flush()
     # На UPDATE вычисляемое PostgreSQL поле может быть просрочено в ORM.
-    if action == "edit":
+    if action != "create":
         await session.refresh(offer, ["sku_normalized"])
     session.add(CatalogOfferRevision(
         user_id=offer.user_id, offer_id=offer.id, version=offer.version,
