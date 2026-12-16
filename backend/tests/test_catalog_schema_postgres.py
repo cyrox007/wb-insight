@@ -331,6 +331,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
 
             off_offer = f"{endpoint}/{uuid4()}/offers"
             assert (await client.post(off_offer, json={"sku": "NOT-ENABLED"}, headers=headers("owner"))).status_code == 404
+            assert (await client.get(off_offer, headers=headers("owner"))).status_code == 404
             assert (await create()).status_code == 404
             assert (await client.get(endpoint, headers=headers('owner'))).status_code == 404
             monkeypatch.setattr(config, "CATALOG_DRAFT_WRITE_ENABLED", True)
@@ -457,6 +458,73 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                                       headers=headers("owner"))
             assert noop.status_code == 200 and noop.json() == changed
 
+            async def offer_page(url=offer_url, role="owner", params=None):
+                return await client.get(url, headers=headers(role), params=params)
+
+            assert (await client.get(offer_url)).status_code == 401
+            assert (await client.get(offer_url, headers={"Authorization": f"Bearer {demo_token}"})).status_code in {401, 403}
+            for denied_role in ("none", "expired", "future"):
+                assert (await offer_page(role=denied_role)).status_code == 403
+            foreign_page = await offer_page(role="other")
+            missing_page = await offer_page(f"{endpoint}/{uuid4()}/offers", role="other")
+            assert foreign_page.status_code == missing_page.status_code == 404
+            assert foreign_page.json()["error"] == missing_page.json()["error"]
+            for params in ({"limit": 0}, {"limit": 101}, {"offset": -1}, {"offset": 10_001},
+                           {"user_id": str(ids["other"])}, {"status": "active"}):
+                assert (await offer_page(params=params)).status_code == 422
+            other_product_url = f"{endpoint}/{created[1]['id']}/offers"
+            assert (await offer_page(other_product_url)).json() == {
+                "items": [], "limit": 30, "offset": 0, "has_more": False,
+            }
+
+            # Ровно одна общая отметка времени — проверяем устойчивую сортировку по id.
+            fixtures = [
+                (uuid4(), UUID(pid), "draft"),
+                (uuid4(), UUID(pid), "draft"),
+                (uuid4(), UUID(pid), "archived"),
+                (uuid4(), UUID(pid), "active"),
+                (uuid4(), UUID(created[1]["id"]), "draft"),
+            ]
+            async with sessions() as db, db.begin():
+                for fixture_id, parent, offer_status in fixtures:
+                    db.add(CatalogOffer(
+                        id=fixture_id, user_id=ids["owner"], product_id=parent, sku=f"QA-{fixture_id}",
+                        status=offer_status, created_at=now,
+                    ))
+                first_offer = await db.get(CatalogOffer, offer_id)
+                first_offer.created_at = now
+            expected_ids = sorted([str(offer_id), str(fixtures[0][0]), str(fixtures[1][0])], reverse=True)
+            page1 = (await offer_page(params={"limit": 2})).json()
+            page2 = (await offer_page(params={"limit": 2, "offset": 2})).json()
+            assert [item["id"] for item in page1["items"] + page2["items"]] == expected_ids
+            assert (page1["offset"], page1["limit"], page1["has_more"], page2["offset"], page2["has_more"]) == (
+                0, 2, True, 2, False,
+            )
+            assert next(item for item in page1["items"] + page2["items"] if item["id"] == str(offer_id)) == changed
+            assert all(set(item) == {"id", "product_id", "sku", "status", "version"}
+                       and item["status"] == "draft" and item["product_id"] == pid
+                       for item in page1["items"] + page2["items"])
+            assert page1 == (await offer_page(params={"limit": 2})).json()
+            assert (await offer_page(params={"offset": 10_000})).json()["items"] == []
+            assert [item["id"] for item in (await offer_page(other_product_url)).json()["items"]] == [
+                str(fixtures[-1][0]),
+            ]
+
+            async with sessions() as db, db.begin():
+                parent = await db.get(CatalogProduct, UUID(pid))
+                parent.deleted_at = now
+            assert (await offer_page()).status_code == 404
+            async with sessions() as db, db.begin():
+                parent = await db.get(CatalogProduct, UUID(pid))
+                parent.deleted_at = None
+                parent.status = "archived"
+            assert (await offer_page()).status_code == 404
+            async with sessions() as db, db.begin():
+                parent = await db.get(CatalogProduct, UUID(pid))
+                parent.status = "draft"
+                for fixture_id, _, _ in fixtures:
+                    await db.delete(await db.get(CatalogOffer, fixture_id))
+
             amended = await client.patch(update_url, json={"expected_version": 1, "brand": None}, headers=headers("owner"))
             assert amended.status_code == 200 and amended.json()["version"] == 2 and amended.json()["brand"] is None
             assert amended.json()["title"] == "Новый товар"
@@ -475,6 +543,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (await client.get(update_url, headers=headers("owner"))).status_code == 403
             assert (await client.post(offer_url, json={"sku": "NO-LONGER-GRANTED"}, headers=headers("owner"))).status_code == 403
             assert (await client.patch(offer_edit, json=change, headers=headers("owner"))).status_code == 403
+            assert (await offer_page()).status_code == 403
             async with sessions() as db, db.begin():
                 grant = await db.get(TariffLimit, (tariff_id, "catalog_write"))
                 grant.limit_value = 1

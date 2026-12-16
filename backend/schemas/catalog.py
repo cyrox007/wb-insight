@@ -47,11 +47,14 @@ class CatalogDraftPage(BaseModel):
     has_more: bool
 
 
-class CatalogDraftQuery(BaseModel):
+class CatalogPageQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     limit: int = Field(default=30, ge=1, le=100)
     offset: int = Field(default=0, ge=0, le=10_000)
+
+
+class CatalogDraftQuery(CatalogPageQuery):
     kind: ProductKind | None = None
     q: str | None = Field(default=None, max_length=100)
 
@@ -74,3 +77,10 @@ class CatalogOfferDraftResult(BaseModel):
     sku: str
     status: Literal["draft"]
     version: int
+
+
+class CatalogOfferDraftPage(BaseModel):
+    items: list[CatalogOfferDraftResult]
+    limit: int
+    offset: int
+    has_more: bool
