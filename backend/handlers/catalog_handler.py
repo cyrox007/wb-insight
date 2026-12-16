@@ -12,12 +12,12 @@ from core.dependencies import get_db_session
 from core.middleware import auth_middle
 from models.subscription_model import SubscriptionStatus
 from schemas.catalog import (
-    CatalogArchivePreview, CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch, CatalogDraftQuery, CatalogDraftResult,
+    CatalogArchiveCommand, CatalogArchivePreview, CatalogArchiveResult, CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch, CatalogDraftQuery, CatalogDraftResult,
     CatalogOfferDraftCreate, CatalogOfferDraftPage, CatalogOfferDraftPatch, CatalogOfferDraftResult,
     CatalogPageQuery,
 )
 from services.catalog_draft_service import (
-    CatalogDraftError, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
+    CatalogDraftError, archive_catalog_draft, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
     list_catalog_offer_drafts, preview_catalog_draft_archive,
     read_catalog_draft, update_catalog_draft, update_catalog_offer_draft,
 )
@@ -115,6 +115,26 @@ async def preview_archive(
         result = await preview_catalog_draft_archive(session, owner_id=owner_id, product_id=product_id)
         response.headers["Cache-Control"] = "private, no-store"
         return result
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@router.post("/{product_id}/archive", response_model=CatalogArchiveResult)
+async def archive_product(
+    product_id: UUID,
+    payload: CatalogArchiveCommand,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        archived = await archive_catalog_draft(
+            session, owner_id=owner_id, product_id=product_id, request_id=uuid4(),
+            expected_version=payload.expected_version,
+        )
+        return {
+            "id": archived.id, "status": archived.status, "version": archived.version,
+            "marketplace_operation_performed": False,
+        }
     except CatalogDraftError as exc:
         return _draft_error(exc)
 
