@@ -274,6 +274,7 @@ async def list_offers(
         items, has_more = await list_catalog_offer_drafts(
             session, owner_id=owner_id, product_id=product_id, limit=query.limit, offset=query.offset,
         )
+        response.headers["Cache-Control"] = "private, no-store"
         return {"items": items, "limit": query.limit, "offset": query.offset, "has_more": has_more}
     except CatalogDraftError as exc:
         return _draft_error(exc)

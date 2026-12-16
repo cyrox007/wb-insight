@@ -80,18 +80,18 @@ class CatalogOfferDraftPatch(CatalogOfferDraftCreate):
     expected_version: Annotated[int, Field(ge=1, le=2_147_483_647)]
 
 
-class CatalogOfferDraftResult(BaseModel):
+class CatalogOfferResult(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
     product_id: UUID
     sku: str
-    status: Literal["draft"]
+    status: ProductStatus
     version: int
 
 
 class CatalogOfferDraftPage(BaseModel):
-    items: list[CatalogOfferDraftResult]
+    items: list[CatalogOfferResult]
     limit: int
     offset: int
     has_more: bool

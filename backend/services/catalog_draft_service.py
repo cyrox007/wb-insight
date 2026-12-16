@@ -125,8 +125,9 @@ async def list_catalog_offer_drafts(
         .where(
             CatalogOffer.user_id == CatalogProduct.user_id,
             CatalogOffer.product_id == CatalogProduct.id,
-            CatalogOffer.status == "draft",
+            CatalogOffer.deleted_at.is_(None),
         )
+        .where(or_(CatalogProduct.status != "draft", CatalogOffer.status == "draft"))
         .correlate(CatalogProduct)
         .order_by(CatalogOffer.created_at.desc(), CatalogOffer.id.desc())
         .offset(offset).limit(limit + 1)
@@ -134,7 +135,7 @@ async def list_catalog_offer_drafts(
     )
     offer = aliased(CatalogOffer, page)
     stmt = (
-        _own_drafts(owner_id).where(CatalogProduct.id == product_id)
+        _own_products(owner_id).where(CatalogProduct.id == product_id)
         .with_only_columns(CatalogProduct.id, offer)
         .outerjoin(offer, true())
         .order_by(offer.created_at.desc(), offer.id.desc())

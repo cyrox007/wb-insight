@@ -825,6 +825,35 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                        and item["status"] == "draft" and item["product_id"] == pid
                        for item in page1["items"] + page2["items"])
             assert page1 == (await offer_page(params={"limit": 2})).json()
+
+            # Для активного и архивного родителя показываем все неудалённые ТП с фактическими статусами.
+            async with sessions() as db, db.begin():
+                parent = await db.get(CatalogProduct, UUID(pid))
+                parent.status = "active"
+            active_parent_page = await offer_page(params={"limit": 10})
+            assert active_parent_page.status_code == 200
+            assert active_parent_page.headers["cache-control"] == "private, no-store"
+            active_parent_items = active_parent_page.json()["items"]
+            expected_all_ids = sorted(
+                [str(offer_id), str(fixtures[0][0]), str(fixtures[1][0]),
+                 str(fixtures[2][0]), str(fixtures[3][0])],
+                reverse=True,
+            )
+            assert [item["id"] for item in active_parent_items] == expected_all_ids
+            assert {item["status"] for item in active_parent_items} == {"draft", "active", "archived"}
+            assert all(item["product_id"] == pid for item in active_parent_items)
+            assert active_parent_page.json()["has_more"] is False
+            async with sessions() as db, db.begin():
+                parent = await db.get(CatalogProduct, UUID(pid))
+                parent.status = "archived"
+            archived_parent_page = await offer_page(params={"limit": 10})
+            assert archived_parent_page.json() == active_parent_page.json()
+            async with sessions() as db, db.begin():
+                parent = await db.get(CatalogProduct, UUID(pid))
+                parent.status = "draft"
+            assert (await offer_page(params={"limit": 10})).json()["items"] == [
+                item for item in active_parent_items if item["status"] == "draft"
+            ]
             empty_offer_history = await offer_history(f"{offer_url}/{fixtures[0][0]}/revisions")
             assert empty_offer_history.status_code == 200 and empty_offer_history.json() == {
                 "items": [], "limit": 30, "offset": 0, "has_more": False,
