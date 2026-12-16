@@ -335,6 +335,9 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (await client.get(
                 f"{endpoint}/{uuid4()}/archive-preview", headers=headers("owner"),
             )).status_code == 404
+            assert (await client.get(
+                f"{endpoint}/{uuid4()}/preview-delete", headers=headers("owner"),
+            )).status_code == 404
             assert (await create()).status_code == 404
             assert (await client.post(
                 f"{endpoint}/{uuid4()}/archive", json={"expected_version": 1}, headers=headers("owner"),
@@ -505,6 +508,26 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert empty_preview.status_code == 200
             assert empty_preview.json()["offers_by_status"] == dict(draft=0, active=0, archived=0, deleted=0)
 
+            delete_preview_url = f"{endpoint}/{pid}/preview-delete"
+
+            async def delete_preview(url=delete_preview_url, role="owner"):
+                return await client.get(url, headers=headers(role))
+
+            assert (await client.get(delete_preview_url)).status_code == 401
+            assert (await client.get(delete_preview_url, headers={
+                "Authorization": f"Bearer {demo_token}",
+            })).status_code in {401, 403}
+            for denied_role in ("none", "expired", "future"):
+                assert (await delete_preview(role=denied_role)).status_code == 403
+            foreign_delete = await delete_preview(role="other")
+            missing_delete = await delete_preview(f"{endpoint}/{uuid4()}/preview-delete", role="other")
+            assert foreign_delete.status_code == missing_delete.status_code == 404
+            assert foreign_delete.json()["error"] == missing_delete.json()["error"]
+            empty_delete = await delete_preview(f"{endpoint}/{created[1]['id']}/preview-delete")
+            assert empty_delete.status_code == 200 and empty_delete.json() == {
+                **empty_preview.json(), "hard_delete_allowed": False, "blockers": ["DEPENDENCIES_UNVERIFIED"],
+            }
+
             # Ровно одна общая отметка времени — проверяем устойчивую сортировку по id.
             fixtures = [
                 (uuid4(), UUID(pid), "draft"),
@@ -551,6 +574,16 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert preview.headers["cache-control"] == "private, no-store"
             assert preview.json() == expected_preview == (await archive_preview()).json()
 
+            preview_delete_result = await delete_preview()
+            assert preview_delete_result.status_code == 200
+            assert preview_delete_result.headers["cache-control"] == "private, no-store"
+            assert preview_delete_result.json() == (await delete_preview()).json() == {
+                **expected_preview,
+                "hard_delete_allowed": False,
+                "blockers": ["LOCAL_OFFER_DEPENDENCIES", "DEPENDENCIES_UNVERIFIED"],
+            }
+            assert (await client.delete(update_url, headers=headers("owner"))).status_code == 405
+
             archive_url = f"{update_url}/archive"
             restore_url = f"{update_url}/restore"
 
@@ -583,6 +616,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (await restore(1)).status_code == 404
             assert (await offer_page()).status_code == 404
             assert (await archive_preview()).status_code == 404
+            assert (await delete_preview()).status_code == 404
             async with sessions() as db, db.begin():
                 parent = await db.get(CatalogProduct, UUID(pid))
                 parent.deleted_at = None
@@ -591,6 +625,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert unproven.status_code == 409 and unproven.json()["error"]["code"] == "PRODUCT_NOT_RESTORABLE"
             assert (await offer_page()).status_code == 404
             assert (await archive_preview()).status_code == 404
+            assert (await delete_preview()).status_code == 404
             async with sessions() as db, db.begin():
                 parent = await db.get(CatalogProduct, UUID(pid))
                 parent.status = "active"
@@ -658,6 +693,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (await client.get(update_url, headers=headers("owner"))).status_code == 404
             assert (await offer_page()).status_code == 404
             assert (await archive_preview()).status_code == 404
+            assert (await delete_preview()).status_code == 404
             assert (await client.post(offer_url, json={"sku": "ARCHIVED-PARENT"}, headers=headers("owner"))).status_code == 404
             assert (await client.patch(offer_edit, json=change, headers=headers("owner"))).status_code == 404
             listing = await client.get(endpoint, headers=headers("owner"))
@@ -884,5 +920,35 @@ async def test_offer_draft_concurrent_duplicate_on_different_products():
             assert await session.scalar(select(func.count()).select_from(CatalogOfferRevision).where(
                 CatalogOfferRevision.user_id == owner_id,
             )) == 1
+    finally:
+        await engine.dispose()
+
+
+
+async def test_catalog_delete_preview_reports_prior_local_activation():
+    engine = _draft_test_engine()
+    try:
+        async with engine.connect() as connection:
+            outside = await connection.begin()
+            async with AsyncSession(bind=connection, join_transaction_mode="create_savepoint") as session:
+                from services.catalog_draft_service import preview_catalog_draft_delete
+
+                owner = _seller_fixture()
+                session.add(owner)
+                await session.flush()
+                current = CatalogProduct(user_id=owner.id, kind="simple", status="draft", version=2)
+                session.add(current)
+                await session.flush()
+                session.add(CatalogProductRevision(
+                    user_id=owner.id, product_id=current.id, version=1, actor_id=owner.id,
+                    request_id=uuid4(), action="activate", snapshot={"status": "active"},
+                ))
+                await session.flush()
+                preview = await preview_catalog_draft_delete(session, owner_id=owner.id, product_id=current.id)
+                assert preview["product_version"] == 2
+                assert preview["product_revisions"] == 1
+                assert preview["hard_delete_allowed"] is False
+                assert preview["blockers"] == ["PRIOR_LOCAL_ACTIVATION", "DEPENDENCIES_UNVERIFIED"]
+            await outside.rollback()
     finally:
         await engine.dispose()

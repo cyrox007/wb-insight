@@ -114,3 +114,8 @@ class CatalogArchivePreview(BaseModel):
     offer_revisions: int
     unchecked_dependencies: list[Literal["marketplace_bindings", "bundles", "collections", "costs", "facts"]]
     marketplace_sales_checked: Literal[False]
+
+
+class CatalogDeletePreview(CatalogArchivePreview):
+    blockers: list[Literal["PRIOR_LOCAL_ACTIVATION", "LOCAL_OFFER_DEPENDENCIES", "DEPENDENCIES_UNVERIFIED"]]
+    hard_delete_allowed: Literal[False]

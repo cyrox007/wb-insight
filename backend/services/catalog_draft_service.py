@@ -133,8 +133,8 @@ async def list_catalog_offer_drafts(
     return items[:limit], len(items) > limit
 
 
-async def preview_catalog_draft_archive(
-    session: AsyncSession, *, owner_id: UUID, product_id: UUID,
+async def _catalog_draft_dependencies(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, for_deletion: bool = False,
 ) -> dict:
     await _require_active_seller(session, owner_id, lock=False)
     own_offers = (
@@ -162,19 +162,28 @@ async def preview_catalog_draft_archive(
             & (CatalogOfferRevision.offer_id == CatalogOffer.id),
         ).where(*own_offers).correlate(CatalogProduct).scalar_subquery()
     )
+    history_columns = ()
+    if for_deletion:
+        prior_activation = select(1).where(
+            CatalogProductRevision.user_id == CatalogProduct.user_id,
+            CatalogProductRevision.product_id == CatalogProduct.id,
+            CatalogProductRevision.snapshot["status"].astext == "active",
+        ).correlate(CatalogProduct).exists()
+        history_columns = (prior_activation.label("prior_local_activation"),)
     stmt = (
         _own_drafts(owner_id).where(CatalogProduct.id == product_id)
         .with_only_columns(
             CatalogProduct.id, CatalogProduct.version,
             offer_counts.c.draft, offer_counts.c.active, offer_counts.c.archived, offer_counts.c.deleted,
             product_revisions.label("product_revisions"), offer_revisions.label("offer_revisions"),
+            *history_columns,
         )
         .join(offer_counts, true())
     )
     row = (await session.execute(stmt)).one_or_none()
     if row is None:
         raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
-    return {
+    preview = {
         "product_id": row.id,
         "product_version": row.version,
         "offers_by_status": {state: getattr(row, state) for state in ("draft", "active", "archived", "deleted")},
@@ -184,6 +193,31 @@ async def preview_catalog_draft_archive(
         "unchecked_dependencies": ["marketplace_bindings", "bundles", "collections", "costs", "facts"],
         "marketplace_sales_checked": False,
     }
+
+
+    if for_deletion:
+        blockers = []
+        if row.prior_local_activation:
+            blockers.append("PRIOR_LOCAL_ACTIVATION")
+        if any(preview["offers_by_status"].values()) or row.offer_revisions > 0:
+            blockers.append("LOCAL_OFFER_DEPENDENCIES")
+        # Пока не проверяются все связи и факты, даже пустой черновик нельзя удалить.
+        blockers.append("DEPENDENCIES_UNVERIFIED")
+        preview["blockers"] = blockers
+        preview["hard_delete_allowed"] = False
+    return preview
+
+
+async def preview_catalog_draft_archive(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID,
+) -> dict:
+    return await _catalog_draft_dependencies(session, owner_id=owner_id, product_id=product_id)
+
+
+async def preview_catalog_draft_delete(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID,
+) -> dict:
+    return await _catalog_draft_dependencies(session, owner_id=owner_id, product_id=product_id, for_deletion=True)
 
 
 async def _append_revision(
