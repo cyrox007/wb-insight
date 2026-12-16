@@ -55,12 +55,15 @@ async def _require_active_seller(session: AsyncSession, owner_id: UUID, *, lock:
         raise CatalogDraftError("CATALOG_FORBIDDEN", "Каталог доступен только активному продавцу")
 
 
-def _own_drafts(owner_id: UUID):
+def _own_products(owner_id: UUID):
     return select(CatalogProduct).where(
         CatalogProduct.user_id == owner_id,
-        CatalogProduct.status == "draft",
         CatalogProduct.deleted_at.is_(None),
     )
+
+
+def _own_drafts(owner_id: UUID):
+    return _own_products(owner_id).where(CatalogProduct.status == "draft")
 
 
 async def read_catalog_draft(session: AsyncSession, *, owner_id: UUID, product_id: UUID) -> CatalogProduct:
@@ -223,27 +226,36 @@ async def create_catalog_draft(
         return await _save_revision(session, product, request_id, "create")
 
 
+def _require_expected_version(expected_version: int) -> None:
+    if type(expected_version) is not int or expected_version < 1:
+        raise CatalogDraftError("INVALID_VERSION", "Укажите положительный номер версии")
+
+
+async def _lock_product_for_change(
+    session: AsyncSession, owner_id: UUID, product_id: UUID, expected_version: int,
+) -> CatalogProduct:
+    await _require_active_seller(session, owner_id)
+    product = await session.scalar(
+        _own_products(owner_id).where(CatalogProduct.id == product_id)
+        .with_for_update().execution_options(populate_existing=True)
+    )
+    if product is None:
+        raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
+    if product.version != expected_version:
+        raise CatalogDraftError("VERSION_CONFLICT", "Товар уже изменён", product.version)
+    return product
+
+
 async def update_catalog_draft(
     session: AsyncSession, *, owner_id: UUID, product_id: UUID, request_id: UUID,
     expected_version: int, fields: dict,
 ) -> CatalogProduct:
     """Меняет только поля собственного черновика и добавляет снимок при изменении."""
     _require_request_id(request_id)
-    if type(expected_version) is not int or expected_version < 1:
-        raise CatalogDraftError("INVALID_VERSION", "Укажите положительный номер версии")
+    _require_expected_version(expected_version)
     values = _normalize(fields, allow_kind=False)
     async with session.begin_nested():
-        await _require_active_seller(session, owner_id)
-        product = await session.scalar(
-            select(CatalogProduct).where(
-                CatalogProduct.user_id == owner_id, CatalogProduct.id == product_id,
-                CatalogProduct.deleted_at.is_(None),
-            ).with_for_update().execution_options(populate_existing=True)
-        )
-        if product is None:
-            raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
-        if product.version != expected_version:
-            raise CatalogDraftError("VERSION_CONFLICT", "Товар уже изменён", product.version)
+        product = await _lock_product_for_change(session, owner_id, product_id, expected_version)
         if product.status != "draft":
             raise CatalogDraftError("PRODUCT_NOT_DRAFT", "Можно изменить только черновик")
         changes = {name: value for name, value in values.items() if getattr(product, name) != value}
@@ -253,6 +265,22 @@ async def update_catalog_draft(
             setattr(product, name, value)
         product.version += 1
         return await _save_revision(session, product, request_id, "edit")
+
+
+async def archive_catalog_draft(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, request_id: UUID,
+    expected_version: int,
+) -> CatalogProduct:
+    """Архивирует только локальный черновик, не меняя предложения и продажи."""
+    _require_request_id(request_id)
+    _require_expected_version(expected_version)
+    async with session.begin_nested():
+        product = await _lock_product_for_change(session, owner_id, product_id, expected_version)
+        if product.status != "draft":
+            raise CatalogDraftError("PRODUCT_NOT_DRAFT", "Можно архивировать только черновик")
+        product.status = "archived"
+        product.version += 1
+        return await _save_revision(session, product, request_id, "archive")
 
 
 def _normalize_offer_sku(sku: str) -> str:

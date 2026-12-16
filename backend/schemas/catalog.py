@@ -86,6 +86,19 @@ class CatalogOfferDraftPage(BaseModel):
     has_more: bool
 
 
+class CatalogArchiveCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    expected_version: Annotated[int, Field(ge=1, le=2_147_483_647)]
+
+
+class CatalogArchiveResult(BaseModel):
+    id: UUID
+    status: Literal["archived"]
+    version: int
+    marketplace_operation_performed: Literal[False]
+
+
 class CatalogArchiveOfferCounts(BaseModel):
     draft: int
     active: int
