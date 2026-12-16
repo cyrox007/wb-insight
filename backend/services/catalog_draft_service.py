@@ -165,11 +165,7 @@ async def update_catalog_draft(
         return await _save_revision(session, product, request_id, "edit")
 
 
-async def create_catalog_offer_draft(
-    session: AsyncSession, *, owner_id: UUID, product_id: UUID, request_id: UUID, sku: str,
-) -> CatalogOffer:
-    """Создаёт локальное предложение. Вызывающий код проверяет право каталога и завершает транзакцию."""
-    _require_request_id(request_id)
+def _normalize_offer_sku(sku: str) -> str:
     if not isinstance(sku, str):
         raise CatalogDraftError("INVALID_SKU", "SKU должен быть строкой")
     sku = sku.strip(" \t\r\n\v\f")
@@ -177,29 +173,88 @@ async def create_catalog_offer_draft(
         ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF for char in sku
     ):
         raise CatalogDraftError("INVALID_SKU", "Укажите корректный SKU длиной до 128 символов")
+    return sku
 
+
+async def _lock_offer_parent(session: AsyncSession, owner_id: UUID, product_id: UUID) -> CatalogProduct:
+    await _require_active_seller(session, owner_id)
+    product = await session.scalar(
+        _own_drafts(owner_id).where(CatalogProduct.id == product_id)
+        .with_for_update().execution_options(populate_existing=True)
+    )
+    if product is None:
+        raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
+    return product
+
+
+async def _save_offer_revision(
+    session: AsyncSession, offer: CatalogOffer, request_id: UUID, action: str,
+) -> CatalogOffer:
+    await session.flush()
+    # На UPDATE вычисляемое PostgreSQL поле может быть просрочено в ORM.
+    if action == "edit":
+        await session.refresh(offer, ["sku_normalized"])
+    session.add(CatalogOfferRevision(
+        user_id=offer.user_id, offer_id=offer.id, version=offer.version,
+        actor_id=offer.user_id, request_id=request_id, action=action,
+        snapshot={"sku": offer.sku, "sku_normalized": offer.sku_normalized, "status": offer.status},
+    ))
+    await session.flush()
+    return offer
+
+
+def _raise_if_duplicate_sku(exc: IntegrityError) -> None:
+    # asyncpg stores PostgreSQL's structured constraint name on the original error.
+    original = getattr(exc.orig, "__cause__", None)
+    if getattr(original, "constraint_name", None) == "uq_catalog_offers_owner_sku":
+        raise CatalogDraftError("SKU_CONFLICT", "Такой SKU уже есть в вашем каталоге") from None
+
+
+async def create_catalog_offer_draft(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, request_id: UUID, sku: str,
+) -> CatalogOffer:
+    """Создаёт локальное предложение. Вызывающий код проверяет право каталога и завершает транзакцию."""
+    _require_request_id(request_id)
+    sku = _normalize_offer_sku(sku)
     try:
         async with session.begin_nested():
-            await _require_active_seller(session, owner_id)
-            product = await session.scalar(
-                _own_drafts(owner_id).where(CatalogProduct.id == product_id)
-                .with_for_update().execution_options(populate_existing=True)
-            )
-            if product is None:
-                raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
+            product = await _lock_offer_parent(session, owner_id, product_id)
             offer = CatalogOffer(user_id=owner_id, product_id=product.id, sku=sku)
             session.add(offer)
-            await session.flush()
-            session.add(CatalogOfferRevision(
-                user_id=owner_id, offer_id=offer.id, version=offer.version,
-                actor_id=owner_id, request_id=request_id, action="create",
-                snapshot={"sku": offer.sku, "sku_normalized": offer.sku_normalized, "status": offer.status},
-            ))
-            await session.flush()
-            return offer
+            return await _save_offer_revision(session, offer, request_id, "create")
     except IntegrityError as exc:
-        # asyncpg stores PostgreSQL's structured constraint name on the original error.
-        original = getattr(exc.orig, "__cause__", None)
-        if getattr(original, "constraint_name", None) == "uq_catalog_offers_owner_sku":
-            raise CatalogDraftError("SKU_CONFLICT", "Такой SKU уже есть в вашем каталоге") from None
+        _raise_if_duplicate_sku(exc)
+        raise
+
+
+async def update_catalog_offer_draft(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, offer_id: UUID,
+    request_id: UUID, expected_version: int, sku: str,
+) -> CatalogOffer:
+    """Меняет только SKU собственного черновика без публикации или смены родителя."""
+    _require_request_id(request_id)
+    if type(expected_version) is not int or expected_version < 1:
+        raise CatalogDraftError("INVALID_VERSION", "Укажите положительный номер версии")
+    sku = _normalize_offer_sku(sku)
+    try:
+        async with session.begin_nested():
+            await _lock_offer_parent(session, owner_id, product_id)
+            offer = await session.scalar(
+                select(CatalogOffer).where(
+                    CatalogOffer.id == offer_id, CatalogOffer.user_id == owner_id,
+                    CatalogOffer.product_id == product_id, CatalogOffer.status == "draft",
+                    CatalogOffer.deleted_at.is_(None),
+                ).with_for_update().execution_options(populate_existing=True)
+            )
+            if offer is None:
+                raise CatalogDraftError("OFFER_NOT_FOUND", "Предложение не найдено")
+            if offer.version != expected_version:
+                raise CatalogDraftError("VERSION_CONFLICT", "Предложение уже изменено", offer.version)
+            if offer.sku == sku:
+                return offer
+            offer.sku = sku
+            offer.version += 1
+            return await _save_offer_revision(session, offer, request_id, "edit")
+    except IntegrityError as exc:
+        _raise_if_duplicate_sku(exc)
         raise

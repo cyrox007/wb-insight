@@ -430,6 +430,33 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert sku_conflict.status_code == 409 and sku_conflict.json()["error"]["code"] == "SKU_CONFLICT"
             assert (await client.get(update_url, headers=headers("owner"))).json() == created[0]
 
+            offer_edit = f"{offer_url}/{offer_id}"
+            change = {"sku": "QA-Test-02", "expected_version": 1}
+            for invalid in (
+                {"sku": "NEW"}, {"sku": "NEW", "expected_version": True},
+                {**change, "version": 1}, {**change, "user_id": str(ids["other"])},
+            ):
+                assert (await client.patch(offer_edit, json=invalid, headers=headers("owner"))).status_code == 422
+            for inaccessible, role in (
+                (offer_edit, "other"),
+                (f"{endpoint}/{created[1]['id']}/offers/{offer_id}", "owner"),
+                (f"{offer_url}/{uuid4()}", "owner"),
+            ):
+                assert (await client.patch(inaccessible, json=change, headers=headers(role))).status_code == 404
+            rival = await asyncio.wait_for(asyncio.gather(
+                client.patch(offer_edit, json=change, headers=headers("owner")),
+                client.patch(offer_edit, json=change, headers=headers("owner")),
+            ), timeout=10)
+            assert sorted(reply.status_code for reply in rival) == [200, 409]
+            changed = next(reply.json() for reply in rival if reply.status_code == 200)
+            stale_offer = next(reply.json() for reply in rival if reply.status_code == 409)
+            assert changed == {**offer_created.json(), "sku": "QA-Test-02", "version": 2}
+            assert stale_offer["error"]["code"] == "VERSION_CONFLICT"
+            assert stale_offer["error"]["details"] == {"current_version": 2}
+            noop = await client.patch(offer_edit, json={"sku": " QA-Test-02 ", "expected_version": 2},
+                                      headers=headers("owner"))
+            assert noop.status_code == 200 and noop.json() == changed
+
             amended = await client.patch(update_url, json={"expected_version": 1, "brand": None}, headers=headers("owner"))
             assert amended.status_code == 200 and amended.json()["version"] == 2 and amended.json()["brand"] is None
             assert amended.json()["title"] == "Новый товар"
@@ -447,6 +474,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert denied.status_code == 403
             assert (await client.get(update_url, headers=headers("owner"))).status_code == 403
             assert (await client.post(offer_url, json={"sku": "NO-LONGER-GRANTED"}, headers=headers("owner"))).status_code == 403
+            assert (await client.patch(offer_edit, json=change, headers=headers("owner"))).status_code == 403
             async with sessions() as db, db.begin():
                 grant = await db.get(TariffLimit, (tariff_id, "catalog_write"))
                 grant.limit_value = 1
@@ -468,11 +496,15 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert len({rev.request_id for rev in revisions}) == 5
             offers = (await db.scalars(select(CatalogOffer).where(CatalogOffer.user_id.in_(ids.values())))).all()
             assert [(offer.id, offer.user_id, offer.product_id, offer.sku_normalized, offer.status, offer.version)
-                    for offer in offers] == [(offer_id, ids["owner"], UUID(pid), "qa-test-01", "draft", 1)]
+                    for offer in offers] == [(offer_id, ids["owner"], UUID(pid), "qa-test-02", "draft", 2)]
             revision = await db.get(CatalogOfferRevision, (ids["owner"], offer_id, 1))
             assert revision.actor_id == ids["owner"] and revision.snapshot == {
                 "sku": "QA-Test-01", "sku_normalized": "qa-test-01", "status": "draft",
             }
+            edit_revision = await db.get(CatalogOfferRevision, (ids["owner"], offer_id, 2))
+            assert edit_revision.actor_id == ids["owner"] and edit_revision.action == "edit"
+            assert edit_revision.snapshot == {"sku": "QA-Test-02", "sku_normalized": "qa-test-02", "status": "draft"}
+            assert await db.get(CatalogOfferRevision, (ids["owner"], offer_id, 3)) is None
     finally:
         await engine.dispose()
 
@@ -532,6 +564,31 @@ async def test_offer_draft_sku_scope_history_and_atomicity():
                         await session.execute(update(CatalogOfferRevision).where(
                             CatalogOfferRevision.offer_id == first_id,
                         ).values(action="changed"))
+                second_id = await session.scalar(select(CatalogOffer.id).where(
+                    CatalogOffer.user_id == owner.id, CatalogOffer.sku_normalized == "sku-02",
+                ))
+
+                async def edit(offer_id, product_id, sku):
+                    return await drafts.update_catalog_offer_draft(
+                        session, owner_id=owner.id, product_id=product_id, offer_id=offer_id,
+                        request_id=request_id, expected_version=1, sku=sku,
+                    )
+
+                with pytest.raises(drafts.CatalogDraftError) as error:
+                    await edit(second_id, products[1].id, " sku-01 ")
+                assert error.value.code == "SKU_CONFLICT"
+                with pytest.raises(drafts.CatalogDraftError) as error:
+                    await edit(first_id, products[0].id, "NEW")
+                assert error.value.code == "OFFER_NOT_FOUND"
+                second = await session.get(CatalogOffer, second_id)
+                second.deleted_at = second.updated_at
+                await session.flush()
+                with pytest.raises(drafts.CatalogDraftError) as error:
+                    await edit(second_id, products[1].id, "NEW")
+                assert error.value.code == "OFFER_NOT_FOUND"
+                second.deleted_at = None
+                await session.flush()
+
                 # Если запись истории не удалась, пара предложение/версия должна исчезнуть целиком.
                 await session.execute(text("""
                     CREATE FUNCTION test_reject_offer_history() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -543,6 +600,10 @@ async def test_offer_draft_sku_scope_history_and_atomicity():
                 """))
                 with pytest.raises(IntegrityError, match="fixture-history-failure"):
                     await create("SHOULD-ROLL-BACK")
+                with pytest.raises(IntegrityError, match="fixture-history-failure"):
+                    await edit(second_id, products[1].id, "SHOULD-ROLL-BACK-EDIT")
+                saved = await session.get(CatalogOffer, second_id)
+                assert (saved.sku, saved.sku_normalized, saved.version) == ("SKU-02", "sku-02", 1)
                 assert await session.scalar(select(CatalogOffer.id).where(
                     CatalogOffer.sku_normalized == "should-roll-back",
                 )) is None

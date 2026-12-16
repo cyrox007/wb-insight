@@ -62,6 +62,10 @@ class CatalogOfferDraftCreate(BaseModel):
     sku: str = Field(min_length=1, max_length=128)
 
 
+class CatalogOfferDraftPatch(CatalogOfferDraftCreate):
+    expected_version: Annotated[int, Field(ge=1, le=2_147_483_647)]
+
+
 class CatalogOfferDraftResult(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

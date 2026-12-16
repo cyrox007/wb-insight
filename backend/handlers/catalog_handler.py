@@ -13,11 +13,11 @@ from core.middleware import auth_middle
 from models.subscription_model import SubscriptionStatus
 from schemas.catalog import (
     CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch, CatalogDraftQuery, CatalogDraftResult,
-    CatalogOfferDraftCreate, CatalogOfferDraftResult,
+    CatalogOfferDraftCreate, CatalogOfferDraftPatch, CatalogOfferDraftResult,
 )
 from services.catalog_draft_service import (
     CatalogDraftError, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
-    read_catalog_draft, update_catalog_draft,
+    read_catalog_draft, update_catalog_draft, update_catalog_offer_draft,
 )
 from services.subscription_service import get_active_subscription
 from services.tariff_service import get_limit, get_tariff_by_id, is_system_tariff
@@ -28,6 +28,7 @@ from utils.responce_helps import response_error
 router = APIRouter(prefix="/catalog/products", tags=["Catalog"])
 _STATUS_BY_CODE = {
     "CATALOG_FORBIDDEN": status.HTTP_403_FORBIDDEN,
+    "OFFER_NOT_FOUND": status.HTTP_404_NOT_FOUND,
     "PRODUCT_NOT_FOUND": status.HTTP_404_NOT_FOUND,
     "VERSION_CONFLICT": status.HTTP_409_CONFLICT,
     "PRODUCT_NOT_DRAFT": status.HTTP_409_CONFLICT,
@@ -142,6 +143,24 @@ async def create_offer(
     try:
         return await create_catalog_offer_draft(
             session, owner_id=owner_id, product_id=product_id, request_id=uuid4(), sku=payload.sku,
+        )
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+
+@router.patch("/{product_id}/offers/{offer_id}", response_model=CatalogOfferDraftResult)
+async def update_offer(
+    product_id: UUID,
+    offer_id: UUID,
+    payload: CatalogOfferDraftPatch,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        return await update_catalog_offer_draft(
+            session, owner_id=owner_id, product_id=product_id, offer_id=offer_id,
+            request_id=uuid4(), expected_version=payload.expected_version, sku=payload.sku,
         )
     except CatalogDraftError as exc:
         return _draft_error(exc)
