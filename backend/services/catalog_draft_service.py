@@ -217,6 +217,19 @@ async def list_catalog_offer_revisions(
     return items[:limit], len(items) > limit
 
 
+def _catalog_offer_counts():
+    return (
+        select(
+            *(func.count().filter(CatalogOffer.status == state, CatalogOffer.deleted_at.is_(None)).label(state)
+              for state in ("draft", "active", "archived")),
+            func.count().filter(CatalogOffer.deleted_at.is_not(None)).label("deleted"),
+        ).where(
+            CatalogOffer.user_id == CatalogProduct.user_id,
+            CatalogOffer.product_id == CatalogProduct.id,
+        ).correlate(CatalogProduct).lateral()
+    )
+
+
 async def _catalog_draft_dependencies(
     session: AsyncSession, *, owner_id: UUID, product_id: UUID, for_deletion: bool = False,
 ) -> dict:
@@ -226,13 +239,7 @@ async def _catalog_draft_dependencies(
         CatalogOffer.product_id == CatalogProduct.id,
     )
     # Один снимок PostgreSQL для версии товара, предложений и обеих историй.
-    offer_counts = (
-        select(
-            *(func.count().filter(CatalogOffer.status == state, CatalogOffer.deleted_at.is_(None)).label(state)
-              for state in ("draft", "active", "archived")),
-            func.count().filter(CatalogOffer.deleted_at.is_not(None)).label("deleted"),
-        ).where(*own_offers).correlate(CatalogProduct).lateral()
-    )
+    offer_counts = _catalog_offer_counts()
     product_revisions = (
         select(func.count()).select_from(CatalogProductRevision).where(
             CatalogProductRevision.user_id == CatalogProduct.user_id,
@@ -302,6 +309,48 @@ async def preview_catalog_draft_delete(
     session: AsyncSession, *, owner_id: UUID, product_id: UUID,
 ) -> dict:
     return await _catalog_draft_dependencies(session, owner_id=owner_id, product_id=product_id, for_deletion=True)
+
+
+def _activation_issues(kind: str, title: str, counts: dict[str, int]) -> list[dict[str, str]]:
+    issues = []
+    if not title.strip():
+        issues.append({"code": "TITLE_REQUIRED", "message": "Укажите название товара"})
+    if kind in ("simple", "fixed_bundle") and counts["draft"] != 1:
+        issues.append({"code": "OFFER_COUNT_INVALID", "message": "Нужно ровно одно предложение-черновик"})
+    if kind in ("variable", "variable_bundle") and counts["draft"] < 1:
+        issues.append({"code": "OFFER_COUNT_INVALID", "message": "Нужно хотя бы одно предложение-черновик"})
+    if counts["active"]:
+        issues.append({"code": "ACTIVE_OFFER_PRESENT", "message": "У черновика есть активные предложения"})
+    if kind in ("variable", "variable_bundle"):
+        issues.append({"code": "VARIANT_COMBINATIONS_UNVERIFIED", "message": "Комбинации характеристик ещё не проверяются"})
+    if kind in ("fixed_bundle", "variable_bundle"):
+        issues.append({"code": "BUNDLE_RECIPE_UNVERIFIED", "message": "Состав комплекта ещё не проверяется"})
+    return issues
+
+
+async def preview_catalog_draft_activation(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID,
+) -> dict:
+    """Проверяет локальную готовность черновика, не меняя его состояние."""
+    await _require_active_seller(session, owner_id, lock=False)
+    offer_counts = _catalog_offer_counts()
+    stmt = (
+        _own_drafts(owner_id).where(CatalogProduct.id == product_id)
+        .with_only_columns(
+            CatalogProduct.id, CatalogProduct.version, CatalogProduct.kind, CatalogProduct.title,
+            offer_counts.c.draft, offer_counts.c.active, offer_counts.c.archived, offer_counts.c.deleted,
+        ).join(offer_counts, true())
+    )
+    row = (await session.execute(stmt)).one_or_none()
+    if row is None:
+        raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
+    counts = {state: getattr(row, state) for state in ("draft", "active", "archived", "deleted")}
+    issues = _activation_issues(row.kind, row.title, counts)
+    return {
+        "product_id": row.id, "product_version": row.version, "kind": row.kind,
+        "offers_by_status": counts, "issues": issues, "ready_for_local_activation": not issues,
+        "marketplace_operation_performed": False,
+    }
 
 
 async def _append_revision(

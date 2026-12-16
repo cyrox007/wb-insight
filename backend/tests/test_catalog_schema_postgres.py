@@ -340,6 +340,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             )).status_code == 404
             assert (await client.get(f"{endpoint}/{uuid4()}/revisions", headers=headers("owner"))).status_code == 404
             assert (await client.get(f"{endpoint}/{uuid4()}/offers/{uuid4()}/revisions", headers=headers("owner"))).status_code == 404
+            assert (await client.get(f"{endpoint}/{uuid4()}/activation-preview", headers=headers("owner"))).status_code == 404
             assert (await create()).status_code == 404
             assert (await client.post(
                 f"{endpoint}/{uuid4()}/archive", json={"expected_version": 1}, headers=headers("owner"),
@@ -648,6 +649,64 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                 await db.execute(delete(CatalogOffer).where(CatalogOffer.id.in_(search_fixture_ids)))
                 await db.execute(delete(CatalogProduct).where(CatalogProduct.id == foreign_product_id))
 
+            activation_url = f"{endpoint}/{pid}/activation-preview"
+
+            async def activation_preview(product_id=pid, role="owner"):
+                return await client.get(f"{endpoint}/{product_id}/activation-preview", headers=headers(role))
+
+            assert (await client.get(activation_url)).status_code == 401
+            assert (await client.get(activation_url, headers={
+                "Authorization": f"Bearer {demo_token}",
+            })).status_code in {401, 403}
+            for denied_role in ("none", "expired", "future"):
+                assert (await activation_preview(role=denied_role)).status_code == 403
+            foreign_activation = await activation_preview(role="other")
+            missing_activation = await activation_preview(uuid4(), role="other")
+            assert foreign_activation.status_code == missing_activation.status_code == 404
+            assert foreign_activation.json()["error"] == missing_activation.json()["error"]
+            ready_activation = await activation_preview()
+            assert ready_activation.status_code == 200 and ready_activation.headers["cache-control"] == "private, no-store"
+            assert ready_activation.json() == {
+                "product_id": pid, "product_version": 1, "kind": "simple",
+                "offers_by_status": dict(draft=1, active=0, archived=0, deleted=0),
+                "issues": [], "ready_for_local_activation": True, "marketplace_operation_performed": False,
+            }
+            assert ready_activation.json() == (await activation_preview()).json()
+            for item, expected in zip(created[1:], (
+                ["OFFER_COUNT_INVALID", "VARIANT_COMBINATIONS_UNVERIFIED"],
+                ["OFFER_COUNT_INVALID", "BUNDLE_RECIPE_UNVERIFIED"],
+                ["OFFER_COUNT_INVALID", "VARIANT_COMBINATIONS_UNVERIFIED", "BUNDLE_RECIPE_UNVERIFIED"],
+            )):
+                result = await activation_preview(item["id"])
+                assert result.status_code == 200
+                assert result.json()["ready_for_local_activation"] is False
+                assert [issue["code"] for issue in result.json()["issues"]] == expected
+                assert all(issue["message"] for issue in result.json()["issues"])
+
+            # Только проверка чтения: временные данные не создают ревизии и затем удаляются.
+            activation_fixtures = [uuid4() for _ in created[1:]]
+            async with sessions() as db, db.begin():
+                parent = await db.get(CatalogProduct, UUID(pid))
+                parent.title = "  "
+                for item, fixture_id in zip(created[1:], activation_fixtures):
+                    db.add(CatalogOffer(
+                        id=fixture_id, user_id=ids["owner"], product_id=UUID(item["id"]), sku=f"ACT-{fixture_id}",
+                    ))
+            assert [issue["code"] for issue in (await activation_preview()).json()["issues"]] == ["TITLE_REQUIRED"]
+            for item, expected in zip(created[1:], (
+                ["VARIANT_COMBINATIONS_UNVERIFIED"], ["BUNDLE_RECIPE_UNVERIFIED"],
+                ["VARIANT_COMBINATIONS_UNVERIFIED", "BUNDLE_RECIPE_UNVERIFIED"],
+            )):
+                result = (await activation_preview(item["id"])).json()
+                assert result["offers_by_status"]["draft"] == 1
+                assert result["ready_for_local_activation"] is False
+                assert [issue["code"] for issue in result["issues"]] == expected
+            async with sessions() as db, db.begin():
+                parent = await db.get(CatalogProduct, UUID(pid))
+                parent.title = created[0]["title"]
+                await db.execute(delete(CatalogOffer).where(CatalogOffer.id.in_(activation_fixtures)))
+            assert (await activation_preview()).json() == ready_activation.json()
+
             preview_url = f"{endpoint}/{pid}/archive-preview"
 
             async def archive_preview(url=preview_url, role="owner"):
@@ -778,6 +837,13 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert preview.headers["cache-control"] == "private, no-store"
             assert preview.json() == expected_preview == (await archive_preview()).json()
 
+            invalid_activation = (await activation_preview()).json()
+            assert invalid_activation["ready_for_local_activation"] is False
+            assert invalid_activation["offers_by_status"] == expected_preview["offers_by_status"]
+            assert [issue["code"] for issue in invalid_activation["issues"]] == [
+                "OFFER_COUNT_INVALID", "ACTIVE_OFFER_PRESENT",
+            ]
+
             preview_delete_result = await delete_preview()
             assert preview_delete_result.status_code == 200
             assert preview_delete_result.headers["cache-control"] == "private, no-store"
@@ -879,6 +945,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (await client.patch(offer_edit, json=change, headers=headers("owner"))).status_code == 403
             assert (await offer_page()).status_code == 403
             assert (await archive_preview()).status_code == 403
+            assert (await activation_preview()).status_code == 403
             assert (await revision_page()).status_code == 403
             assert (await offer_history()).status_code == 403
             assert (await client.get(endpoint, headers=headers("owner"), params={"q": "QA-Test-02"})).status_code == 403
@@ -906,6 +973,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert archived_history.status_code == 200
             assert [(item["version"], item["action"]) for item in archived_history.json()["items"]] == [(3, "archive"), (2, "edit"), (1, "create")]
             assert archived_history.json()["items"][0]["snapshot"]["status"] == "archived"
+            assert (await activation_preview()).status_code == 404
             assert (await offer_history()).json()["items"] == saved_offer_history
             assert (await client.get(update_url, headers=headers("owner"))).status_code == 404
             assert (await offer_page()).status_code == 404
@@ -971,6 +1039,9 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert listing.status_code == 200 and pid in [row["id"] for row in listing.json()["items"]]
             assert await search_ids("QA-Test-02", status="archived") == []
             assert await search_ids("QA-Test-02", status="draft") == [pid]
+            restored_activation = (await activation_preview()).json()
+            assert restored_activation["ready_for_local_activation"] is True
+            assert restored_activation["product_version"] == 4
             assert (await offer_page()).json()["items"] == [changed]
 
             async with sessions() as db, db.begin():

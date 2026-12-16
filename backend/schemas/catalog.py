@@ -113,6 +113,24 @@ class CatalogArchiveOfferCounts(BaseModel):
     deleted: int
 
 
+class CatalogActivationIssue(BaseModel):
+    code: Literal[
+        "TITLE_REQUIRED", "OFFER_COUNT_INVALID", "ACTIVE_OFFER_PRESENT",
+        "VARIANT_COMBINATIONS_UNVERIFIED", "BUNDLE_RECIPE_UNVERIFIED",
+    ]
+    message: str
+
+
+class CatalogActivationPreview(BaseModel):
+    product_id: UUID
+    product_version: int
+    kind: ProductKind
+    offers_by_status: CatalogArchiveOfferCounts
+    issues: list[CatalogActivationIssue]
+    ready_for_local_activation: bool
+    marketplace_operation_performed: Literal[False]
+
+
 class CatalogArchivePreview(BaseModel):
     product_id: UUID
     product_version: int
