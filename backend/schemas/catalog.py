@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -119,3 +120,33 @@ class CatalogArchivePreview(BaseModel):
 class CatalogDeletePreview(CatalogArchivePreview):
     blockers: list[Literal["PRIOR_LOCAL_ACTIVATION", "LOCAL_OFFER_DEPENDENCIES", "DEPENDENCIES_UNVERIFIED"]]
     hard_delete_allowed: Literal[False]
+
+
+class CatalogProductRevisionSnapshot(BaseModel):
+    # Не возвращаем произвольные ключи JSONB или секреты из будущих полей снимка.
+    model_config = ConfigDict(extra="ignore")
+
+    kind: ProductKind | None = None
+    status: Literal["draft", "active", "archived"] | None = None
+    title: str | None = None
+    description: str | None = None
+    brand: str | None = None
+    manufacturer: str | None = None
+
+
+class CatalogProductRevisionResult(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    version: int
+    actor_id: UUID
+    request_id: UUID
+    action: str
+    created_at: datetime
+    snapshot: CatalogProductRevisionSnapshot
+
+
+class CatalogProductRevisionPage(BaseModel):
+    items: list[CatalogProductRevisionResult]
+    limit: int
+    offset: int
+    has_more: bool

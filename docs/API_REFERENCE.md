@@ -47,3 +47,8 @@
 - `WB_ACCESS_TOKEN_REQUIREMENTS.md` — интеграция Wildberries;
 - `SBER_ACQUIRING.md` — acquiring;
 - `LEGAL_CONSENT.md` — legal consent contract.
+
+
+## История локального каталога (#265)
+
+`GET /catalog/products/{product_id}/revisions` — неизменяемые снимки собственного неудалённого черновика или архивного товара, по убыванию версии. Использует действующий флаг `CATALOG_DRAFT_WRITE_ENABLED` (выключен по умолчанию), сессию активного продавца и текущее право тарифа `catalog_write`. Чужой, удалённый или отсутствующий товар — одинаковый HTTP 404; без права — 403. Параметры `limit` (1–100, по умолчанию 30) и `offset` (0–10000, по умолчанию 0). Ответ: `items`, `limit`, `offset`, `has_more`. Каждая строка содержит `version`, `actor_id`, `request_id`, `action`, `created_at` и снимок разрешённых полей `kind`, `status`, `title`, `description`, `brand`, `manufacturer`; отсутствующие исторические значения не подменяются текущими. Прочие ключи JSONB не выдаются. Пустая страница своего товара — 200 с пустым списком. Заголовок `Cache-Control: private, no-store`. Чтение не создаёт ревизии и не меняет каталог, предложения, публикации или данные площадок.

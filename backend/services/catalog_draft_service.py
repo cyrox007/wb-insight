@@ -133,6 +133,39 @@ async def list_catalog_offer_drafts(
     return items[:limit], len(items) > limit
 
 
+async def list_catalog_product_revisions(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, limit: int, offset: int,
+) -> tuple[list[CatalogProductRevision], bool]:
+    """Читает историю собственного черновика или архивного товара без изменений."""
+    _validate_page(limit, offset)
+    await _require_active_seller(session, owner_id, lock=False)
+    page = (
+        select(CatalogProductRevision)
+        .where(
+            CatalogProductRevision.user_id == CatalogProduct.user_id,
+            CatalogProductRevision.product_id == CatalogProduct.id,
+        )
+        .correlate(CatalogProduct)
+        .order_by(CatalogProductRevision.version.desc())
+        .offset(offset).limit(limit + 1)
+        .lateral()
+    )
+    revision = aliased(CatalogProductRevision, page)
+    stmt = (
+        _own_products(owner_id).where(
+            CatalogProduct.id == product_id, CatalogProduct.status.in_(("draft", "archived")),
+        )
+        .with_only_columns(CatalogProduct.id, revision)
+        .outerjoin(revision, true())
+        .order_by(revision.version.desc())
+    )
+    rows = (await session.execute(stmt)).all()
+    if not rows:
+        raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
+    items = [item for _, item in rows if item is not None]
+    return items[:limit], len(items) > limit
+
+
 async def _catalog_draft_dependencies(
     session: AsyncSession, *, owner_id: UUID, product_id: UUID, for_deletion: bool = False,
 ) -> dict:
