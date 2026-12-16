@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Annotated
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,13 +12,13 @@ from core.dependencies import get_db_session
 from core.middleware import auth_middle
 from models.subscription_model import SubscriptionStatus
 from schemas.catalog import (
-    CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch, CatalogDraftQuery, CatalogDraftResult,
+    CatalogArchivePreview, CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch, CatalogDraftQuery, CatalogDraftResult,
     CatalogOfferDraftCreate, CatalogOfferDraftPage, CatalogOfferDraftPatch, CatalogOfferDraftResult,
     CatalogPageQuery,
 )
 from services.catalog_draft_service import (
     CatalogDraftError, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
-    list_catalog_offer_drafts,
+    list_catalog_offer_drafts, preview_catalog_draft_archive,
     read_catalog_draft, update_catalog_draft, update_catalog_offer_draft,
 )
 from services.subscription_service import get_active_subscription
@@ -100,6 +100,21 @@ async def read_product(
 ):
     try:
         return await read_catalog_draft(session, owner_id=owner_id, product_id=product_id)
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@router.get("/{product_id}/archive-preview", response_model=CatalogArchivePreview)
+async def preview_archive(
+    product_id: UUID,
+    response: Response,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        result = await preview_catalog_draft_archive(session, owner_id=owner_id, product_id=product_id)
+        response.headers["Cache-Control"] = "private, no-store"
+        return result
     except CatalogDraftError as exc:
         return _draft_error(exc)
 

@@ -332,6 +332,9 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             off_offer = f"{endpoint}/{uuid4()}/offers"
             assert (await client.post(off_offer, json={"sku": "NOT-ENABLED"}, headers=headers("owner"))).status_code == 404
             assert (await client.get(off_offer, headers=headers("owner"))).status_code == 404
+            assert (await client.get(
+                f"{endpoint}/{uuid4()}/archive-preview", headers=headers("owner"),
+            )).status_code == 404
             assert (await create()).status_code == 404
             assert (await client.get(endpoint, headers=headers('owner'))).status_code == 404
             monkeypatch.setattr(config, "CATALOG_DRAFT_WRITE_ENABLED", True)
@@ -477,11 +480,31 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                 "items": [], "limit": 30, "offset": 0, "has_more": False,
             }
 
+            preview_url = f"{endpoint}/{pid}/archive-preview"
+
+            async def archive_preview(url=preview_url, role="owner"):
+                return await client.get(url, headers=headers(role))
+
+            assert (await client.get(preview_url)).status_code == 401
+            assert (await client.get(preview_url, headers={
+                "Authorization": f"Bearer {demo_token}",
+            })).status_code in {401, 403}
+            for denied_role in ("none", "expired", "future"):
+                assert (await archive_preview(role=denied_role)).status_code == 403
+            foreign_preview = await archive_preview(role="other")
+            missing_preview = await archive_preview(f"{endpoint}/{uuid4()}/archive-preview", role="other")
+            assert foreign_preview.status_code == missing_preview.status_code == 404
+            assert foreign_preview.json()["error"] == missing_preview.json()["error"]
+            empty_preview = await archive_preview(f"{endpoint}/{created[1]['id']}/archive-preview")
+            assert empty_preview.status_code == 200
+            assert empty_preview.json()["offers_by_status"] == dict(draft=0, active=0, archived=0, deleted=0)
+
             # Ровно одна общая отметка времени — проверяем устойчивую сортировку по id.
             fixtures = [
                 (uuid4(), UUID(pid), "draft"),
                 (uuid4(), UUID(pid), "draft"),
                 (uuid4(), UUID(pid), "archived"),
+                (uuid4(), UUID(pid), "active"),
                 (uuid4(), UUID(pid), "active"),
                 (uuid4(), UUID(created[1]["id"]), "draft"),
             ]
@@ -489,7 +512,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                 for fixture_id, parent, offer_status in fixtures:
                     db.add(CatalogOffer(
                         id=fixture_id, user_id=ids["owner"], product_id=parent, sku=f"QA-{fixture_id}",
-                        status=offer_status, created_at=now,
+                        status=offer_status, created_at=now, deleted_at=now if fixture_id == fixtures[-2][0] else None,
                     ))
                 first_offer = await db.get(CatalogOffer, offer_id)
                 first_offer.created_at = now
@@ -510,15 +533,29 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                 str(fixtures[-1][0]),
             ]
 
+            expected_preview = {
+                "product_id": pid, "product_version": 1,
+                "offers_by_status": dict(draft=3, active=1, archived=1, deleted=1),
+                "product_revisions": 1, "offer_revisions": 2,
+                "unchecked_dependencies": ["marketplace_bindings", "bundles", "collections", "costs", "facts"],
+                "marketplace_sales_checked": False,
+            }
+            preview = await archive_preview()
+            assert preview.status_code == 200, preview.text
+            assert preview.headers["cache-control"] == "private, no-store"
+            assert preview.json() == expected_preview == (await archive_preview()).json()
+
             async with sessions() as db, db.begin():
                 parent = await db.get(CatalogProduct, UUID(pid))
                 parent.deleted_at = now
             assert (await offer_page()).status_code == 404
+            assert (await archive_preview()).status_code == 404
             async with sessions() as db, db.begin():
                 parent = await db.get(CatalogProduct, UUID(pid))
                 parent.deleted_at = None
                 parent.status = "archived"
             assert (await offer_page()).status_code == 404
+            assert (await archive_preview()).status_code == 404
             async with sessions() as db, db.begin():
                 parent = await db.get(CatalogProduct, UUID(pid))
                 parent.status = "draft"
@@ -544,6 +581,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (await client.post(offer_url, json={"sku": "NO-LONGER-GRANTED"}, headers=headers("owner"))).status_code == 403
             assert (await client.patch(offer_edit, json=change, headers=headers("owner"))).status_code == 403
             assert (await offer_page()).status_code == 403
+            assert (await archive_preview()).status_code == 403
             async with sessions() as db, db.begin():
                 grant = await db.get(TariffLimit, (tariff_id, "catalog_write"))
                 grant.limit_value = 1

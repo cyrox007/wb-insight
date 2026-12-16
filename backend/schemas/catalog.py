@@ -84,3 +84,20 @@ class CatalogOfferDraftPage(BaseModel):
     limit: int
     offset: int
     has_more: bool
+
+
+class CatalogArchiveOfferCounts(BaseModel):
+    draft: int
+    active: int
+    archived: int
+    deleted: int
+
+
+class CatalogArchivePreview(BaseModel):
+    product_id: UUID
+    product_version: int
+    offers_by_status: CatalogArchiveOfferCounts
+    product_revisions: int
+    offer_revisions: int
+    unchecked_dependencies: list[Literal["marketplace_bindings", "bundles", "collections", "costs", "facts"]]
+    marketplace_sales_checked: Literal[False]
