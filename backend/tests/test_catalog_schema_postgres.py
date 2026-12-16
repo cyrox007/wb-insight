@@ -390,7 +390,15 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
 
             pid = created[0]["id"]
             update_url = f"{endpoint}/{pid}"
-            assert (await client.get(update_url, headers=headers("owner"))).json() == created[0]
+            draft_card = await client.get(update_url, headers=headers("owner"))
+            assert draft_card.status_code == 200 and draft_card.json() == created[0]
+            assert draft_card.headers["cache-control"] == "private, no-store"
+            assert (await client.get(update_url)).status_code == 401
+            assert (await client.get(update_url, headers={
+                "Authorization": f"Bearer {demo_token}",
+            })).status_code in {401, 403}
+            for denied_role in ("none", "expired", "future"):
+                assert (await client.get(update_url, headers=headers(denied_role))).status_code == 403
             foreign = await client.get(update_url, headers=headers("other"))
             missing = await client.get(f"{endpoint}/{uuid4()}", headers=headers("other"))
             assert foreign.status_code == missing.status_code == 404
@@ -976,7 +984,13 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert archived_history.json()["items"][0]["snapshot"]["status"] == "archived"
             assert (await activation_preview()).status_code == 404
             assert (await offer_history()).json()["items"] == saved_offer_history
-            assert (await client.get(update_url, headers=headers("owner"))).status_code == 404
+            archived_card = await client.get(update_url, headers=headers("owner"))
+            assert archived_card.status_code == 200
+            assert archived_card.json() == {**amended.json(), "status": "archived", "version": 3}
+            assert archived_card.headers["cache-control"] == "private, no-store"
+            assert (await client.get(update_url, headers=headers("other"))).status_code == 404
+            assert (await client.patch(update_url, json={"expected_version": 3, "title": "Изменение архива"},
+                                       headers=headers("owner"))).status_code == 409
             assert (await offer_page()).status_code == 404
             assert (await archive_preview()).status_code == 404
             assert (await delete_preview()).status_code == 404
@@ -1017,12 +1031,13 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                             db, owner_id=ids["owner"], product_id=UUID(pid), expected_version=3,
                             request_id=uuid4(),
                         )
-            assert (await client.get(update_url, headers=headers("owner"))).status_code == 404
+            assert (await client.get(update_url, headers=headers("owner"))).json() == archived_card.json()
 
             outcomes = await asyncio.wait_for(asyncio.gather(restore(3), restore(3)), timeout=10)
             assert sorted(res.status_code for res in outcomes) == [200, 409]
             accepted = next(res for res in outcomes if res.status_code == 200)
             assert accepted.json() == {**amended.json(), "version": 4}
+            assert (await client.get(update_url, headers=headers("owner"))).json() == accepted.json()
             conflict = next(res for res in outcomes if res.status_code == 409)
             assert conflict.json()["error"]["details"] == {"current_version": 4}
             repeat = await restore(4)
@@ -1121,6 +1136,24 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert await search_ids("QA-Test-02", status="active") == [pid]
             assert await search_ids("QA-Test-02", status="draft") == []
             assert await search_ids("QA-Test-02", "other", status="active") == []
+            active_card = await client.get(update_url, headers=headers("owner"))
+            assert active_card.status_code == 200
+            assert active_card.json() == {**amended.json(), "status": "active", "version": 5}
+            assert active_card.headers["cache-control"] == "private, no-store"
+            foreign_card = await client.get(update_url, headers=headers("other"))
+            missing_card = await client.get(f"{endpoint}/{uuid4()}", headers=headers("other"))
+            assert foreign_card.status_code == missing_card.status_code == 404
+            assert foreign_card.json()["error"] == missing_card.json()["error"]
+            assert (await client.patch(update_url, json={"expected_version": 5, "title": "Изменение активного"},
+                                       headers=headers("owner"))).status_code == 409
+            async with sessions() as db, db.begin():
+                parent = await db.get(CatalogProduct, UUID(pid))
+                parent.deleted_at = now
+            assert (await client.get(update_url, headers=headers("owner"))).status_code == 404
+            async with sessions() as db, db.begin():
+                parent = await db.get(CatalogProduct, UUID(pid))
+                parent.deleted_at = None
+            assert (await client.get(update_url, headers=headers("owner"))).json() == active_card.json()
             assert (await activation_preview()).status_code == 404
             assert (await client.patch(offer_edit, json={"sku": "OTHER", "expected_version": 3},
                                        headers=headers("owner"))).status_code == 404
@@ -1129,6 +1162,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                 tariff = await db.get(TariffPlan, tariff_id)
                 tariff.is_active = False
             assert (await activate(5)).status_code == 403
+            assert (await client.get(update_url, headers=headers("owner"))).status_code == 403
             assert (await create()).status_code == 403
             assert (await client.post(endpoint, json={"kind": "simple"}, headers=headers("owner", 2))).status_code == 401
 

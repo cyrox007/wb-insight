@@ -40,10 +40,14 @@ class CatalogDraftSummary(CatalogProductSummary):
     status: Literal["draft"]
 
 
-class CatalogDraftResult(CatalogDraftSummary):
+class CatalogProductResult(CatalogProductSummary):
     description: str | None
     brand: str | None
     manufacturer: str | None
+
+
+class CatalogDraftResult(CatalogProductResult, CatalogDraftSummary):
+    status: Literal["draft"]
 
 
 class CatalogDraftPage(BaseModel):

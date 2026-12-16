@@ -66,9 +66,10 @@ def _own_drafts(owner_id: UUID):
     return _own_products(owner_id).where(CatalogProduct.status == "draft")
 
 
-async def read_catalog_draft(session: AsyncSession, *, owner_id: UUID, product_id: UUID) -> CatalogProduct:
+async def read_catalog_product(session: AsyncSession, *, owner_id: UUID, product_id: UUID) -> CatalogProduct:
+    """Читает собственный неудалённый товар независимо от его статуса."""
     await _require_active_seller(session, owner_id, lock=False)
-    product = await session.scalar(_own_drafts(owner_id).where(CatalogProduct.id == product_id))
+    product = await session.scalar(_own_products(owner_id).where(CatalogProduct.id == product_id))
     if product is None:
         raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
     return product
