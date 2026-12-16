@@ -86,7 +86,7 @@ class CatalogOfferDraftPage(BaseModel):
     has_more: bool
 
 
-class CatalogArchiveCommand(BaseModel):
+class CatalogProductVersionCommand(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     expected_version: Annotated[int, Field(ge=1, le=2_147_483_647)]

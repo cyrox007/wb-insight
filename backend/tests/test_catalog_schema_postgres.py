@@ -340,6 +340,9 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                 f"{endpoint}/{uuid4()}/archive", json={"expected_version": 1}, headers=headers("owner"),
             )).status_code == 404
             assert (await client.get(endpoint, headers=headers('owner'))).status_code == 404
+            assert (await client.post(
+                f"{endpoint}/{uuid4()}/restore", json={"expected_version": 1}, headers=headers("owner"),
+            )).status_code == 404
             monkeypatch.setattr(config, "CATALOG_DRAFT_WRITE_ENABLED", True)
             assert (await client.post(endpoint, json={"kind": "simple"})).status_code == 401
             demo_token = create_demo_token(ids["demo"])
@@ -549,6 +552,10 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert preview.json() == expected_preview == (await archive_preview()).json()
 
             archive_url = f"{update_url}/archive"
+            restore_url = f"{update_url}/restore"
+
+            async def restore(version, *, url=restore_url, role="owner"):
+                return await client.post(url, json={"expected_version": version}, headers=headers(role))
 
             async def archive(version, *, url=archive_url, role="owner"):
                 return await client.post(url, json={"expected_version": version}, headers=headers(role))
@@ -573,12 +580,15 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                 parent = await db.get(CatalogProduct, UUID(pid))
                 parent.deleted_at = now
             assert (await archive(1)).status_code == 404
+            assert (await restore(1)).status_code == 404
             assert (await offer_page()).status_code == 404
             assert (await archive_preview()).status_code == 404
             async with sessions() as db, db.begin():
                 parent = await db.get(CatalogProduct, UUID(pid))
                 parent.deleted_at = None
                 parent.status = "archived"
+            unproven = await restore(1)
+            assert unproven.status_code == 409 and unproven.json()["error"]["code"] == "PRODUCT_NOT_RESTORABLE"
             assert (await offer_page()).status_code == 404
             assert (await archive_preview()).status_code == 404
             async with sessions() as db, db.begin():
@@ -586,6 +596,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                 parent.status = "active"
             active_archive = await archive(1)
             assert active_archive.status_code == 409 and active_archive.json()["error"]["code"] == "PRODUCT_NOT_DRAFT"
+            assert (await restore(1)).status_code == 409
             async with sessions() as db, db.begin():
                 parent = await db.get(CatalogProduct, UUID(pid))
                 parent.status = "draft"
@@ -651,6 +662,47 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (await client.patch(offer_edit, json=change, headers=headers("owner"))).status_code == 404
             listing = await client.get(endpoint, headers=headers("owner"))
             assert listing.status_code == 200 and pid not in [row["id"] for row in listing.json()["items"]]
+            assert (await client.post(restore_url, json={"expected_version": 3})).status_code == 401
+            assert (await client.post(
+                restore_url, json={"expected_version": 3}, headers={"Authorization": f"Bearer {demo_token}"},
+            )).status_code in {401, 403}
+            assert (await restore("3")).status_code == 422
+            assert (await client.post(restore_url, json={
+                "expected_version": 3, "status": "active",
+            }, headers=headers("owner"))).status_code == 422
+            for role in ("none", "expired", "future"):
+                assert (await restore(3, role=role)).status_code == 403
+            forbidden = await restore(3, role="other")
+            absent = await restore(3, url=f"{endpoint}/{uuid4()}/restore", role="other")
+            assert forbidden.status_code == absent.status_code == 404
+            assert forbidden.json()["error"] == absent.json()["error"]
+            stale_restore = await restore(2)
+            assert stale_restore.status_code == 409
+            assert stale_restore.json()["error"]["details"] == {"current_version": 3}
+            duplicate = await client.post(other_product_url, json={"sku": "qa-test-02"}, headers=headers("owner"))
+            assert duplicate.status_code == 409 and duplicate.json()["error"]["code"] == "SKU_CONFLICT"
+
+            with monkeypatch.context() as m:
+                m.setattr(drafts, "_append_revision", fail_archive_revision)
+                async with sessions() as db, db.begin():
+                    with pytest.raises(RuntimeError, match="fixture revision failure"):
+                        await drafts.restore_catalog_draft(
+                            db, owner_id=ids["owner"], product_id=UUID(pid), expected_version=3,
+                            request_id=uuid4(),
+                        )
+            assert (await client.get(update_url, headers=headers("owner"))).status_code == 404
+
+            outcomes = await asyncio.wait_for(asyncio.gather(restore(3), restore(3)), timeout=10)
+            assert sorted(res.status_code for res in outcomes) == [200, 409]
+            accepted = next(res for res in outcomes if res.status_code == 200)
+            assert accepted.json() == {**amended.json(), "version": 4}
+            conflict = next(res for res in outcomes if res.status_code == 409)
+            assert conflict.json()["error"]["details"] == {"current_version": 4}
+            repeat = await restore(4)
+            assert repeat.status_code == 409 and repeat.json()["error"]["code"] == "PRODUCT_NOT_RESTORABLE"
+            listing = await client.get(endpoint, headers=headers("owner"))
+            assert listing.status_code == 200 and pid in [row["id"] for row in listing.json()["items"]]
+            assert (await offer_page()).json()["items"] == [changed]
 
             async with sessions() as db, db.begin():
                 tariff = await db.get(TariffPlan, tariff_id)
@@ -660,19 +712,23 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
 
         async with sessions() as db:
             rows = (await db.scalars(select(CatalogProduct).where(CatalogProduct.user_id.in_(ids.values())))).all()
-            assert len(rows) == 4 and sorted(row.status for row in rows) == ["archived", "draft", "draft", "draft"]
+            assert len(rows) == 4 and all(row.status == "draft" for row in rows)
             selected = next(row for row in rows if str(row.id) == pid)
-            assert selected.version == 3 and selected.title == "Новый товар" and selected.brand is None
+            assert selected.version == 4 and selected.title == "Новый товар" and selected.brand is None
             assert selected.deleted_at is None
             archived_revision = await db.get(CatalogProductRevision, (ids["owner"], UUID(pid), 3))
             assert archived_revision.action == "archive" and archived_revision.actor_id == ids["owner"]
             assert archived_revision.snapshot["status"] == "archived"
+            restored_revision = await db.get(CatalogProductRevision, (ids["owner"], UUID(pid), 4))
+            assert restored_revision.action == "restore" and restored_revision.actor_id == ids["owner"]
+            assert restored_revision.snapshot == {**archived_revision.snapshot, "status": "draft"}
             revisions = (await db.scalars(select(CatalogProductRevision).where(
                 CatalogProductRevision.user_id.in_(ids.values())
             ))).all()
-            assert len(revisions) == 6 and sum(rev.action == "archive" for rev in revisions) == 1
+            assert len(revisions) == 7 and sum(rev.action == "archive" for rev in revisions) == 1
+            assert sum(rev.action == "restore" for rev in revisions) == 1
             assert all(rev.user_id == ids["owner"] and rev.actor_id == rev.user_id for rev in revisions)
-            assert len({rev.request_id for rev in revisions}) == 6
+            assert len({rev.request_id for rev in revisions}) == 7
             offers = (await db.scalars(select(CatalogOffer).where(CatalogOffer.user_id.in_(ids.values())))).all()
             assert [(offer.id, offer.user_id, offer.product_id, offer.sku_normalized, offer.status, offer.version)
                     for offer in offers] == [(offer_id, ids["owner"], UUID(pid), "qa-test-02", "draft", 2)]
