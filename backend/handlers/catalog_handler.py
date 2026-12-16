@@ -13,10 +13,12 @@ from core.middleware import auth_middle
 from models.subscription_model import SubscriptionStatus
 from schemas.catalog import (
     CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch, CatalogDraftQuery, CatalogDraftResult,
-    CatalogOfferDraftCreate, CatalogOfferDraftPatch, CatalogOfferDraftResult,
+    CatalogOfferDraftCreate, CatalogOfferDraftPage, CatalogOfferDraftPatch, CatalogOfferDraftResult,
+    CatalogPageQuery,
 )
 from services.catalog_draft_service import (
     CatalogDraftError, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
+    list_catalog_offer_drafts,
     read_catalog_draft, update_catalog_draft, update_catalog_offer_draft,
 )
 from services.subscription_service import get_active_subscription
@@ -129,6 +131,22 @@ async def update_product(
             expected_version=payload.expected_version,
             fields=payload.model_dump(exclude_unset=True, exclude={"expected_version"}),
         )
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@router.get("/{product_id}/offers", response_model=CatalogOfferDraftPage)
+async def list_offers(
+    product_id: UUID,
+    query: Annotated[CatalogPageQuery, Query()],
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        items, has_more = await list_catalog_offer_drafts(
+            session, owner_id=owner_id, product_id=product_id, limit=query.limit, offset=query.offset,
+        )
+        return {"items": items, "limit": query.limit, "offset": query.offset, "has_more": has_more}
     except CatalogDraftError as exc:
         return _draft_error(exc)
 

@@ -2,9 +2,10 @@
 
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, true
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from models.catalog import CatalogOffer, CatalogOfferRevision, CatalogProduct, CatalogProductRevision
 from models.users_model import User
@@ -70,12 +71,16 @@ async def read_catalog_draft(session: AsyncSession, *, owner_id: UUID, product_i
     return product
 
 
+def _validate_page(limit: int, offset: int) -> None:
+    if not 1 <= limit <= 100 or not 0 <= offset <= 10_000:
+        raise CatalogDraftError("INVALID_PAGE", "Некорректные границы страницы")
+
+
 async def list_catalog_drafts(
     session: AsyncSession, *, owner_id: UUID, limit: int, offset: int,
     kind: str | None = None, q: str | None = None,
 ) -> tuple[list[CatalogProduct], bool]:
-    if not 1 <= limit <= 100 or not 0 <= offset <= 10_000:
-        raise CatalogDraftError("INVALID_PAGE", "Некорректные границы страницы")
+    _validate_page(limit, offset)
     await _require_active_seller(session, owner_id, lock=False)
     stmt = _own_drafts(owner_id)
     if kind is not None:
@@ -91,6 +96,38 @@ async def list_catalog_drafts(
         .offset(offset).limit(limit + 1)
     )).all()
     return list(rows[:limit]), len(rows) > limit
+
+
+async def list_catalog_offer_drafts(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, limit: int, offset: int,
+) -> tuple[list[CatalogOffer], bool]:
+    _validate_page(limit, offset)
+    await _require_active_seller(session, owner_id, lock=False)
+    # В одном снимке отличаем пустую страницу собственного черновика от отсутствующего товара.
+    page = (
+        select(CatalogOffer)
+        .where(
+            CatalogOffer.user_id == CatalogProduct.user_id,
+            CatalogOffer.product_id == CatalogProduct.id,
+            CatalogOffer.status == "draft",
+        )
+        .correlate(CatalogProduct)
+        .order_by(CatalogOffer.created_at.desc(), CatalogOffer.id.desc())
+        .offset(offset).limit(limit + 1)
+        .lateral()
+    )
+    offer = aliased(CatalogOffer, page)
+    stmt = (
+        _own_drafts(owner_id).where(CatalogProduct.id == product_id)
+        .with_only_columns(CatalogProduct.id, offer)
+        .outerjoin(offer, true())
+        .order_by(offer.created_at.desc(), offer.id.desc())
+    )
+    rows = (await session.execute(stmt)).all()
+    if not rows:
+        raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
+    items = [item for _, item in rows if item is not None]
+    return items[:limit], len(items) > limit
 
 
 async def _append_revision(
