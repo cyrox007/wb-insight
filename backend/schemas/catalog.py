@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 ProductKind = Literal["simple", "variable", "fixed_bundle", "variable_bundle"]
+ProductStatus = Literal["draft", "active", "archived"]
 
 
 class CatalogDraftFields(BaseModel):
@@ -25,14 +26,18 @@ class CatalogDraftPatch(CatalogDraftFields):
     expected_version: Annotated[int, Field(ge=1, le=2_147_483_647)]
 
 
-class CatalogDraftSummary(BaseModel):
+class CatalogProductSummary(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
     kind: ProductKind
-    status: Literal["draft"]
+    status: ProductStatus
     version: int
     title: str
+
+
+class CatalogDraftSummary(CatalogProductSummary):
+    status: Literal["draft"]
 
 
 class CatalogDraftResult(CatalogDraftSummary):
@@ -42,7 +47,7 @@ class CatalogDraftResult(CatalogDraftSummary):
 
 
 class CatalogDraftPage(BaseModel):
-    items: list[CatalogDraftSummary]
+    items: list[CatalogProductSummary]
     limit: int
     offset: int
     has_more: bool
@@ -58,6 +63,7 @@ class CatalogPageQuery(BaseModel):
 class CatalogDraftQuery(CatalogPageQuery):
     kind: ProductKind | None = None
     q: str | None = Field(default=None, max_length=128)
+    status: ProductStatus = "draft"
 
 
 class CatalogOfferDraftCreate(BaseModel):

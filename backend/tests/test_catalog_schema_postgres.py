@@ -383,7 +383,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (await client.get(endpoint, headers=headers("owner"), params={"q": "%_"})).json()["items"] == []
             assert (await client.get(endpoint, headers=headers("other"))).json()["items"] == []
             for query in ({"limit": 101}, {"offset": -1}, {"offset": 10_001}, {"kind": "invalid"},
-                          {"q": "x" * 129}, {"user_id": str(ids["owner"])}):
+                          {"q": "x" * 129}, {"user_id": str(ids["owner"])}, {"status": "invalid"}, {"status": "deleted"}):
                 assert (await client.get(endpoint, headers=headers("owner"), params=query)).status_code == 422
 
             pid = created[0]["id"]
@@ -607,7 +607,44 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert sku_page1 == await search_products("qa-test", limit=1)
             assert set(await search_ids("новый товар")) == {item["id"] for item in created}
             assert await search_ids("новый товар", "other") == []
+            assert await search_products("qa-test", status="draft") == await search_products("qa-test")
+            assert await search_ids("qa-test", status="archived") == []
+            assert await search_ids("qa-test", status="active") == []
+
+            # Проверяем чтение существующих состояний, не добавляя команду активации.
             async with sessions() as db, db.begin():
+                for product_id, state in (
+                    (UUID(pid), "archived"), (UUID(created[1]["id"]), "active"),
+                    (UUID(created[2]["id"]), "archived"), (foreign_product_id, "archived"),
+                ):
+                    product = await db.get(CatalogProduct, product_id)
+                    product.status = state
+            assert await search_ids("qa-test") == []
+            assert await search_ids("qa-test", status="archived") == [pid]
+            assert await search_ids("qa-test", status="active") == [created[1]["id"]]
+            assert await search_ids("qa-test", "other", status="archived") == [str(foreign_product_id)]
+            assert await search_ids("FOREIGN-ONLY", status="archived") == []
+            assert await search_ids("ARCHIVED-ONLY", status="archived") == [pid]
+            assert await search_ids("ACTIVE-ONLY", status="archived") == [pid]
+            assert await search_ids("DELETED-ONLY", status="archived") == []
+            assert await search_ids("qa-test", status="archived", kind="simple") == [pid]
+            assert await search_ids("qa-test", status="archived", kind="variable") == []
+            archived_page1 = await search_products("новый товар", status="archived", limit=1)
+            archived_page2 = await search_products("новый товар", status="archived", limit=1, offset=1)
+            assert archived_page1["has_more"] is True and archived_page2["has_more"] is False
+            archived_items = archived_page1["items"] + archived_page2["items"]
+            assert len(archived_items) == 2 and {item["id"] for item in archived_items} == {pid, created[2]["id"]}
+            assert all(item["status"] == "archived" for item in archived_items)
+            assert (await search_products("qa-test", status="active"))["items"][0]["status"] == "active"
+            async with sessions() as db, db.begin():
+                hidden_parent = await db.get(CatalogProduct, UUID(pid))
+                hidden_parent.deleted_at = now
+            assert await search_ids("qa-test", status="archived") == []
+            async with sessions() as db, db.begin():
+                for item in created[:3]:
+                    product = await db.get(CatalogProduct, UUID(item["id"]))
+                    product.status = "draft"
+                    product.deleted_at = None
                 await db.execute(delete(CatalogOffer).where(CatalogOffer.id.in_(search_fixture_ids)))
                 await db.execute(delete(CatalogProduct).where(CatalogProduct.id == foreign_product_id))
 
@@ -845,6 +882,8 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (await revision_page()).status_code == 403
             assert (await offer_history()).status_code == 403
             assert (await client.get(endpoint, headers=headers("owner"), params={"q": "QA-Test-02"})).status_code == 403
+            for state in ("active", "archived"):
+                assert (await client.get(endpoint, headers=headers("owner"), params={"status": state})).status_code == 403
             assert (await archive(2)).status_code == 403
             async with sessions() as db, db.begin():
                 grant = await db.get(TariffLimit, (tariff_id, "catalog_write"))
@@ -876,6 +915,11 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (await client.patch(offer_edit, json=change, headers=headers("owner"))).status_code == 404
             listing = await client.get(endpoint, headers=headers("owner"))
             assert listing.status_code == 200 and pid not in [row["id"] for row in listing.json()["items"]]
+            archived_listing = await search_products("QA-Test-02", status="archived")
+            assert archived_listing["items"] == [{
+                "id": pid, "kind": "simple", "status": "archived", "version": 3, "title": "Новый товар",
+            }]
+            assert await search_ids("QA-Test-02", "other", status="archived") == []
             assert (await client.post(restore_url, json={"expected_version": 3})).status_code == 401
             assert (await client.post(
                 restore_url, json={"expected_version": 3}, headers={"Authorization": f"Bearer {demo_token}"},
@@ -925,6 +969,8 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (await offer_history()).json()["items"] == saved_offer_history
             listing = await client.get(endpoint, headers=headers("owner"))
             assert listing.status_code == 200 and pid in [row["id"] for row in listing.json()["items"]]
+            assert await search_ids("QA-Test-02", status="archived") == []
+            assert await search_ids("QA-Test-02", status="draft") == [pid]
             assert (await offer_page()).json()["items"] == [changed]
 
             async with sessions() as db, db.begin():

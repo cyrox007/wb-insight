@@ -81,11 +81,13 @@ def _validate_page(limit: int, offset: int) -> None:
 
 async def list_catalog_drafts(
     session: AsyncSession, *, owner_id: UUID, limit: int, offset: int,
-    kind: str | None = None, q: str | None = None,
+    kind: str | None = None, q: str | None = None, status: str = "draft",
 ) -> tuple[list[CatalogProduct], bool]:
     _validate_page(limit, offset)
     await _require_active_seller(session, owner_id, lock=False)
-    stmt = _own_drafts(owner_id)
+    if status not in ("draft", "active", "archived"):
+        raise CatalogDraftError("INVALID_STATUS", "Некорректный статус товара")
+    stmt = _own_products(owner_id).where(CatalogProduct.status == status)
     if kind is not None:
         stmt = stmt.where(CatalogProduct.kind == kind)
     if q is not None:
@@ -93,13 +95,16 @@ async def list_catalog_drafts(
         if len(q) > 128 or "\0" in q or any(0xD800 <= ord(c) <= 0xDFFF for c in q):
             raise CatalogDraftError("INVALID_QUERY", "Некорректное название для поиска")
         if q:
-            sku_match = select(1).where(
+            sku_query = select(1).where(
                 CatalogOffer.user_id == CatalogProduct.user_id,
                 CatalogOffer.product_id == CatalogProduct.id,
-                CatalogOffer.status == "draft",
                 CatalogOffer.deleted_at.is_(None),
                 CatalogOffer.sku.icontains(q, autoescape=True),
-            ).correlate(CatalogProduct).exists()
+            )
+            # Архивирование родителя не меняет статусы предложений.
+            if status == "draft":
+                sku_query = sku_query.where(CatalogOffer.status == "draft")
+            sku_match = sku_query.correlate(CatalogProduct).exists()
             stmt = stmt.where(or_(CatalogProduct.title.icontains(q, autoescape=True), sku_match))
     rows = (await session.scalars(
         stmt.order_by(CatalogProduct.created_at.desc(), CatalogProduct.id.desc())

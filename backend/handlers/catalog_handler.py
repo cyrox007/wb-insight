@@ -89,6 +89,7 @@ async def list_products(
     try:
         items, has_more = await list_catalog_drafts(
             session, owner_id=owner_id, limit=query.limit, offset=query.offset, kind=query.kind, q=query.q,
+            status=query.status,
         )
         return {"items": items, "limit": query.limit, "offset": query.offset, "has_more": has_more}
     except CatalogDraftError as exc:
