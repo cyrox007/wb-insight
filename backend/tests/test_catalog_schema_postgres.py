@@ -383,7 +383,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (await client.get(endpoint, headers=headers("owner"), params={"q": "%_"})).json()["items"] == []
             assert (await client.get(endpoint, headers=headers("other"))).json()["items"] == []
             for query in ({"limit": 101}, {"offset": -1}, {"offset": 10_001}, {"kind": "invalid"},
-                          {"q": "x" * 101}, {"user_id": str(ids["owner"])}):
+                          {"q": "x" * 129}, {"user_id": str(ids["owner"])}):
                 assert (await client.get(endpoint, headers=headers("owner"), params=query)).status_code == 422
 
             pid = created[0]["id"]
@@ -550,6 +550,66 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (await offer_page(other_product_url)).json() == {
                 "items": [], "limit": 30, "offset": 0, "has_more": False,
             }
+
+            # Одинаковые локальные коды у разных владельцев не связывают товары.
+            # Временные предложения без истории нужны только для проверки поиска.
+            foreign_product_id = uuid4()
+            search_fixtures = [
+                (ids["owner"], UUID(pid), "QA-Test-03", "draft", None),
+                (ids["owner"], UUID(created[1]["id"]), "QA-Test-04", "draft", None),
+                (ids["other"], foreign_product_id, "QA-Test-02", "draft", None),
+                (ids["other"], foreign_product_id, "FOREIGN-ONLY", "draft", None),
+                (ids["owner"], UUID(pid), "000123%_", "draft", None),
+                (ids["owner"], UUID(pid), "ARCHIVED-ONLY", "archived", None),
+                (ids["owner"], UUID(pid), "DELETED-ONLY", "draft", now),
+                (ids["owner"], UUID(pid), "ACTIVE-ONLY", "active", None),
+                (ids["owner"], UUID(created[1]["id"]), "X" * 128, "draft", None),
+            ]
+            search_fixture_ids = [uuid4() for _ in search_fixtures]
+            async with sessions() as db, db.begin():
+                db.add(CatalogProduct(
+                    id=foreign_product_id, user_id=ids["other"], kind="simple", title="Чужой товар",
+                ))
+                await db.flush()
+                for fixture_id, (owner, parent, sku, state, deleted_at) in zip(search_fixture_ids, search_fixtures):
+                    db.add(CatalogOffer(
+                        id=fixture_id, user_id=owner, product_id=parent, sku=sku,
+                        status=state, deleted_at=deleted_at,
+                    ))
+
+            async def search_products(q, role="owner", **params):
+                reply = await client.get(endpoint, headers=headers(role), params={"q": q, **params})
+                assert reply.status_code == 200, reply.text
+                return reply.json()
+
+            async def search_ids(q, role="owner", **params):
+                return [item["id"] for item in (await search_products(q, role, **params))["items"]]
+
+            assert await search_ids(" QA-test-02 ") == [pid]
+            assert await search_ids("qa-test-02", "other") == [str(foreign_product_id)]
+            assert await search_ids("FOREIGN-ONLY") == []
+            assert await search_ids("FOREIGN-ONLY", "other") == [str(foreign_product_id)]
+            assert await search_ids("QA-Test-01") == []  # Старый SKU из истории не участвует.
+            assert await search_ids("000123%_") == [pid]
+            assert await search_ids("%_") == [pid]
+            assert await search_ids("123_") == []
+            assert await search_ids("X" * 128) == [created[1]["id"]]
+            for hidden_sku in ("ARCHIVED-ONLY", "DELETED-ONLY", "ACTIVE-ONLY"):
+                assert await search_ids(hidden_sku) == []
+            assert set(await search_ids("qa-test")) == {pid, created[1]["id"]}
+            assert await search_ids("qa-test", kind="simple") == [pid]
+            assert await search_ids("qa-test", kind="fixed_bundle") == []
+            sku_page1 = await search_products("qa-test", limit=1)
+            sku_page2 = await search_products("qa-test", limit=1, offset=1)
+            assert sku_page1["has_more"] is True and sku_page2["has_more"] is False
+            assert len(sku_page1["items"]) == len(sku_page2["items"]) == 1
+            assert {item["id"] for item in sku_page1["items"] + sku_page2["items"]} == {pid, created[1]["id"]}
+            assert sku_page1 == await search_products("qa-test", limit=1)
+            assert set(await search_ids("новый товар")) == {item["id"] for item in created}
+            assert await search_ids("новый товар", "other") == []
+            async with sessions() as db, db.begin():
+                await db.execute(delete(CatalogOffer).where(CatalogOffer.id.in_(search_fixture_ids)))
+                await db.execute(delete(CatalogProduct).where(CatalogProduct.id == foreign_product_id))
 
             preview_url = f"{endpoint}/{pid}/archive-preview"
 
@@ -724,12 +784,14 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (await offer_page()).status_code == 404
             assert (await archive_preview()).status_code == 404
             assert (await delete_preview()).status_code == 404
+            assert await search_ids("QA-Test-02") == []
             async with sessions() as db, db.begin():
                 parent = await db.get(CatalogProduct, UUID(pid))
                 parent.deleted_at = None
                 parent.status = "archived"
             unproven = await restore(1)
             assert unproven.status_code == 409 and unproven.json()["error"]["code"] == "PRODUCT_NOT_RESTORABLE"
+            assert await search_ids("QA-Test-02") == []
             assert (await offer_page()).status_code == 404
             assert (await archive_preview()).status_code == 404
             assert (await delete_preview()).status_code == 404
@@ -782,6 +844,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (await archive_preview()).status_code == 403
             assert (await revision_page()).status_code == 403
             assert (await offer_history()).status_code == 403
+            assert (await client.get(endpoint, headers=headers("owner"), params={"q": "QA-Test-02"})).status_code == 403
             assert (await archive(2)).status_code == 403
             async with sessions() as db, db.begin():
                 grant = await db.get(TariffLimit, (tariff_id, "catalog_write"))

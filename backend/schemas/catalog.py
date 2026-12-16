@@ -57,7 +57,7 @@ class CatalogPageQuery(BaseModel):
 
 class CatalogDraftQuery(CatalogPageQuery):
     kind: ProductKind | None = None
-    q: str | None = Field(default=None, max_length=100)
+    q: str | None = Field(default=None, max_length=128)
 
 
 class CatalogOfferDraftCreate(BaseModel):

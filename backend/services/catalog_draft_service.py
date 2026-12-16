@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from sqlalchemy import func, select, true
+from sqlalchemy import func, or_, select, true
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -90,10 +90,17 @@ async def list_catalog_drafts(
         stmt = stmt.where(CatalogProduct.kind == kind)
     if q is not None:
         q = q.strip()
-        if len(q) > 100 or "\0" in q or any(0xD800 <= ord(c) <= 0xDFFF for c in q):
+        if len(q) > 128 or "\0" in q or any(0xD800 <= ord(c) <= 0xDFFF for c in q):
             raise CatalogDraftError("INVALID_QUERY", "Некорректное название для поиска")
         if q:
-            stmt = stmt.where(CatalogProduct.title.icontains(q, autoescape=True))
+            sku_match = select(1).where(
+                CatalogOffer.user_id == CatalogProduct.user_id,
+                CatalogOffer.product_id == CatalogProduct.id,
+                CatalogOffer.status == "draft",
+                CatalogOffer.deleted_at.is_(None),
+                CatalogOffer.sku.icontains(q, autoescape=True),
+            ).correlate(CatalogProduct).exists()
+            stmt = stmt.where(or_(CatalogProduct.title.icontains(q, autoescape=True), sku_match))
     rows = (await session.scalars(
         stmt.order_by(CatalogProduct.created_at.desc(), CatalogProduct.id.desc())
         .offset(offset).limit(limit + 1)
