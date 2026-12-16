@@ -283,6 +283,38 @@ async def archive_catalog_draft(
         return await _save_revision(session, product, request_id, "archive")
 
 
+async def restore_catalog_draft(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, request_id: UUID,
+    expected_version: int,
+) -> CatalogProduct:
+    """Возвращает только доказанный локальный архив черновика, без активации."""
+    _require_request_id(request_id)
+    _require_expected_version(expected_version)
+    async with session.begin_nested():
+        product = await _lock_product_for_change(session, owner_id, product_id, expected_version)
+        if product.status != "archived":
+            raise CatalogDraftError("PRODUCT_NOT_RESTORABLE", "Можно восстановить только архивный черновик")
+        revision = CatalogProductRevision
+        history = {
+            row.version: (row.action, row.status)
+            for row in (await session.execute(
+                select(revision.version, revision.action, revision.snapshot["status"].as_string().label("status"))
+                .where(
+                    revision.user_id == owner_id, revision.product_id == product_id,
+                    revision.version.in_((product.version, product.version - 1)),
+                )
+            )).all()
+        }
+        if (
+            history.get(product.version) != ("archive", "archived")
+            or history.get(product.version - 1, (None, None))[1] != "draft"
+        ):
+            raise CatalogDraftError("PRODUCT_NOT_RESTORABLE", "История не подтверждает архивирование черновика")
+        product.status = "draft"
+        product.version += 1
+        return await _save_revision(session, product, request_id, "restore")
+
+
 def _normalize_offer_sku(sku: str) -> str:
     if not isinstance(sku, str):
         raise CatalogDraftError("INVALID_SKU", "SKU должен быть строкой")
