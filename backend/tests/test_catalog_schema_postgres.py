@@ -121,6 +121,78 @@ def _seller_fixture(**overrides):
     return User(**(fields | overrides))
 
 
+async def test_catalog_activation_rejects_stale_offer_snapshot():
+    engine = _draft_test_engine()
+    try:
+        async with engine.connect() as connection:
+            outer = await connection.begin()
+            async with AsyncSession(bind=connection, join_transaction_mode="create_savepoint") as session:
+                owner = _seller_fixture()
+                session.add(owner)
+                await session.flush()
+
+                async def create_ready_product(sku):
+                    product = await drafts.create_catalog_draft(
+                        session, owner_id=owner.id, request_id=uuid4(),
+                        fields={"kind": "simple", "title": "Товар"},
+                    )
+                    offer = await drafts.create_catalog_offer_draft(
+                        session, owner_id=owner.id, product_id=product.id, request_id=uuid4(), sku=sku,
+                    )
+                    preview = await drafts.preview_catalog_draft_activation(
+                        session, owner_id=owner.id, product_id=product.id,
+                    )
+                    assert preview["ready_for_local_activation"] is True
+                    snapshot = [(item["id"], item["version"]) for item in preview["offers_snapshot"]]
+                    return product, offer, snapshot
+
+                added_product, added_offer, added_snapshot = await create_ready_product("ADD-01")
+                await drafts.create_catalog_offer_draft(
+                    session, owner_id=owner.id, product_id=added_product.id, request_id=uuid4(), sku="ADD-02",
+                )
+                with pytest.raises(drafts.CatalogDraftError) as added:
+                    await drafts.activate_catalog_draft(
+                        session, owner_id=owner.id, product_id=added_product.id, request_id=uuid4(),
+                        expected_version=added_product.version, offers_snapshot=added_snapshot,
+                    )
+                assert added.value.code == "OFFERS_CHANGED"
+                await session.refresh(added_product)
+                added_offers = (await session.scalars(
+                    select(CatalogOffer).where(CatalogOffer.product_id == added_product.id)
+                    .order_by(CatalogOffer.id)
+                )).all()
+                assert (added_product.status, added_product.version) == ("draft", 1)
+                assert [(item.status, item.version) for item in added_offers] == [("draft", 1), ("draft", 1)]
+
+                edited_product, edited_offer, edited_snapshot = await create_ready_product("EDIT-01")
+                await drafts.update_catalog_offer_draft(
+                    session, owner_id=owner.id, product_id=edited_product.id, offer_id=edited_offer.id,
+                    request_id=uuid4(), expected_version=1, sku="EDIT-02",
+                )
+                with pytest.raises(drafts.CatalogDraftError) as edited:
+                    await drafts.activate_catalog_draft(
+                        session, owner_id=owner.id, product_id=edited_product.id, request_id=uuid4(),
+                        expected_version=edited_product.version, offers_snapshot=edited_snapshot,
+                    )
+                assert edited.value.code == "OFFERS_CHANGED"
+                await session.refresh(edited_product)
+                await session.refresh(edited_offer)
+                assert (edited_product.status, edited_product.version, edited_offer.status, edited_offer.version) == (
+                    "draft", 1, "draft", 2,
+                )
+                assert await session.scalar(select(func.count()).select_from(CatalogProductRevision).where(
+                    CatalogProductRevision.product_id.in_((added_product.id, edited_product.id)),
+                    CatalogProductRevision.action == "activate",
+                )) == 0
+                assert await session.scalar(select(func.count()).select_from(CatalogOfferRevision).where(
+                    CatalogOfferRevision.offer_id.in_((added_offer.id, edited_offer.id)),
+                    CatalogOfferRevision.action == "activate",
+                )) == 0
+            await outer.rollback()
+    finally:
+        await engine.dispose()
+
+
 async def test_catalog_draft_snapshots_scope_and_savepoint(monkeypatch):
     engine = _draft_test_engine()
     try:
@@ -678,6 +750,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert ready_activation.json() == {
                 "product_id": pid, "product_version": 1, "kind": "simple",
                 "offers_by_status": dict(draft=1, active=0, archived=0, deleted=0),
+                "offers_snapshot": [{"id": str(offer_id), "version": 2}],
                 "issues": [], "ready_for_local_activation": True, "marketplace_operation_performed": False,
             }
             assert ready_activation.json() == (await activation_preview()).json()
@@ -1093,30 +1166,51 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             restored_activation = (await activation_preview()).json()
             assert restored_activation["ready_for_local_activation"] is True
             assert restored_activation["product_version"] == 4
+            assert restored_activation["offers_snapshot"] == [{"id": str(offer_id), "version": 2}]
             assert (await offer_page()).json()["items"] == [changed]
+            activation_snapshot = restored_activation["offers_snapshot"]
 
             activate_url = f"{update_url}/activate"
 
-            async def activate(version, *, url=activate_url, role="owner"):
-                return await client.post(url, json={"expected_version": version}, headers=headers(role))
+            async def activate(version, *, offers_snapshot=None, url=activate_url, role="owner"):
+                snapshot = activation_snapshot if offers_snapshot is None else offers_snapshot
+                return await client.post(
+                    url, json={"expected_version": version, "offers_snapshot": snapshot}, headers=headers(role),
+                )
 
-            assert (await client.post(activate_url, json={"expected_version": 4})).status_code == 401
-            assert (await client.post(activate_url, json={"expected_version": 4}, headers={
+            assert (await client.post(activate_url, json={
+                "expected_version": 4, "offers_snapshot": activation_snapshot,
+            })).status_code == 401
+            assert (await client.post(activate_url, json={
+                "expected_version": 4, "offers_snapshot": activation_snapshot,
+            }, headers={
                 "Authorization": f"Bearer {demo_token}",
             })).status_code in {401, 403}
             for denied_role in ("none", "expired", "future"):
                 assert (await activate(4, role=denied_role)).status_code == 403
             foreign = await activate(4, role="other")
             missing = await activate(4, url=f"{endpoint}/{uuid4()}/activate", role="other")
-            assert foreign.status_code == missing.status_code == 404
+            assert foreign.status_code == 404, foreign.text
+            assert missing.status_code == 404, missing.text
             assert foreign.json()["error"] == missing.json()["error"]
-            for payload in ({"expected_version": True}, {"expected_version": "4"}, {"expected_version": 0},
-                            {"expected_version": 4, "status": "active"}, {"expected_version": 4, "user_id": str(ids["other"])}):
+            for payload in (
+                {"expected_version": True, "offers_snapshot": activation_snapshot},
+                {"expected_version": "4", "offers_snapshot": activation_snapshot},
+                {"expected_version": 0, "offers_snapshot": activation_snapshot},
+                {"expected_version": 4},
+                {"expected_version": 4, "offers_snapshot": [{"id": "не-uuid", "version": 2}]},
+                {"expected_version": 4, "offers_snapshot": [{"id": str(offer_id), "version": "2"}]},
+                {"expected_version": 4, "offers_snapshot": [{"id": str(offer_id), "version": True}]},
+                {"expected_version": 4, "offers_snapshot": [*activation_snapshot, *activation_snapshot]},
+                {"expected_version": 4, "offers_snapshot": activation_snapshot, "status": "active"},
+                {"expected_version": 4, "offers_snapshot": activation_snapshot, "user_id": str(ids["other"])},
+            ):
                 assert (await client.post(activate_url, json=payload, headers=headers("owner"))).status_code == 422
             stale = await activate(3)
             assert stale.status_code == 409 and stale.json()["error"]["details"] == {"current_version": 4}
             for item in created[1:]:
-                denied = await activate(1, url=f"{endpoint}/{item['id']}/activate")
+                snapshot = (await activation_preview(item["id"])).json()["offers_snapshot"]
+                denied = await activate(1, offers_snapshot=snapshot, url=f"{endpoint}/{item['id']}/activate")
                 assert denied.status_code == 409 and denied.json()["error"]["code"] == "PRODUCT_NOT_READY"
 
             # Повторная проверка не доверяет ранее полученному предпросмотру.
@@ -1131,7 +1225,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                 current_offer = await db.get(CatalogOffer, offer_id)
                 current_offer.deleted_at = now
             denied = await activate(4)
-            assert denied.status_code == 409 and denied.json()["error"]["code"] == "PRODUCT_NOT_READY"
+            assert denied.status_code == 409 and denied.json()["error"]["code"] == "OFFERS_CHANGED"
             async with sessions() as db, db.begin():
                 current_offer = await db.get(CatalogOffer, offer_id)
                 current_offer.deleted_at = None
@@ -1148,7 +1242,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                     with pytest.raises(RuntimeError, match="fixture activation revision failure"):
                         await drafts.activate_catalog_draft(
                             db, owner_id=ids["owner"], product_id=UUID(pid),
-                            expected_version=4, request_id=uuid4(),
+                            expected_version=4, offers_snapshot=[(offer_id, 2)], request_id=uuid4(),
                         )
                     parent = await db.get(CatalogProduct, UUID(pid))
                     current_offer = await db.get(CatalogOffer, offer_id)
