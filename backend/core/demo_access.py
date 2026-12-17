@@ -25,6 +25,8 @@ _READ_PATHS = frozenset({
     "/dashboard/sync-status",
     "/dashboard/prices/",
     "/dashboard/stocks/",
+    "/dashboard/finance/",
+    "/dashboard/ads/",
     "/dashboard/expenses/",
     "/dashboard/unity/",
     "/dashboard/profile/",

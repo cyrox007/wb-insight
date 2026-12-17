@@ -436,6 +436,29 @@ jobs:
           bash ops/postgres_restore_drill.sh "${{ steps.backup.outputs.backup }}" | tee /tmp/restore-drill.txt
           grep -F 'restore_drill=success' /tmp/restore-drill.txt
           grep -F 'alembic_revision=ci_restore_revision' /tmp/restore-drill.txt
+          export PGPASSWORD="$DB_PASSWORD"
+          drill="$(sed -n 's/^database=//p' /tmp/restore-drill.txt)"
+          test -n "$drill"
+          test "$(psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -At -c "SELECT count(*) FROM pg_database WHERE datname = '$drill'")" = 0
+          test "$(psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -At -c 'SELECT value FROM restore_marker WHERE id=1')" = backup-roundtrip-ok
+      - name: Проверка неверной ключевой фразы и защиты исходной базы
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PGPASSWORD="$DB_PASSWORD"
+          wrong="$(mktemp)"
+          trap 'rm -f "$wrong"' EXIT
+          printf '%s\n' 'ci-wrong-passphrase' > "$wrong"
+          if BACKUP_ENCRYPTION_PASSPHRASE_FILE="$wrong" RESTORE_DRILL_DB=wb_ci_wrong_phrase bash ops/postgres_restore_drill.sh "${{ steps.backup.outputs.backup }}"; then
+            echo 'Восстановление с неверной фразой неожиданно прошло' >&2
+            exit 1
+          fi
+          test "$(psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -At -c "SELECT count(*) FROM pg_database WHERE datname = 'wb_ci_wrong_phrase'")" = 0
+          if RESTORE_DRILL_DB="$DB_NAME" bash ops/postgres_restore_drill.sh "${{ steps.backup.outputs.backup }}"; then
+            echo 'Проверка неожиданно использовала существующую исходную базу' >&2
+            exit 1
+          fi
+          test "$(psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -At -c 'SELECT value FROM restore_marker WHERE id=1')" = backup-roundtrip-ok
       - name: Verify destructive restore guard
         run: |
           set -euo pipefail
