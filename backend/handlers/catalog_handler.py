@@ -12,15 +12,16 @@ from core.dependencies import get_db_session
 from core.middleware import auth_middle
 from models.subscription_model import SubscriptionStatus
 from schemas.catalog import (
-    CatalogArchivePreview, CatalogArchiveResult, CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch,
+    CatalogActivationPreview, CatalogActivationResult, CatalogArchivePreview, CatalogArchiveResult, CatalogDeletePreview, CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch,
     CatalogDraftQuery, CatalogDraftResult,
-    CatalogOfferDraftCreate, CatalogOfferDraftPage, CatalogOfferDraftPatch, CatalogOfferDraftResult,
-    CatalogPageQuery, CatalogProductVersionCommand,
+    CatalogOfferDraftCreate, CatalogOfferDraftPage, CatalogOfferDraftPatch, CatalogOfferDraftResult, CatalogOfferRevisionPage,
+    CatalogPageQuery, CatalogProductResult, CatalogProductRevisionPage, CatalogProductVersionCommand,
 )
 from services.catalog_draft_service import (
-    CatalogDraftError, archive_catalog_draft, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
-    list_catalog_offer_drafts, preview_catalog_draft_archive,
-    read_catalog_draft, restore_catalog_draft, update_catalog_draft, update_catalog_offer_draft,
+    CatalogDraftError, activate_catalog_draft, archive_catalog_draft, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
+    list_catalog_offer_drafts, list_catalog_offer_revisions, list_catalog_product_revisions,
+    preview_catalog_draft_activation, preview_catalog_draft_archive, preview_catalog_draft_delete,
+    read_catalog_product, restore_catalog_draft, update_catalog_draft, update_catalog_offer_draft,
 )
 from services.subscription_service import get_active_subscription
 from services.tariff_service import get_limit, get_tariff_by_id, is_system_tariff
@@ -35,6 +36,7 @@ _STATUS_BY_CODE = {
     "PRODUCT_NOT_FOUND": status.HTTP_404_NOT_FOUND,
     "VERSION_CONFLICT": status.HTTP_409_CONFLICT,
     "PRODUCT_NOT_DRAFT": status.HTTP_409_CONFLICT,
+    "PRODUCT_NOT_READY": status.HTTP_409_CONFLICT,
     "PRODUCT_NOT_RESTORABLE": status.HTTP_409_CONFLICT,
     "SKU_CONFLICT": status.HTTP_409_CONFLICT,
 }
@@ -88,20 +90,57 @@ async def list_products(
     try:
         items, has_more = await list_catalog_drafts(
             session, owner_id=owner_id, limit=query.limit, offset=query.offset, kind=query.kind, q=query.q,
+            status=query.status,
         )
         return {"items": items, "limit": query.limit, "offset": query.offset, "has_more": has_more}
     except CatalogDraftError as exc:
         return _draft_error(exc)
 
 
-@router.get("/{product_id}", response_model=CatalogDraftResult)
+@router.get("/{product_id}", response_model=CatalogProductResult)
 async def read_product(
     product_id: UUID,
+    response: Response,
     owner_id: UUID = Depends(_catalog_actor),
     session: AsyncSession = Depends(get_db_session, scope="function"),
 ):
     try:
-        return await read_catalog_draft(session, owner_id=owner_id, product_id=product_id)
+        result = await read_catalog_product(session, owner_id=owner_id, product_id=product_id)
+        response.headers["Cache-Control"] = "private, no-store"
+        return result
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@router.get("/{product_id}/revisions", response_model=CatalogProductRevisionPage)
+async def list_product_revisions(
+    product_id: UUID,
+    query: Annotated[CatalogPageQuery, Query()],
+    response: Response,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        items, has_more = await list_catalog_product_revisions(
+            session, owner_id=owner_id, product_id=product_id, limit=query.limit, offset=query.offset,
+        )
+        response.headers["Cache-Control"] = "private, no-store"
+        return {"items": items, "limit": query.limit, "offset": query.offset, "has_more": has_more}
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@router.get("/{product_id}/activation-preview", response_model=CatalogActivationPreview)
+async def preview_activation(
+    product_id: UUID,
+    response: Response,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        result = await preview_catalog_draft_activation(session, owner_id=owner_id, product_id=product_id)
+        response.headers["Cache-Control"] = "private, no-store"
+        return result
     except CatalogDraftError as exc:
         return _draft_error(exc)
 
@@ -117,6 +156,42 @@ async def preview_archive(
         result = await preview_catalog_draft_archive(session, owner_id=owner_id, product_id=product_id)
         response.headers["Cache-Control"] = "private, no-store"
         return result
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@router.get("/{product_id}/preview-delete", response_model=CatalogDeletePreview)
+async def preview_delete(
+    product_id: UUID,
+    response: Response,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        result = await preview_catalog_draft_delete(session, owner_id=owner_id, product_id=product_id)
+        response.headers["Cache-Control"] = "private, no-store"
+        return result
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@router.post("/{product_id}/activate", response_model=CatalogActivationResult)
+async def activate_product(
+    product_id: UUID,
+    payload: CatalogProductVersionCommand,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        product, offer = await activate_catalog_draft(
+            session, owner_id=owner_id, product_id=product_id, request_id=uuid4(),
+            expected_version=payload.expected_version,
+        )
+        return {
+            "id": product.id, "status": product.status, "version": product.version,
+            "offer_id": offer.id, "offer_version": offer.version,
+            "marketplace_operation_performed": False,
+        }
     except CatalogDraftError as exc:
         return _draft_error(exc)
 
@@ -192,6 +267,7 @@ async def update_product(
 async def list_offers(
     product_id: UUID,
     query: Annotated[CatalogPageQuery, Query()],
+    response: Response,
     owner_id: UUID = Depends(_catalog_actor),
     session: AsyncSession = Depends(get_db_session, scope="function"),
 ):
@@ -199,6 +275,7 @@ async def list_offers(
         items, has_more = await list_catalog_offer_drafts(
             session, owner_id=owner_id, product_id=product_id, limit=query.limit, offset=query.offset,
         )
+        response.headers["Cache-Control"] = "private, no-store"
         return {"items": items, "limit": query.limit, "offset": query.offset, "has_more": has_more}
     except CatalogDraftError as exc:
         return _draft_error(exc)
@@ -218,6 +295,26 @@ async def create_offer(
     except CatalogDraftError as exc:
         return _draft_error(exc)
 
+
+
+@router.get("/{product_id}/offers/{offer_id}/revisions", response_model=CatalogOfferRevisionPage)
+async def list_offer_revisions(
+    product_id: UUID,
+    offer_id: UUID,
+    query: Annotated[CatalogPageQuery, Query()],
+    response: Response,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        items, has_more = await list_catalog_offer_revisions(
+            session, owner_id=owner_id, product_id=product_id, offer_id=offer_id,
+            limit=query.limit, offset=query.offset,
+        )
+        response.headers["Cache-Control"] = "private, no-store"
+        return {"items": items, "limit": query.limit, "offset": query.offset, "has_more": has_more}
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
 
 
 @router.patch("/{product_id}/offers/{offer_id}", response_model=CatalogOfferDraftResult)

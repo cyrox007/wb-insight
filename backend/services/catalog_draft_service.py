@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from sqlalchemy import func, select, true
+from sqlalchemy import func, or_, select, true
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -66,9 +66,10 @@ def _own_drafts(owner_id: UUID):
     return _own_products(owner_id).where(CatalogProduct.status == "draft")
 
 
-async def read_catalog_draft(session: AsyncSession, *, owner_id: UUID, product_id: UUID) -> CatalogProduct:
+async def read_catalog_product(session: AsyncSession, *, owner_id: UUID, product_id: UUID) -> CatalogProduct:
+    """Читает собственный неудалённый товар независимо от его статуса."""
     await _require_active_seller(session, owner_id, lock=False)
-    product = await session.scalar(_own_drafts(owner_id).where(CatalogProduct.id == product_id))
+    product = await session.scalar(_own_products(owner_id).where(CatalogProduct.id == product_id))
     if product is None:
         raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
     return product
@@ -81,19 +82,31 @@ def _validate_page(limit: int, offset: int) -> None:
 
 async def list_catalog_drafts(
     session: AsyncSession, *, owner_id: UUID, limit: int, offset: int,
-    kind: str | None = None, q: str | None = None,
+    kind: str | None = None, q: str | None = None, status: str = "draft",
 ) -> tuple[list[CatalogProduct], bool]:
     _validate_page(limit, offset)
     await _require_active_seller(session, owner_id, lock=False)
-    stmt = _own_drafts(owner_id)
+    if status not in ("draft", "active", "archived"):
+        raise CatalogDraftError("INVALID_STATUS", "Некорректный статус товара")
+    stmt = _own_products(owner_id).where(CatalogProduct.status == status)
     if kind is not None:
         stmt = stmt.where(CatalogProduct.kind == kind)
     if q is not None:
         q = q.strip()
-        if len(q) > 100 or "\0" in q or any(0xD800 <= ord(c) <= 0xDFFF for c in q):
+        if len(q) > 128 or "\0" in q or any(0xD800 <= ord(c) <= 0xDFFF for c in q):
             raise CatalogDraftError("INVALID_QUERY", "Некорректное название для поиска")
         if q:
-            stmt = stmt.where(CatalogProduct.title.icontains(q, autoescape=True))
+            sku_query = select(1).where(
+                CatalogOffer.user_id == CatalogProduct.user_id,
+                CatalogOffer.product_id == CatalogProduct.id,
+                CatalogOffer.deleted_at.is_(None),
+                CatalogOffer.sku.icontains(q, autoescape=True),
+            )
+            # Архивирование родителя не меняет статусы предложений.
+            if status == "draft":
+                sku_query = sku_query.where(CatalogOffer.status == "draft")
+            sku_match = sku_query.correlate(CatalogProduct).exists()
+            stmt = stmt.where(or_(CatalogProduct.title.icontains(q, autoescape=True), sku_match))
     rows = (await session.scalars(
         stmt.order_by(CatalogProduct.created_at.desc(), CatalogProduct.id.desc())
         .offset(offset).limit(limit + 1)
@@ -112,8 +125,9 @@ async def list_catalog_offer_drafts(
         .where(
             CatalogOffer.user_id == CatalogProduct.user_id,
             CatalogOffer.product_id == CatalogProduct.id,
-            CatalogOffer.status == "draft",
+            CatalogOffer.deleted_at.is_(None),
         )
+        .where(or_(CatalogProduct.status != "draft", CatalogOffer.status == "draft"))
         .correlate(CatalogProduct)
         .order_by(CatalogOffer.created_at.desc(), CatalogOffer.id.desc())
         .offset(offset).limit(limit + 1)
@@ -121,7 +135,7 @@ async def list_catalog_offer_drafts(
     )
     offer = aliased(CatalogOffer, page)
     stmt = (
-        _own_drafts(owner_id).where(CatalogProduct.id == product_id)
+        _own_products(owner_id).where(CatalogProduct.id == product_id)
         .with_only_columns(CatalogProduct.id, offer)
         .outerjoin(offer, true())
         .order_by(offer.created_at.desc(), offer.id.desc())
@@ -133,8 +147,86 @@ async def list_catalog_offer_drafts(
     return items[:limit], len(items) > limit
 
 
-async def preview_catalog_draft_archive(
-    session: AsyncSession, *, owner_id: UUID, product_id: UUID,
+async def list_catalog_product_revisions(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, limit: int, offset: int,
+) -> tuple[list[CatalogProductRevision], bool]:
+    """Читает историю собственного неудалённого товара любого статуса без изменений."""
+    _validate_page(limit, offset)
+    await _require_active_seller(session, owner_id, lock=False)
+    page = (
+        select(CatalogProductRevision)
+        .where(
+            CatalogProductRevision.user_id == CatalogProduct.user_id,
+            CatalogProductRevision.product_id == CatalogProduct.id,
+        )
+        .correlate(CatalogProduct)
+        .order_by(CatalogProductRevision.version.desc())
+        .offset(offset).limit(limit + 1)
+        .lateral()
+    )
+    revision = aliased(CatalogProductRevision, page)
+    stmt = (
+        _own_products(owner_id).where(CatalogProduct.id == product_id)
+        .with_only_columns(CatalogProduct.id, revision)
+        .outerjoin(revision, true())
+        .order_by(revision.version.desc())
+    )
+    rows = (await session.execute(stmt)).all()
+    if not rows:
+        raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
+    items = [item for _, item in rows if item is not None]
+    return items[:limit], len(items) > limit
+
+
+async def list_catalog_offer_revisions(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, offer_id: UUID, limit: int, offset: int,
+) -> tuple[list[CatalogOfferRevision], bool]:
+    """Читает историю собственного неудалённого предложения любого статуса без изменений."""
+    _validate_page(limit, offset)
+    await _require_active_seller(session, owner_id, lock=False)
+    page = (
+        select(CatalogOfferRevision)
+        .where(
+            CatalogOfferRevision.user_id == CatalogOffer.user_id,
+            CatalogOfferRevision.offer_id == CatalogOffer.id,
+        )
+        .correlate(CatalogOffer)
+        .order_by(CatalogOfferRevision.version.desc())
+        .offset(offset).limit(limit + 1)
+        .lateral()
+    )
+    revision = aliased(CatalogOfferRevision, page)
+    stmt = (
+        _own_products(owner_id).where(CatalogProduct.id == product_id)
+        .join(CatalogOffer, (CatalogOffer.user_id == CatalogProduct.user_id)
+              & (CatalogOffer.product_id == CatalogProduct.id))
+        .where(CatalogOffer.id == offer_id, CatalogOffer.deleted_at.is_(None))
+        .with_only_columns(CatalogOffer.id, revision, maintain_column_froms=True)
+        .outerjoin(revision, true())
+        .order_by(revision.version.desc())
+    )
+    rows = (await session.execute(stmt)).all()
+    if not rows:
+        raise CatalogDraftError("OFFER_NOT_FOUND", "Предложение не найдено")
+    items = [item for _, item in rows if item is not None]
+    return items[:limit], len(items) > limit
+
+
+def _catalog_offer_counts():
+    return (
+        select(
+            *(func.count().filter(CatalogOffer.status == state, CatalogOffer.deleted_at.is_(None)).label(state)
+              for state in ("draft", "active", "archived")),
+            func.count().filter(CatalogOffer.deleted_at.is_not(None)).label("deleted"),
+        ).where(
+            CatalogOffer.user_id == CatalogProduct.user_id,
+            CatalogOffer.product_id == CatalogProduct.id,
+        ).correlate(CatalogProduct).lateral()
+    )
+
+
+async def _catalog_draft_dependencies(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, for_deletion: bool = False,
 ) -> dict:
     await _require_active_seller(session, owner_id, lock=False)
     own_offers = (
@@ -142,13 +234,7 @@ async def preview_catalog_draft_archive(
         CatalogOffer.product_id == CatalogProduct.id,
     )
     # Один снимок PostgreSQL для версии товара, предложений и обеих историй.
-    offer_counts = (
-        select(
-            *(func.count().filter(CatalogOffer.status == state, CatalogOffer.deleted_at.is_(None)).label(state)
-              for state in ("draft", "active", "archived")),
-            func.count().filter(CatalogOffer.deleted_at.is_not(None)).label("deleted"),
-        ).where(*own_offers).correlate(CatalogProduct).lateral()
-    )
+    offer_counts = _catalog_offer_counts()
     product_revisions = (
         select(func.count()).select_from(CatalogProductRevision).where(
             CatalogProductRevision.user_id == CatalogProduct.user_id,
@@ -162,19 +248,28 @@ async def preview_catalog_draft_archive(
             & (CatalogOfferRevision.offer_id == CatalogOffer.id),
         ).where(*own_offers).correlate(CatalogProduct).scalar_subquery()
     )
+    history_columns = ()
+    if for_deletion:
+        prior_activation = select(1).where(
+            CatalogProductRevision.user_id == CatalogProduct.user_id,
+            CatalogProductRevision.product_id == CatalogProduct.id,
+            CatalogProductRevision.snapshot["status"].astext == "active",
+        ).correlate(CatalogProduct).exists()
+        history_columns = (prior_activation.label("prior_local_activation"),)
     stmt = (
         _own_drafts(owner_id).where(CatalogProduct.id == product_id)
         .with_only_columns(
             CatalogProduct.id, CatalogProduct.version,
             offer_counts.c.draft, offer_counts.c.active, offer_counts.c.archived, offer_counts.c.deleted,
             product_revisions.label("product_revisions"), offer_revisions.label("offer_revisions"),
+            *history_columns,
         )
         .join(offer_counts, true())
     )
     row = (await session.execute(stmt)).one_or_none()
     if row is None:
         raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
-    return {
+    preview = {
         "product_id": row.id,
         "product_version": row.version,
         "offers_by_status": {state: getattr(row, state) for state in ("draft", "active", "archived", "deleted")},
@@ -183,6 +278,73 @@ async def preview_catalog_draft_archive(
         # Не выводим отсутствие зависимостей из отсутствия связей в текущей схеме.
         "unchecked_dependencies": ["marketplace_bindings", "bundles", "collections", "costs", "facts"],
         "marketplace_sales_checked": False,
+    }
+
+
+    if for_deletion:
+        blockers = []
+        if row.prior_local_activation:
+            blockers.append("PRIOR_LOCAL_ACTIVATION")
+        if any(preview["offers_by_status"].values()) or row.offer_revisions > 0:
+            blockers.append("LOCAL_OFFER_DEPENDENCIES")
+        # Пока не проверяются все связи и факты, даже пустой черновик нельзя удалить.
+        blockers.append("DEPENDENCIES_UNVERIFIED")
+        preview["blockers"] = blockers
+        preview["hard_delete_allowed"] = False
+    return preview
+
+
+async def preview_catalog_draft_archive(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID,
+) -> dict:
+    return await _catalog_draft_dependencies(session, owner_id=owner_id, product_id=product_id)
+
+
+async def preview_catalog_draft_delete(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID,
+) -> dict:
+    return await _catalog_draft_dependencies(session, owner_id=owner_id, product_id=product_id, for_deletion=True)
+
+
+def _activation_issues(kind: str, title: str, counts: dict[str, int]) -> list[dict[str, str]]:
+    issues = []
+    if not title.strip():
+        issues.append({"code": "TITLE_REQUIRED", "message": "Укажите название товара"})
+    if kind in ("simple", "fixed_bundle") and counts["draft"] != 1:
+        issues.append({"code": "OFFER_COUNT_INVALID", "message": "Нужно ровно одно предложение-черновик"})
+    if kind in ("variable", "variable_bundle") and counts["draft"] < 1:
+        issues.append({"code": "OFFER_COUNT_INVALID", "message": "Нужно хотя бы одно предложение-черновик"})
+    if counts["active"]:
+        issues.append({"code": "ACTIVE_OFFER_PRESENT", "message": "У черновика есть активные предложения"})
+    if kind in ("variable", "variable_bundle"):
+        issues.append({"code": "VARIANT_COMBINATIONS_UNVERIFIED", "message": "Комбинации характеристик ещё не проверяются"})
+    if kind in ("fixed_bundle", "variable_bundle"):
+        issues.append({"code": "BUNDLE_RECIPE_UNVERIFIED", "message": "Состав комплекта ещё не проверяется"})
+    return issues
+
+
+async def preview_catalog_draft_activation(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID,
+) -> dict:
+    """Проверяет локальную готовность черновика, не меняя его состояние."""
+    await _require_active_seller(session, owner_id, lock=False)
+    offer_counts = _catalog_offer_counts()
+    stmt = (
+        _own_drafts(owner_id).where(CatalogProduct.id == product_id)
+        .with_only_columns(
+            CatalogProduct.id, CatalogProduct.version, CatalogProduct.kind, CatalogProduct.title,
+            offer_counts.c.draft, offer_counts.c.active, offer_counts.c.archived, offer_counts.c.deleted,
+        ).join(offer_counts, true())
+    )
+    row = (await session.execute(stmt)).one_or_none()
+    if row is None:
+        raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
+    counts = {state: getattr(row, state) for state in ("draft", "active", "archived", "deleted")}
+    issues = _activation_issues(row.kind, row.title, counts)
+    return {
+        "product_id": row.id, "product_version": row.version, "kind": row.kind,
+        "offers_by_status": counts, "issues": issues, "ready_for_local_activation": not issues,
+        "marketplace_operation_performed": False,
     }
 
 
@@ -283,6 +445,44 @@ async def archive_catalog_draft(
         return await _save_revision(session, product, request_id, "archive")
 
 
+async def activate_catalog_draft(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, request_id: UUID,
+    expected_version: int,
+) -> tuple[CatalogProduct, CatalogOffer]:
+    """Активирует локальный простой товар и его предложение в одной транзакции."""
+    _require_request_id(request_id)
+    _require_expected_version(expected_version)
+    async with session.begin_nested():
+        product = await _lock_product_for_change(session, owner_id, product_id, expected_version)
+        if product.status != "draft":
+            raise CatalogDraftError("PRODUCT_NOT_DRAFT", "Можно активировать только черновик")
+        # Все команды изменения ТП сначала блокируют родительский товар.
+        offers = (await session.scalars(
+            select(CatalogOffer).where(
+                CatalogOffer.user_id == owner_id, CatalogOffer.product_id == product.id,
+                CatalogOffer.deleted_at.is_(None),
+            ).order_by(CatalogOffer.id).with_for_update().execution_options(populate_existing=True)
+        )).all()
+        counts = {state: 0 for state in ("draft", "active", "archived", "deleted")}
+        for offer in offers:
+            counts[offer.status] += 1
+        issues = _activation_issues(product.kind, product.title, counts)
+        if issues:
+            raise CatalogDraftError("PRODUCT_NOT_READY", "; ".join(issue["message"] for issue in issues))
+        # Пока проверка комбинаций и состава не реализована, разрешён только простой товар.
+        if product.kind != "simple":
+            raise CatalogDraftError("PRODUCT_NOT_READY", "Активация этого вида товара пока недоступна")
+        offer = next(item for item in offers if item.status == "draft")
+        _normalize_offer_sku(offer.sku)
+        product.status = "active"
+        product.version += 1
+        offer.status = "active"
+        offer.version += 1
+        await _save_revision(session, product, request_id, "activate")
+        await _save_offer_revision(session, offer, request_id, "activate")
+        return product, offer
+
+
 async def restore_catalog_draft(
     session: AsyncSession, *, owner_id: UUID, product_id: UUID, request_id: UUID,
     expected_version: int,
@@ -342,7 +542,7 @@ async def _save_offer_revision(
 ) -> CatalogOffer:
     await session.flush()
     # На UPDATE вычисляемое PostgreSQL поле может быть просрочено в ORM.
-    if action == "edit":
+    if action != "create":
         await session.refresh(offer, ["sku_normalized"])
     session.add(CatalogOfferRevision(
         user_id=offer.user_id, offer_id=offer.id, version=offer.version,
