@@ -2,7 +2,8 @@
 
 from uuid import UUID
 
-from sqlalchemy import func, or_, select, true
+from sqlalchemy import cast, func, or_, select, true
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -212,13 +213,23 @@ async def list_catalog_offer_revisions(
     return items[:limit], len(items) > limit
 
 
-def _catalog_offer_counts():
+def _catalog_offer_counts(*, include_snapshot: bool = False):
+    columns = [
+        *(func.count().filter(CatalogOffer.status == state, CatalogOffer.deleted_at.is_(None)).label(state)
+          for state in ("draft", "active", "archived")),
+        func.count().filter(CatalogOffer.deleted_at.is_not(None)).label("deleted"),
+    ]
+    if include_snapshot:
+        columns.append(
+            cast(
+                func.jsonb_agg(
+                    func.jsonb_build_object("id", CatalogOffer.id, "version", CatalogOffer.version)
+                ).filter(CatalogOffer.deleted_at.is_(None)),
+                JSONB,
+            ).label("offers_snapshot")
+        )
     return (
-        select(
-            *(func.count().filter(CatalogOffer.status == state, CatalogOffer.deleted_at.is_(None)).label(state)
-              for state in ("draft", "active", "archived")),
-            func.count().filter(CatalogOffer.deleted_at.is_not(None)).label("deleted"),
-        ).where(
+        select(*columns).where(
             CatalogOffer.user_id == CatalogProduct.user_id,
             CatalogOffer.product_id == CatalogProduct.id,
         ).correlate(CatalogProduct).lateral()
@@ -328,12 +339,13 @@ async def preview_catalog_draft_activation(
 ) -> dict:
     """Проверяет локальную готовность черновика, не меняя его состояние."""
     await _require_active_seller(session, owner_id, lock=False)
-    offer_counts = _catalog_offer_counts()
+    offer_counts = _catalog_offer_counts(include_snapshot=True)
     stmt = (
         _own_drafts(owner_id).where(CatalogProduct.id == product_id)
         .with_only_columns(
             CatalogProduct.id, CatalogProduct.version, CatalogProduct.kind, CatalogProduct.title,
             offer_counts.c.draft, offer_counts.c.active, offer_counts.c.archived, offer_counts.c.deleted,
+            offer_counts.c.offers_snapshot,
         ).join(offer_counts, true())
     )
     row = (await session.execute(stmt)).one_or_none()
@@ -341,10 +353,17 @@ async def preview_catalog_draft_activation(
         raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
     counts = {state: getattr(row, state) for state in ("draft", "active", "archived", "deleted")}
     issues = _activation_issues(row.kind, row.title, counts)
+    offers_snapshot = sorted(
+        (
+            {"id": UUID(str(item["id"])), "version": item["version"]}
+            for item in (row.offers_snapshot or [])
+        ),
+        key=lambda item: str(item["id"]),
+    )
     return {
         "product_id": row.id, "product_version": row.version, "kind": row.kind,
-        "offers_by_status": counts, "issues": issues, "ready_for_local_activation": not issues,
-        "marketplace_operation_performed": False,
+        "offers_by_status": counts, "offers_snapshot": offers_snapshot, "issues": issues,
+        "ready_for_local_activation": not issues, "marketplace_operation_performed": False,
     }
 
 
@@ -447,11 +466,22 @@ async def archive_catalog_draft(
 
 async def activate_catalog_draft(
     session: AsyncSession, *, owner_id: UUID, product_id: UUID, request_id: UUID,
-    expected_version: int,
+    expected_version: int, offers_snapshot: list[tuple[UUID, int]],
 ) -> tuple[CatalogProduct, CatalogOffer]:
-    """Активирует локальный простой товар и его предложение в одной транзакции."""
+    """Активирует локальный простой товар только с подтверждённым снимком предложений."""
     _require_request_id(request_id)
     _require_expected_version(expected_version)
+    if (
+        not isinstance(offers_snapshot, list)
+        or any(
+            not isinstance(item, tuple) or len(item) != 2
+            or not isinstance(item[0], UUID) or type(item[1]) is not int or item[1] < 1
+            for item in offers_snapshot
+        )
+        or len({item[0] for item in offers_snapshot}) != len(offers_snapshot)
+    ):
+        raise CatalogDraftError("INVALID_OFFER_SNAPSHOT", "Снимок предложений некорректен")
+    expected_snapshot = sorted(offers_snapshot, key=lambda item: str(item[0]))
     async with session.begin_nested():
         product = await _lock_product_for_change(session, owner_id, product_id, expected_version)
         if product.status != "draft":
@@ -463,6 +493,12 @@ async def activate_catalog_draft(
                 CatalogOffer.deleted_at.is_(None),
             ).order_by(CatalogOffer.id).with_for_update().execution_options(populate_existing=True)
         )).all()
+        actual_snapshot = sorted(
+            ((offer.id, offer.version) for offer in offers),
+            key=lambda item: str(item[0]),
+        )
+        if actual_snapshot != expected_snapshot:
+            raise CatalogDraftError("OFFERS_CHANGED", "Предложения изменились после предпросмотра")
         counts = {state: 0 for state in ("draft", "active", "archived", "deleted")}
         for offer in offers:
             counts[offer.status] += 1
