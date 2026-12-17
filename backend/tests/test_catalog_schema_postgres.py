@@ -1526,8 +1526,12 @@ async def test_catalog_soft_delete_preserves_revisions_and_restores_tombstone(mo
                     session, owner_id=owner.id, product_id=product.id, request_id=uuid4(),
                     sku="TOMBSTONE-01",
                 )
+                owner_id = owner.id
+                product_id = product.id
+                offer_id = offer.id
+
                 preview = await drafts.preview_catalog_draft_delete(
-                    session, owner_id=owner.id, product_id=product.id,
+                    session, owner_id=owner_id, product_id=product_id,
                 )
                 assert preview["soft_delete_allowed"] is True
                 assert preview["soft_delete_effect"] == "LOCAL_ONLY"
@@ -1541,39 +1545,39 @@ async def test_catalog_soft_delete_preserves_revisions_and_restores_tombstone(mo
                     patch.setattr(drafts, "_append_revision", fail_revision)
                     with pytest.raises(RuntimeError, match="Сбой записи ревизии"):
                         await drafts.soft_delete_catalog_draft(
-                            session, owner_id=owner.id, product_id=product.id,
+                            session, owner_id=owner_id, product_id=product_id,
                             request_id=uuid4(), expected_version=1,
                         )
                 unchanged = await session.scalar(
-                    select(CatalogProduct).where(CatalogProduct.id == product.id)
+                    select(CatalogProduct).where(CatalogProduct.id == product_id)
                     .execution_options(populate_existing=True)
                 )
                 assert unchanged.deleted_at is None and unchanged.version == 1
                 assert await session.scalar(
                     select(func.count()).select_from(CatalogProductRevision).where(
-                        CatalogProductRevision.user_id == owner.id,
-                        CatalogProductRevision.product_id == product.id,
+                        CatalogProductRevision.user_id == owner_id,
+                        CatalogProductRevision.product_id == product_id,
                     )
                 ) == 1
 
                 hidden = await drafts.soft_delete_catalog_draft(
-                    session, owner_id=owner.id, product_id=product.id,
+                    session, owner_id=owner_id, product_id=product_id,
                     request_id=uuid4(), expected_version=1,
                 )
                 assert hidden.version == 2 and hidden.deleted_at is not None
-                saved_offer = await session.get(CatalogOffer, offer.id, populate_existing=True)
+                saved_offer = await session.get(CatalogOffer, offer_id, populate_existing=True)
                 assert (saved_offer.deleted_at, saved_offer.status, saved_offer.version) == (None, "draft", 1)
 
                 product_history = (await session.scalars(
                     select(CatalogProductRevision).where(
-                        CatalogProductRevision.user_id == owner.id,
-                        CatalogProductRevision.product_id == product.id,
+                        CatalogProductRevision.user_id == owner_id,
+                        CatalogProductRevision.product_id == product_id,
                     ).order_by(CatalogProductRevision.version)
                 )).all()
                 offer_history = (await session.scalars(
                     select(CatalogOfferRevision).where(
-                        CatalogOfferRevision.user_id == owner.id,
-                        CatalogOfferRevision.offer_id == offer.id,
+                        CatalogOfferRevision.user_id == owner_id,
+                        CatalogOfferRevision.offer_id == offer_id,
                     ).order_by(CatalogOfferRevision.version)
                 )).all()
                 assert [(item.version, item.action) for item in product_history] == [
@@ -1583,29 +1587,29 @@ async def test_catalog_soft_delete_preserves_revisions_and_restores_tombstone(mo
                 assert [(item.version, item.action) for item in offer_history] == [(1, "create")]
 
                 with pytest.raises(drafts.CatalogDraftError) as hidden_read:
-                    await drafts.read_catalog_product(session, owner_id=owner.id, product_id=product.id)
+                    await drafts.read_catalog_product(session, owner_id=owner_id, product_id=product_id)
                 assert hidden_read.value.code == "PRODUCT_NOT_FOUND"
                 with pytest.raises(drafts.CatalogDraftError) as hidden_offers:
                     await drafts.list_catalog_offer_drafts(
-                        session, owner_id=owner.id, product_id=product.id, limit=10, offset=0,
+                        session, owner_id=owner_id, product_id=product_id, limit=10, offset=0,
                     )
                 assert hidden_offers.value.code == "PRODUCT_NOT_FOUND"
                 with pytest.raises(drafts.CatalogDraftError) as stale_restore:
                     await drafts.restore_catalog_draft(
-                        session, owner_id=owner.id, product_id=product.id,
+                        session, owner_id=owner_id, product_id=product_id,
                         request_id=uuid4(), expected_version=1,
                     )
                 assert (stale_restore.value.code, stale_restore.value.current_version) == ("VERSION_CONFLICT", 2)
 
                 restored = await drafts.restore_catalog_draft(
-                    session, owner_id=owner.id, product_id=product.id,
+                    session, owner_id=owner_id, product_id=product_id,
                     request_id=uuid4(), expected_version=2,
                 )
                 assert restored.deleted_at is None and restored.version == 3
                 product_history = (await session.scalars(
                     select(CatalogProductRevision).where(
-                        CatalogProductRevision.user_id == owner.id,
-                        CatalogProductRevision.product_id == product.id,
+                        CatalogProductRevision.user_id == owner_id,
+                        CatalogProductRevision.product_id == product_id,
                     ).order_by(CatalogProductRevision.version)
                 )).all()
                 assert [(item.version, item.action) for item in product_history] == [
@@ -1613,13 +1617,13 @@ async def test_catalog_soft_delete_preserves_revisions_and_restores_tombstone(mo
                 ]
                 assert "deleted_at" not in product_history[2].snapshot
                 offers, has_more = await drafts.list_catalog_offer_drafts(
-                    session, owner_id=owner.id, product_id=product.id, limit=10, offset=0,
+                    session, owner_id=owner_id, product_id=product_id, limit=10, offset=0,
                 )
-                assert [item.id for item in offers] == [offer.id] and not has_more
+                assert [item.id for item in offers] == [offer_id] and not has_more
                 assert (await session.scalars(
                     select(CatalogOfferRevision).where(
-                        CatalogOfferRevision.user_id == owner.id,
-                        CatalogOfferRevision.offer_id == offer.id,
+                        CatalogOfferRevision.user_id == owner_id,
+                        CatalogOfferRevision.offer_id == offer_id,
                     )
                 )).all() == offer_history
             await outside.rollback()
