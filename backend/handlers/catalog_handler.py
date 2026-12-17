@@ -113,7 +113,7 @@ async def read_product(
         return _draft_error(exc)
 
 
-@router.get("/{product_id}/revisions", response_model=CatalogProductRevisionPage)
+@router.get("/{product_id}/revisions", response_model=CatalogProductRevisionPage, response_model_exclude_unset=True)
 async def list_product_revisions(
     product_id: UUID,
     query: Annotated[CatalogPageQuery, Query()],
