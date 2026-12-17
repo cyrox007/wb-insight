@@ -267,6 +267,7 @@ async def update_product(
 async def list_offers(
     product_id: UUID,
     query: Annotated[CatalogPageQuery, Query()],
+    response: Response,
     owner_id: UUID = Depends(_catalog_actor),
     session: AsyncSession = Depends(get_db_session, scope="function"),
 ):

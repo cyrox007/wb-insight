@@ -933,7 +933,10 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             unproven = await restore(1)
             assert unproven.status_code == 409 and unproven.json()["error"]["code"] == "PRODUCT_NOT_RESTORABLE"
             assert await search_ids("QA-Test-02") == []
-            assert (await offer_page()).status_code == 404
+            archived_offers = await offer_page()
+            assert archived_offers.status_code == 200
+            assert archived_offers.headers["cache-control"] == "private, no-store"
+            assert archived_offers.json()["items"] == [changed]
             assert (await archive_preview()).status_code == 404
             assert (await delete_preview()).status_code == 404
             async with sessions() as db, db.begin():
@@ -1020,7 +1023,10 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (await client.get(update_url, headers=headers("other"))).status_code == 404
             assert (await client.patch(update_url, json={"expected_version": 3, "title": "Изменение архива"},
                                        headers=headers("owner"))).status_code == 409
-            assert (await offer_page()).status_code == 404
+            archived_offers = await offer_page()
+            assert archived_offers.status_code == 200
+            assert archived_offers.headers["cache-control"] == "private, no-store"
+            assert archived_offers.json()["items"] == [changed]
             assert (await archive_preview()).status_code == 404
             assert (await delete_preview()).status_code == 404
             assert (await client.post(offer_url, json={"sku": "ARCHIVED-PARENT"}, headers=headers("owner"))).status_code == 404
@@ -1186,6 +1192,12 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert active_card.status_code == 200
             assert active_card.json() == {**amended.json(), "status": "active", "version": 5}
             assert active_card.headers["cache-control"] == "private, no-store"
+            active_offers = await offer_page()
+            assert active_offers.status_code == 200
+            assert active_offers.headers["cache-control"] == "private, no-store"
+            assert active_offers.json()["items"] == [{
+                "id": str(offer_id), "product_id": pid, "sku": "QA-Test-02", "status": "active", "version": 3,
+            }]
             foreign_card = await client.get(update_url, headers=headers("other"))
             missing_card = await client.get(f"{endpoint}/{uuid4()}", headers=headers("other"))
             assert foreign_card.status_code == missing_card.status_code == 404
