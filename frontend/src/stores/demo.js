@@ -7,6 +7,8 @@ const READ_PATHS = Object.freeze({
     charts: '/dashboard/charts',
     prices: '/dashboard/prices/',
     stocks: '/dashboard/stocks/',
+    finance: '/dashboard/finance/',
+    ads: '/dashboard/ads/',
     expenses: '/dashboard/expenses/',
     economy: '/dashboard/unity/',
     profile: '/dashboard/profile/',
