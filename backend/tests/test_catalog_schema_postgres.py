@@ -986,7 +986,9 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                 parent = await db.get(CatalogProduct, UUID(pid))
                 parent.deleted_at = now
             assert (await archive(1)).status_code == 404
-            assert (await restore(1)).status_code == 404
+            unproven_tombstone_restore = await restore(1)
+            assert unproven_tombstone_restore.status_code == 409
+            assert unproven_tombstone_restore.json()["error"]["code"] == "PRODUCT_NOT_RESTORABLE"
             assert (await offer_page()).status_code == 404
             assert (await archive_preview()).status_code == 404
             assert (await delete_preview()).status_code == 404
