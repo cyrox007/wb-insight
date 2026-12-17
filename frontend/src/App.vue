@@ -339,7 +339,7 @@ const logout = async () => {
               <div class="menu-divider" />
               <button class="menu-action menu-action--danger" type="button" @click="closeUserMenu(); logout()">
                 <span class="menu-action__icon" aria-hidden="true">↪</span>
-                <span><strong>Выйти из аккаунта</strong><small>Завершить текущую сессию</small></span>
+                <span><strong>Выйти из аккаунта</strong><small>Завершить сессии на всех устройствах</small></span>
               </button>
             </div>
           </Transition>
