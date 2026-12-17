@@ -1183,7 +1183,9 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             stale = await activate(3)
             assert stale.status_code == 409 and stale.json()["error"]["details"] == {"current_version": 4}
             for item in created[1:]:
-                denied = await activate(1, url=f"{endpoint}/{item['id']}/activate")
+                current = await client.get(f"{endpoint}/{item['id']}", headers=headers("owner"))
+                assert current.status_code == 200, current.text
+                denied = await activate(current.json()["version"], url=f"{endpoint}/{item['id']}/activate")
                 assert denied.status_code == 409 and denied.json()["error"]["code"] == "PRODUCT_NOT_READY"
 
             # Повторная проверка не доверяет ранее полученному предпросмотру.
