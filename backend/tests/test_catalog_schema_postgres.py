@@ -936,7 +936,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             archived_offers = await offer_page()
             assert archived_offers.status_code == 200
             assert archived_offers.headers["cache-control"] == "private, no-store"
-            assert archived_offers.json()["items"] == [changed]
+            assert archived_offers.json()["items"] == active_parent_items
             assert (await archive_preview()).status_code == 404
             assert (await delete_preview()).status_code == 404
             async with sessions() as db, db.begin():
