@@ -6,13 +6,14 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.demo_access import with_demo_metadata
 from core.dependencies import get_db_session
 from core.middleware import auth_middle
 from models.wb_advertising_stats import WbAdvertisingStats
 from services.dashboard.account_scope import (
     DashboardAccountScope,
     DashboardAccountUnavailableError,
-    resolve_dashboard_scope,
+    resolve_dashboard_request_scope,
 )
 from services.dashboard.semantic_metrics import (
     AdvertisingTotals,
@@ -203,6 +204,7 @@ def _mark_demo_spend_only(payload: dict) -> None:
     payload["spend_only"] = True
 
 
+@router.head("/", dependencies=[Depends(auth_middle)], include_in_schema=False)
 @router.get("/", dependencies=[Depends(auth_middle)])
 async def get_advertising_stats(
     request: Request,
@@ -211,18 +213,19 @@ async def get_advertising_stats(
     end_date: Optional[date] = None,
     token_id: Optional[UUID] = None,
 ):
-    end_date = end_date or datetime.now(timezone.utc).date()
-    start_date = start_date or end_date - timedelta(days=29)
-    if end_date < start_date:
+    installation = getattr(request.state, "demo_installation", None)
+    end_date = end_date or (installation.period_to if installation else datetime.now(timezone.utc).date())
+    start_date = start_date or (installation.period_from if installation else end_date - timedelta(days=29))
+    if end_date < start_date or (installation and (start_date < installation.period_from or end_date > installation.period_to)):
         return response_error(message="Некорректный период", code="INVALID_PERIOD")
 
     user_id = UUID(str(request.state.user["sub"]))
     try:
-        scope = await resolve_dashboard_scope(db_session, user_id, token_id)
+        scope = await resolve_dashboard_request_scope(request, db_session, user_id, token_id)
     except DashboardAccountUnavailableError as exc:
         return response_error(code="ACCOUNT_NOT_AVAILABLE", message=str(exc))
 
-    states = await get_user_sync_states(session=db_session, user_id=user_id)
+    states = [] if installation else await get_user_sync_states(session=db_session, user_id=user_id)
     scoped_states = [state for state in states if scope.contains(state.token_id)]
     sync_errors = [state.last_error for state in scoped_states if state.last_error]
     if not scope.token_ids:
@@ -249,4 +252,4 @@ async def get_advertising_stats(
     }
     if scope.synthetic_demo:
         _mark_demo_spend_only(payload)
-    return response_success(data=payload)
+    return with_demo_metadata(request, response_success(data=payload))
