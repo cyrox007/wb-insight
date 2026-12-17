@@ -90,6 +90,10 @@ class CatalogOfferResult(BaseModel):
     version: int
 
 
+class CatalogOfferDraftResult(CatalogOfferResult):
+    status: Literal["draft"]
+
+
 class CatalogOfferDraftPage(BaseModel):
     items: list[CatalogOfferResult]
     limit: int

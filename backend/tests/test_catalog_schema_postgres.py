@@ -1157,6 +1157,23 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                 "id": pid, "status": "active", "version": 5, "offer_id": str(offer_id),
                 "offer_version": 3, "marketplace_operation_performed": False,
             }
+
+            active_product_history = await revision_page()
+            assert active_product_history.status_code == 200
+            assert active_product_history.headers["cache-control"] == "private, no-store"
+            assert [(item["version"], item["action"]) for item in active_product_history.json()["items"]] == [
+                (5, "activate"), (4, "restore"), (3, "archive"), (2, "edit"), (1, "create"),
+            ]
+            assert active_product_history.json()["items"][0]["snapshot"]["status"] == "active"
+
+            active_offer_history = await offer_history()
+            assert active_offer_history.status_code == 200
+            assert active_offer_history.headers["cache-control"] == "private, no-store"
+            assert [(item["version"], item["action"]) for item in active_offer_history.json()["items"]] == [
+                (3, "activate"), (2, "edit"), (1, "create"),
+            ]
+            assert active_offer_history.json()["items"][0]["snapshot"]["status"] == "active"
+
             stale_activation = next(reply.json() for reply in outcomes if reply.status_code == 409)
             assert stale_activation["error"]["code"] == "VERSION_CONFLICT"
             assert stale_activation["error"]["details"] == {"current_version": 5}

@@ -150,7 +150,7 @@ async def list_catalog_offer_drafts(
 async def list_catalog_product_revisions(
     session: AsyncSession, *, owner_id: UUID, product_id: UUID, limit: int, offset: int,
 ) -> tuple[list[CatalogProductRevision], bool]:
-    """Читает историю собственного черновика или архивного товара без изменений."""
+    """Читает историю собственного неудалённого товара любого статуса без изменений."""
     _validate_page(limit, offset)
     await _require_active_seller(session, owner_id, lock=False)
     page = (
@@ -166,9 +166,7 @@ async def list_catalog_product_revisions(
     )
     revision = aliased(CatalogProductRevision, page)
     stmt = (
-        _own_products(owner_id).where(
-            CatalogProduct.id == product_id, CatalogProduct.status.in_(("draft", "archived")),
-        )
+        _own_products(owner_id).where(CatalogProduct.id == product_id)
         .with_only_columns(CatalogProduct.id, revision)
         .outerjoin(revision, true())
         .order_by(revision.version.desc())
@@ -183,7 +181,7 @@ async def list_catalog_product_revisions(
 async def list_catalog_offer_revisions(
     session: AsyncSession, *, owner_id: UUID, product_id: UUID, offer_id: UUID, limit: int, offset: int,
 ) -> tuple[list[CatalogOfferRevision], bool]:
-    """Читает историю своего предложения в черновике или архиве без изменений."""
+    """Читает историю собственного неудалённого предложения любого статуса без изменений."""
     _validate_page(limit, offset)
     await _require_active_seller(session, owner_id, lock=False)
     page = (
@@ -199,15 +197,10 @@ async def list_catalog_offer_revisions(
     )
     revision = aliased(CatalogOfferRevision, page)
     stmt = (
-        _own_products(owner_id).where(
-            CatalogProduct.id == product_id, CatalogProduct.status.in_(("draft", "archived")),
-        )
+        _own_products(owner_id).where(CatalogProduct.id == product_id)
         .join(CatalogOffer, (CatalogOffer.user_id == CatalogProduct.user_id)
               & (CatalogOffer.product_id == CatalogProduct.id))
-        .where(
-            CatalogOffer.id == offer_id, CatalogOffer.deleted_at.is_(None),
-            CatalogOffer.status.in_(("draft", "archived")),
-        )
+        .where(CatalogOffer.id == offer_id, CatalogOffer.deleted_at.is_(None))
         .with_only_columns(CatalogOffer.id, revision, maintain_column_froms=True)
         .outerjoin(revision, true())
         .order_by(revision.version.desc())
