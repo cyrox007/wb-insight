@@ -2,7 +2,7 @@ name: Branch policy
 
 on:
   pull_request:
-    branches: [main, dev]
+    branches: [main, dev, 'feature/**']
   workflow_dispatch:
 
 permissions:
@@ -41,4 +41,4 @@ jobs:
 
       - name: Подтвердить ручной запуск проверки
         if: github.event_name == 'workflow_dispatch'
-        run: echo "Контракт веток загружен и доступен для pull request в dev/main."
+        run: echo "Контракт веток загружен для pull request в dev/main и зависимые feature-ветки."

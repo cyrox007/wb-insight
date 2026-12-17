@@ -3,7 +3,7 @@ name: Release integrity
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main, dev]
+    branches: [main, dev, 'feature/**']
     paths:
       - VERSION
       - CHANGELOG.md
