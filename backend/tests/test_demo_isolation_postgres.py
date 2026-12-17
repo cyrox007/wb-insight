@@ -1706,3 +1706,91 @@ async def test_fact_import_is_atomic_concurrent_and_idempotent(monkeypatch):
             ))
             assert await session.scalar(select(func.count()).select_from(DemoStockDaily)) == 0
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.getenv("WB_TEST_DEMO_POSTGRES") != "1", reason="isolated migrated PostgreSQL required")
+async def test_marketplace_account_identity_preserves_facts_and_rejects_ambiguous_binding():
+    from models.tokens_model import MarketplaceAccount
+    from models.wb_product import WbProduct
+
+    url = make_url(config.database_url(async_mode=True))
+    assert url.host == "127.0.0.1" and url.database.endswith("_test"), "disposable database required"
+    engine = create_async_engine(url)
+    try:
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            async with AsyncSession(bind=connection, join_transaction_mode="create_savepoint") as session:
+                owner, other, demo_user = uuid4(), uuid4(), uuid4()
+                for n, user_id in enumerate((owner, other, demo_user), 1):
+                    session.add(User(
+                        id=user_id, email=f"{user_id}@example.invalid", phone=f"0000000080{n}",
+                        hashed_password="synthetic", full_name="Fixture", entity_type="individual",
+                        account_kind="showcase_demo" if user_id == demo_user else "seller",
+                    ))
+                await session.flush()
+
+                sid = str(uuid4())
+                old, new, foreign, ozon, demo_id = (uuid4() for _ in range(5))
+                for token_id, user_id, marketplace in (
+                    (old, owner, Marketplace.WILDBERRIES), (new, owner, Marketplace.WILDBERRIES),
+                    (foreign, other, Marketplace.WILDBERRIES), (ozon, owner, Marketplace.OZON),
+                ):
+                    session.add(APIToken(
+                        id=token_id, user_id=user_id, marketplace=marketplace,
+                        external_account_id=sid, encrypted_token="synthetic",
+                    ))
+                session.add(APIToken(
+                    id=demo_id, user_id=demo_user, marketplace=Marketplace.WILDBERRIES,
+                    data_origin="synthetic_demo", token_type="demo_fixture",
+                    is_active=False, is_revoked=True,
+                ))
+                await session.flush()
+                session.add(WbProduct(token_id=old, user_id=owner, nm_id=99000123, title="История"))
+                await session.flush()
+
+                bind = token_services.bind_verified_wb_account
+                err = token_services.MarketplaceAccountBindingError
+
+                async def reject(user_id, token_id, proof, code, **kwargs):
+                    with pytest.raises(err) as exc:
+                        await bind(session, user_id, token_id, verified_seller_id=proof, **kwargs)
+                    assert exc.value.code == code
+
+                await reject(owner, old, "bad-proof", "ACCOUNT_ID_UNVERIFIED")
+                account = await bind(session, owner, old, verified_seller_id=sid)
+                account_id = account.id
+                assert (await bind(session, owner, old, verified_seller_id=sid)).id == account_id
+                await reject(owner, new, sid, "ACCOUNT_SELECTION_REQUIRED")
+                await reject(owner, new, str(uuid4()), "ACCOUNT_MISMATCH", account_id=account_id)
+                await reject(other, foreign, sid, "ACCOUNT_MISMATCH", account_id=account_id)
+                await reject(owner, foreign, sid, "CREDENTIAL_UNAVAILABLE", account_id=account_id)
+                await reject(owner, ozon, sid, "CREDENTIAL_UNAVAILABLE", account_id=account_id)
+                await reject(demo_user, demo_id, sid, "CREDENTIAL_UNAVAILABLE", account_id=account_id)
+                assert [await session.scalar(
+                    select(APIToken.marketplace_account_id).where(APIToken.id == x)
+                ) for x in (new, foreign, ozon, demo_id)] == [None] * 4
+
+                for wrong_token in (foreign, ozon, demo_id):
+                    candidate = await session.get(APIToken, wrong_token)
+                    with pytest.raises(IntegrityError):
+                        async with session.begin_nested():
+                            candidate.marketplace_account_id = account_id
+                            await session.flush()
+
+                assert (await bind(session, owner, new, verified_seller_id=sid, account_id=account_id)).id == account_id
+                prior = await session.get(APIToken, old)
+                prior.is_active = False
+                prior.is_revoked = True
+                await session.flush()
+                await reject(owner, old, sid, "CREDENTIAL_UNAVAILABLE", account_id=account_id)
+                assert (await session.get(MarketplaceAccount, account_id)).external_account_id == sid
+                assert (await session.scalar(select(WbProduct).where(WbProduct.token_id == old))).title == "История"
+                assert (await session.get(APIToken, new)).marketplace_account_id == account_id
+
+                # Удаление нового ключа без старых фактов не удаляет постоянный кабинет.
+                await token_services.delete_token(session, await session.get(APIToken, new))
+                assert (await session.scalar(select(MarketplaceAccount.id))) == account_id
+            await transaction.rollback()
+    finally:
+        await engine.dispose()
