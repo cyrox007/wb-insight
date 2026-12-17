@@ -107,6 +107,17 @@ class CatalogProductVersionCommand(BaseModel):
     expected_version: Annotated[int, Field(ge=1, le=2_147_483_647)]
 
 
+class CatalogActivationOfferSnapshot(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    id: UUID = Field(strict=False)
+    version: Annotated[int, Field(ge=1, le=2_147_483_647)]
+
+
+class CatalogActivationCommand(CatalogProductVersionCommand):
+    offers_snapshot: list[CatalogActivationOfferSnapshot]
+
+
 class CatalogActivationResult(BaseModel):
     id: UUID
     status: Literal["active"]
@@ -153,6 +164,7 @@ class CatalogActivationPreview(BaseModel):
     product_version: int
     kind: ProductKind
     offers_by_status: CatalogArchiveOfferCounts
+    offers_snapshot: list[CatalogActivationOfferSnapshot]
     issues: list[CatalogActivationIssue]
     ready_for_local_activation: bool
     marketplace_operation_performed: Literal[False]

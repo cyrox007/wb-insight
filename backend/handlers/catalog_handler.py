@@ -12,7 +12,7 @@ from core.dependencies import get_db_session
 from core.middleware import auth_middle
 from models.subscription_model import SubscriptionStatus
 from schemas.catalog import (
-    CatalogActivationPreview, CatalogActivationResult, CatalogArchivePreview, CatalogArchiveResult, CatalogDeletePreview, CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch,
+    CatalogActivationCommand, CatalogActivationPreview, CatalogActivationResult, CatalogArchivePreview, CatalogArchiveResult, CatalogDeletePreview, CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch,
     CatalogDraftQuery, CatalogDraftResult,
     CatalogOfferDraftCreate, CatalogOfferDraftPage, CatalogOfferDraftPatch, CatalogOfferDraftResult, CatalogOfferRevisionPage,
     CatalogPageQuery, CatalogProductResult, CatalogProductRevisionPage, CatalogProductVersionCommand, CatalogSoftDeleteResult,
@@ -35,6 +35,8 @@ _STATUS_BY_CODE = {
     "OFFER_NOT_FOUND": status.HTTP_404_NOT_FOUND,
     "PRODUCT_NOT_FOUND": status.HTTP_404_NOT_FOUND,
     "VERSION_CONFLICT": status.HTTP_409_CONFLICT,
+    "OFFERS_CHANGED": status.HTTP_409_CONFLICT,
+    "INVALID_OFFER_SNAPSHOT": status.HTTP_422_UNPROCESSABLE_CONTENT,
     "PRODUCT_NOT_DRAFT": status.HTTP_409_CONFLICT,
     "PRODUCT_ALREADY_DELETED": status.HTTP_409_CONFLICT,
     "PRODUCT_NOT_READY": status.HTTP_409_CONFLICT,
@@ -202,7 +204,7 @@ async def soft_delete_product(
 @router.post("/{product_id}/activate", response_model=CatalogActivationResult)
 async def activate_product(
     product_id: UUID,
-    payload: CatalogProductVersionCommand,
+    payload: CatalogActivationCommand,
     owner_id: UUID = Depends(_catalog_actor),
     session: AsyncSession = Depends(get_db_session, scope="function"),
 ):
@@ -210,6 +212,7 @@ async def activate_product(
         product, offer = await activate_catalog_draft(
             session, owner_id=owner_id, product_id=product_id, request_id=uuid4(),
             expected_version=payload.expected_version,
+            offers_snapshot=[(item.id, item.version) for item in payload.offers_snapshot],
         )
         return {
             "id": product.id, "status": product.status, "version": product.version,
