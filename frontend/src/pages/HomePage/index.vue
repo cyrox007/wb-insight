@@ -1,7 +1,9 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
 import { useDemoStore } from '@/stores/demo'
-import { formatFiniteNumber, formatMoney, formatPriceRange } from '@/utils/safeNumber'
+import BaseCarts from '@/components/Diagrams/BaseCarts.vue'
+import { formatMoney, formatPriceRange } from '@/utils/safeNumber'
+import { useDemoPresentation } from '@/composables/useDemoPresentation.js'
 
 const demo = useDemoStore()
 const demoBusy = ref(false)
@@ -22,7 +24,12 @@ const periodError = ref('')
 let expiryTimer
 let mounted = true
 
-const demoViews = { overview: 'Обзор', economy: 'Юнит-экономика', prices: 'Цены', stocks: 'Остатки' }
+const demoViews = {
+  overview: 'Обзор', economy: 'Юнит-экономика', prices: 'Цены', stocks: 'Остатки',
+  finance: 'Финансы', ads: 'Реклама',
+}
+const matchesRange = (period, range) => Boolean(range && period?.start_date === range.start_date &&
+  period?.end_date === range.end_date)
 const sectionContracts = {
   economy: { requiredArrays: ['table'], usePeriod: true, error: 'Не удалось загрузить юнит-экономику.' },
   prices: { requiredArrays: ['products', 'recent_changes'], error: 'Не удалось загрузить цены.' },
@@ -31,11 +38,21 @@ const sectionContracts = {
     validate: (data, meta) => data.period?.end_date === meta.date_to && Boolean(data.period.start_date),
     error: 'Не удалось загрузить остатки.',
   },
+  finance: {
+    requiredArrays: ['reports', 'balances'], usePeriod: true,
+    validate: (data, meta, range) => data.period_basis === 'overlapping_reports' && matchesRange(data, range),
+    error: 'Не удалось загрузить финансы.',
+  },
+  ads: {
+    requiredArrays: ['articles_table', 'dynamics_chart'], requiredObjects: ['funnel', 'conversions'], usePeriod: true,
+    validate: (data, meta, range) => data.spend_only === true && matchesRange(data.period, range),
+    error: 'Не удалось загрузить рекламу.',
+  },
 }
 const fixturePeriod = computed(() => demo.metadata)
 // Код 401 очищает хранилище раньше, чем обработчик закрывает панель.
 const visibleFixturePeriod = computed(() => fixturePeriod.value || demoOverview.value?.meta)
-const viewUsesSelectedPeriod = computed(() => demoView.value === 'overview' || demoView.value === 'economy')
+const viewUsesSelectedPeriod = computed(() => demoView.value === 'overview' || Boolean(sectionContracts[demoView.value]?.usePeriod))
 const displayedRange = computed(() => viewUsesSelectedPeriod.value ? appliedRange.value : null)
 const dateInputPattern = /^\d{4}-\d{2}-\d{2}$/
 const datesAreValid = computed(() => {
@@ -47,51 +64,19 @@ const datesAreValid = computed(() => {
 const rangeChanged = computed(() =>
   selectedFrom.value !== appliedRange.value?.start_date || selectedTo.value !== appliedRange.value?.end_date
 )
-const demoEconomy = computed(() => sectionData.value.economy)
-const demoPrices = computed(() => sectionData.value.prices)
-const demoStocks = computed(() => sectionData.value.stocks)
-const economySummary = computed(() => demoEconomy.value?.summary)
-const formatDemoDate = new Intl.DateTimeFormat('ru-RU', {
-  timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', year: 'numeric',
-})
-function demoDate(value) {
-  const date = new Date(value)
-  return value && Number.isFinite(date.getTime()) ? formatDemoDate.format(date) : '—'
-}
-const overviewStats = computed(() => {
-  const d = demoOverview.value?.stats
-  return [
-    { label: 'Выручка', value: d?.revenue?.value, unit: ' ₽' },
-    { label: 'Прибыль после налога', value: d?.profit?.value, unit: ' ₽' },
-    { label: 'Маржинальность', value: d?.marginality?.value, unit: '%' },
-    { label: 'Заказано, шт.', value: d?.ordered_units?.value },
-  ]
-})
-const economyStats = computed(() => {
-  const d = economySummary.value
-  return [
-    { label: 'Налог', value: d?.tax, unit: ' ₽' },
-    { label: 'Прибыль после налога', value: d?.profit, unit: ' ₽' },
-    { label: 'Себестоимость', value: d?.cost_price, unit: ' ₽' },
-    { label: 'Прибыль на единицу', value: d?.profit_per_unit, unit: ' ₽' },
-  ]
-})
-const demoMetrics = computed(() => {
-  if (demoView.value === 'overview') return overviewStats.value
-  if (demoView.value === 'economy' && economySummary.value) return economyStats.value
-  if (demoView.value === 'stocks' && demoStocks.value?.items.length) {
-    const stats = demoStocks.value.summary
-    return [
-      { label: 'На складах WB', value: stats.stock_units, unit: ' шт.' },
-      { label: 'Рекомендовано поставить', value: stats.recommended_supply_units, unit: ' шт.' },
-    ]
-  }
-  return []
-})
-const formatMetric = (value, unit = '') => {
-  const formatted = formatFiniteNumber(value, { minimumFractionDigits: unit === ' ₽' ? 2 : 0, fallback: '' })
-  return formatted ? formatted + unit : '—'
-}
+const {
+  demoEconomy,
+  demoPrices,
+  demoStocks,
+  demoFinance,
+  demoAds,
+  adSpendMetrics,
+  reportStatus,
+  economySummary,
+  demoDate,
+  demoMetrics,
+  formatMetric,
+} = useDemoPresentation({ demoOverview, sectionData, demoView })
 
 function matchesDemoPeriod(meta, expected) {
   return meta?.demo === true && meta.read_only === true &&
@@ -176,10 +161,13 @@ async function applyDemoPeriod() {
     }
     demoOverview.value = response
     appliedRange.value = requested
-    delete sectionData.value.economy
-    delete sectionError.value.economy
-    delete sectionBusy.value.economy
-    if (demoView.value === 'economy') selectDemoView('economy')
+    for (const [view, contract] of Object.entries(sectionContracts)) {
+      if (!contract.usePeriod) continue
+      delete sectionData.value[view]
+      delete sectionError.value[view]
+      delete sectionBusy.value[view]
+    }
+    if (sectionContracts[demoView.value]?.usePeriod) selectDemoView(demoView.value)
   } catch {
     if (!mounted) return
     if (!demo.accessToken) {
@@ -204,9 +192,11 @@ async function selectDemoView(view) {
   try {
     const response = await demo.read(view, range || {})
     if (!mounted || !current() || !response) return
-    if (!matchesDemoPeriod(response.meta, expected) || !response.data?.summary ||
+    if (!matchesDemoPeriod(response.meta, expected) || !response.data ||
+        !(contract.requiredObjects || ['summary']).every((key) => response.data[key] &&
+          typeof response.data[key] === 'object' && !Array.isArray(response.data[key])) ||
         !contract.requiredArrays.every((key) => Array.isArray(response.data[key])) ||
-        (contract.validate && !contract.validate(response.data, expected))) {
+        (contract.validate && !contract.validate(response.data, expected, range))) {
       throw new Error(contract.error)
     }
     sectionData.value[view] = response.data
@@ -436,6 +426,57 @@ const faqs = [
                   </tbody>
                 </table>
                 <p v-else>В демонстрационных данных пока нет остатков.</p>
+              </template>
+              <template v-else-if="demoView === 'finance' && demoFinance">
+                <p>Показаны целые недельные отчёты, пересекающие выбранный период. Суммы не пересчитаны пропорционально дням.</p>
+                <p>Расчётная выплата — не банковское перечисление. Неизвестные суммы и удержания обозначены прочерком.</p>
+                <table v-if="demoFinance.reports.length" class="demo-products">
+                  <caption>Финансовые отчёты</caption>
+                  <thead><tr><th scope="col">Отчёт и сверка</th><th scope="col">Расчётные суммы</th></tr></thead>
+                  <tbody>
+                    <tr v-for="report in demoFinance.reports" :key="[report.token_id, report.report_id].join(':')">
+                      <th scope="row">
+                        {{ demoDate(report.date_from) }} — {{ demoDate(report.date_to) }}
+                        <small class="demo-caption">{{ reportStatus(report.reconciliation_status) }}</small>
+                      </th>
+                      <td>
+                        {{ formatMoney(report.for_pay, report.currency) }}
+                        <small class="demo-caption">Продажи: {{ formatMoney(report.retail_amount, report.currency) }}</small>
+                        <small class="demo-caption">Комиссия: {{ formatMoney(report.wb_commission, report.currency) }}</small>
+                        <small class="demo-caption">Логистика: {{ formatMoney(report.delivery, report.currency) }}</small>
+                        <small class="demo-caption">Хранение: {{ formatMoney(report.storage, report.currency) }}</small>
+                        <small class="demo-caption">Банк: {{ formatMoney(report.bank_payment, report.currency) }}</small>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+                <p v-else>Нет финансовых отчётов за выбранный период.</p>
+              </template>
+              <template v-else-if="demoView === 'ads' && demoAds">
+                <p>Доступны расходы и общие заказы. Показов рекламы, кликов и атрибуции рекламных заказов в демоданных нет.</p>
+                <template v-if="demoAds.dynamics_chart.length">
+                  <h3>Динамика рекламных расходов</h3>
+                  <BaseCarts :chart-data="demoAds.dynamics_chart" :metrics="adSpendMetrics" />
+                </template>
+                <p v-else>За выбранный период нет динамики расходов.</p>
+                <table v-if="demoAds.articles_table.length" class="demo-products">
+                  <caption>Расходы по товарам</caption>
+                  <thead><tr><th scope="col">Товар</th><th scope="col">Расходы</th></tr></thead>
+                  <tbody>
+                    <tr v-for="item in demoAds.articles_table" :key="[item.nm_id, item.product_name].join(':')">
+                      <th scope="row">
+                        {{ item.product_name || 'Без названия' }}
+                        <small class="demo-caption">Артикул WB: {{ item.nm_id }}</small>
+                      </th>
+                      <td>
+                        {{ formatMetric(item.expenses, ' ₽') }}
+                        <small class="demo-caption">Все заказы: {{ formatMetric(item.total_orders) }}</small>
+                        <small class="demo-caption">ДРР от всех заказов: {{ formatMetric(item.drr_from_orders, '%') }}</small>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+                <p v-else>Нет расходов по товарам за выбранный период.</p>
               </template>
             </template>
           </div>
