@@ -12,8 +12,15 @@ MAIL_PAGE = (
 )
 
 
+MAIL_GATEWAY = MAIL_PAGE.parents[3] / "composables" / "useMailGateway.js"
+
+
 def _mail_page_source() -> str:
     return MAIL_PAGE.read_text(encoding="utf-8")
+
+
+def _mail_gateway_source() -> str:
+    return MAIL_GATEWAY.read_text(encoding="utf-8")
 
 
 def test_mail_gateway_ui_uses_provider_capabilities_for_optional_features():
@@ -32,7 +39,7 @@ def test_mail_gateway_ui_uses_provider_capabilities_for_optional_features():
 
 
 def test_mail_gateway_ui_does_not_disable_https_marketing_by_transport_type():
-    source = _mail_page_source()
+    source = _mail_page_source() + _mail_gateway_source()
 
     forbidden = (
         "selectedProviderUsesHttpsApi.value ? false : gatewayForm.enabled",
@@ -47,7 +54,8 @@ def test_mail_gateway_ui_does_not_disable_https_marketing_by_transport_type():
 
 
 def test_mail_gateway_ui_sends_key_id_only_when_provider_requires_it():
-    source = _mail_page_source()
+    assert 'useMailGateway({ CP_Mail, meta, setMessage })' in _mail_page_source()
+    source = _mail_gateway_source()
 
     assert (
         "if (selectedProviderRequiresKeyId.value) payload.key_id = gatewayForm.key_id"
