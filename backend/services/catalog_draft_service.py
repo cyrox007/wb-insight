@@ -288,7 +288,7 @@ async def _catalog_draft_dependencies(
             blockers.append("PRIOR_LOCAL_ACTIVATION")
         if any(preview["offers_by_status"].values()) or row.offer_revisions > 0:
             blockers.append("LOCAL_OFFER_DEPENDENCIES")
-        # Пока не проверяются все связи и факты, даже пустой черновик нельзя удалить.
+        # Пока не проверяются все связи и факты, физическое удаление запрещено даже для пустого черновика.
         blockers.append("DEPENDENCIES_UNVERIFIED")
         preview["blockers"] = blockers
         preview["soft_delete_allowed"] = True
@@ -541,7 +541,7 @@ async def restore_catalog_draft(
             if (
                 current is None
                 or current.action != "soft_delete"
-                or not current.snapshot.get("deleted_at")
+                or current.snapshot.get("deleted_at") != product.deleted_at.isoformat()
                 or current.snapshot.get("status") != "draft"
                 or previous is None
                 or previous.snapshot.get("status") != "draft"
