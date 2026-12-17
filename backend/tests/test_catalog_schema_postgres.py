@@ -1308,7 +1308,17 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             revisions = (await db.scalars(select(CatalogProductRevision).where(
                 CatalogProductRevision.user_id.in_(ids.values())
             ))).all()
-            assert len(revisions) == 8 and sum(rev.action == "archive" for rev in revisions) == 1
+            assert len(revisions) == 10
+            assert sum(rev.action == "archive" for rev in revisions) == 1
+            assert sum(rev.action == "soft_delete" for rev in revisions) == 1
+            assert sum(rev.action == "restore_soft_delete" for rev in revisions) == 1
+            tombstone_revisions = sorted(
+                (rev for rev in revisions if rev.product_id == UUID(soft_delete_product_id)),
+                key=lambda rev: rev.version,
+            )
+            assert [(rev.version, rev.action) for rev in tombstone_revisions] == [
+                (1, "create"), (2, "soft_delete"), (3, "restore_soft_delete"),
+            ]
             assert sum(rev.action == "restore" for rev in revisions) == 1
             assert all(rev.user_id == ids["owner"] and rev.actor_id == rev.user_id for rev in revisions)
             assert len({rev.request_id for rev in revisions}) == 8
