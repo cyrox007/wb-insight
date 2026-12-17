@@ -1321,7 +1321,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             ]
             assert sum(rev.action == "restore" for rev in revisions) == 1
             assert all(rev.user_id == ids["owner"] and rev.actor_id == rev.user_id for rev in revisions)
-            assert len({rev.request_id for rev in revisions}) == 8
+            assert len({rev.request_id for rev in revisions}) == 10
             active_revision = await db.get(CatalogProductRevision, (ids["owner"], UUID(pid), 5))
             assert active_revision.action == "activate" and active_revision.snapshot == {**restored_revision.snapshot, "status": "active"}
             offers = (await db.scalars(select(CatalogOffer).where(CatalogOffer.user_id.in_(ids.values())))).all()
