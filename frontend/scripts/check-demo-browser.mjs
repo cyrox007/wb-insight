@@ -293,10 +293,22 @@ async function runVisual(browser, currentOrigin) {
     const results = []
     const expected = widths.flatMap(width => labels.map(label => label + '-' + width))
     const capture = variant => async (page, label, width, target) => {
-        await page.evaluate(() => document.fonts.ready)
-        for (const frame of page.frames()) await frame.evaluate(() => document.fonts.ready)
-        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
-        await writeFile(join(output, variant, label + '-' + width + '.png'), await stableScreenshot(target))
+        const stabilization = await page.addStyleTag({ content: `
+            *, *::before, *::after {
+                animation: none !important;
+                transition: none !important;
+                caret-color: transparent !important;
+                scroll-behavior: auto !important;
+            }
+        ` })
+        try {
+            await page.evaluate(() => document.fonts.ready)
+            for (const frame of page.frames()) await frame.evaluate(() => document.fonts.ready)
+            await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+            await writeFile(join(output, variant, label + '-' + width + '.png'), await stableScreenshot(target))
+        } finally {
+            await stabilization.evaluate(node => node.remove())
+        }
     }
     try {
         const baselineOrigin = 'http://127.0.0.1:' + baselineServer.httpServer.address().port
