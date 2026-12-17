@@ -15,13 +15,13 @@ from schemas.catalog import (
     CatalogActivationPreview, CatalogActivationResult, CatalogArchivePreview, CatalogArchiveResult, CatalogDeletePreview, CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch,
     CatalogDraftQuery, CatalogDraftResult,
     CatalogOfferDraftCreate, CatalogOfferDraftPage, CatalogOfferDraftPatch, CatalogOfferDraftResult, CatalogOfferRevisionPage,
-    CatalogPageQuery, CatalogProductResult, CatalogProductRevisionPage, CatalogProductVersionCommand,
+    CatalogPageQuery, CatalogProductResult, CatalogProductRevisionPage, CatalogProductVersionCommand, CatalogSoftDeleteResult,
 )
 from services.catalog_draft_service import (
     CatalogDraftError, activate_catalog_draft, archive_catalog_draft, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
     list_catalog_offer_drafts, list_catalog_offer_revisions, list_catalog_product_revisions,
     preview_catalog_draft_activation, preview_catalog_draft_archive, preview_catalog_draft_delete,
-    read_catalog_product, restore_catalog_draft, update_catalog_draft, update_catalog_offer_draft,
+    read_catalog_product, restore_catalog_draft, soft_delete_catalog_draft, update_catalog_draft, update_catalog_offer_draft,
 )
 from services.subscription_service import get_active_subscription
 from services.tariff_service import get_limit, get_tariff_by_id, is_system_tariff
@@ -36,6 +36,7 @@ _STATUS_BY_CODE = {
     "PRODUCT_NOT_FOUND": status.HTTP_404_NOT_FOUND,
     "VERSION_CONFLICT": status.HTTP_409_CONFLICT,
     "PRODUCT_NOT_DRAFT": status.HTTP_409_CONFLICT,
+    "PRODUCT_ALREADY_DELETED": status.HTTP_409_CONFLICT,
     "PRODUCT_NOT_READY": status.HTTP_409_CONFLICT,
     "PRODUCT_NOT_RESTORABLE": status.HTTP_409_CONFLICT,
     "SKU_CONFLICT": status.HTTP_409_CONFLICT,
@@ -171,6 +172,29 @@ async def preview_delete(
         result = await preview_catalog_draft_delete(session, owner_id=owner_id, product_id=product_id)
         response.headers["Cache-Control"] = "private, no-store"
         return result
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@router.post("/{product_id}/soft-delete", response_model=CatalogSoftDeleteResult)
+async def soft_delete_product(
+    product_id: UUID,
+    payload: CatalogProductVersionCommand,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        deleted = await soft_delete_catalog_draft(
+            session, owner_id=owner_id, product_id=product_id, request_id=uuid4(),
+            expected_version=payload.expected_version,
+        )
+        return {
+            "id": deleted.id, "status": deleted.status, "version": deleted.version,
+            "deleted_at": deleted.deleted_at,
+            "physical_delete_performed": False,
+            "marketplace_operation_performed": False,
+            "history_preserved": True,
+        }
     except CatalogDraftError as exc:
         return _draft_error(exc)
 

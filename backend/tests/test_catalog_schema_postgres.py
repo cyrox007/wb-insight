@@ -793,8 +793,71 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert foreign_delete.json()["error"] == missing_delete.json()["error"]
             empty_delete = await delete_preview(f"{endpoint}/{created[1]['id']}/preview-delete")
             assert empty_delete.status_code == 200 and empty_delete.json() == {
-                **empty_preview.json(), "hard_delete_allowed": False, "blockers": ["DEPENDENCIES_UNVERIFIED"],
+                **empty_preview.json(),
+                "soft_delete_allowed": True,
+                "soft_delete_effect": "LOCAL_ONLY",
+                "hard_delete_allowed": False,
+                "blockers": ["DEPENDENCIES_UNVERIFIED"],
             }
+
+            soft_delete_product_id = created[1]["id"]
+            soft_delete_url = f"{endpoint}/{soft_delete_product_id}/soft-delete"
+
+            def soft_delete(version, *, url=soft_delete_url, role="owner"):
+                return client.post(url, json={"expected_version": version}, headers=headers(role))
+
+            assert (await client.post(soft_delete_url, json={"expected_version": 1})).status_code == 401
+            assert (await soft_delete(1, role="none")).status_code == 403
+            assert (await soft_delete(1, role="expired")).status_code == 403
+            assert (await soft_delete(1, role="future")).status_code == 403
+            assert (await soft_delete(1, role="other")).status_code == 404
+            assert (await soft_delete(1, url=f"{endpoint}/{uuid4()}/soft-delete", role="other")).status_code == 404
+            for payload in (
+                {"expected_version": True},
+                {"expected_version": "1"},
+                {"expected_version": 0},
+                {"expected_version": 1, "user_id": str(ids["other"])},
+            ):
+                assert (await client.post(soft_delete_url, json=payload, headers=headers("owner"))).status_code == 422
+
+            soft_deleted = await soft_delete(1)
+            assert soft_deleted.status_code == 200, soft_deleted.text
+            assert soft_deleted.json() == {
+                "id": soft_delete_product_id,
+                "status": "draft",
+                "version": 2,
+                "deleted_at": soft_deleted.json()["deleted_at"],
+                "physical_delete_performed": False,
+                "marketplace_operation_performed": False,
+                "history_preserved": True,
+            }
+            assert (await client.get(f"{endpoint}/{soft_delete_product_id}", headers=headers("owner"))).status_code == 404
+            visible_ids = {
+                row["id"] for row in (await client.get(endpoint, headers=headers("owner"))).json()["items"]
+            }
+            assert soft_delete_product_id not in visible_ids
+            stale_tombstone_restore = await client.post(
+                f"{endpoint}/{soft_delete_product_id}/restore",
+                json={"expected_version": 1}, headers=headers("owner"),
+            )
+            assert stale_tombstone_restore.status_code == 409
+            assert stale_tombstone_restore.json()["error"]["code"] == "VERSION_CONFLICT"
+            tombstone_restore = await client.post(
+                f"{endpoint}/{soft_delete_product_id}/restore",
+                json={"expected_version": 2}, headers=headers("owner"),
+            )
+            assert tombstone_restore.status_code == 200
+            assert tombstone_restore.json()["version"] == 3 and tombstone_restore.json()["status"] == "draft"
+            assert (await client.get(f"{endpoint}/{soft_delete_product_id}", headers=headers("owner"))).status_code == 200
+            tombstone_history = await client.get(
+                f"{endpoint}/{soft_delete_product_id}/revisions", headers=headers("owner"),
+            )
+            assert tombstone_history.status_code == 200
+            tombstone_items = tombstone_history.json()["items"]
+            assert [(item["version"], item["action"]) for item in tombstone_items] == [
+                (3, "restore_soft_delete"), (2, "soft_delete"), (1, "create"),
+            ]
+            assert tombstone_items[1]["snapshot"]["deleted_at"] == soft_deleted.json()["deleted_at"]
 
             # Ровно одна общая отметка времени — проверяем устойчивую сортировку по id.
             fixtures = [
@@ -887,6 +950,8 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert preview_delete_result.headers["cache-control"] == "private, no-store"
             assert preview_delete_result.json() == (await delete_preview()).json() == {
                 **expected_preview,
+                "soft_delete_allowed": True,
+                "soft_delete_effect": "LOCAL_ONLY",
                 "hard_delete_allowed": False,
                 "blockers": ["LOCAL_OFFER_DEPENDENCIES", "DEPENDENCIES_UNVERIFIED"],
             }
@@ -1432,8 +1497,167 @@ async def test_catalog_delete_preview_reports_prior_local_activation():
                 preview = await preview_catalog_draft_delete(session, owner_id=owner.id, product_id=current.id)
                 assert preview["product_version"] == 2
                 assert preview["product_revisions"] == 1
+                assert preview["soft_delete_allowed"] is True
+                assert preview["soft_delete_effect"] == "LOCAL_ONLY"
                 assert preview["hard_delete_allowed"] is False
                 assert preview["blockers"] == ["PRIOR_LOCAL_ACTIVATION", "DEPENDENCIES_UNVERIFIED"]
             await outside.rollback()
+    finally:
+        await engine.dispose()
+
+
+
+async def test_catalog_soft_delete_preserves_revisions_and_restores_tombstone(monkeypatch):
+    engine = _draft_test_engine()
+    try:
+        async with engine.connect() as connection:
+            outside = await connection.begin()
+            async with AsyncSession(bind=connection, join_transaction_mode="create_savepoint") as session:
+                owner = _seller_fixture()
+                session.add(owner)
+                await session.flush()
+                product = await drafts.create_catalog_draft(
+                    session, owner_id=owner.id, request_id=uuid4(),
+                    fields={"kind": "simple", "title": "Товар для скрытия"},
+                )
+                offer = await drafts.create_catalog_offer_draft(
+                    session, owner_id=owner.id, product_id=product.id, request_id=uuid4(),
+                    sku="TOMBSTONE-01",
+                )
+                preview = await drafts.preview_catalog_draft_delete(
+                    session, owner_id=owner.id, product_id=product.id,
+                )
+                assert preview["soft_delete_allowed"] is True
+                assert preview["soft_delete_effect"] == "LOCAL_ONLY"
+                assert preview["hard_delete_allowed"] is False
+                assert preview["blockers"] == ["LOCAL_OFFER_DEPENDENCIES", "DEPENDENCIES_UNVERIFIED"]
+
+                async def fail_revision(*args, **kwargs):
+                    raise RuntimeError("Сбой записи ревизии")
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(drafts, "_append_revision", fail_revision)
+                    with pytest.raises(RuntimeError, match="Сбой записи ревизии"):
+                        await drafts.soft_delete_catalog_draft(
+                            session, owner_id=owner.id, product_id=product.id,
+                            request_id=uuid4(), expected_version=1,
+                        )
+                unchanged = await session.scalar(
+                    select(CatalogProduct).where(CatalogProduct.id == product.id)
+                    .execution_options(populate_existing=True)
+                )
+                assert unchanged.deleted_at is None and unchanged.version == 1
+                assert await session.scalar(
+                    select(func.count()).select_from(CatalogProductRevision).where(
+                        CatalogProductRevision.user_id == owner.id,
+                        CatalogProductRevision.product_id == product.id,
+                    )
+                ) == 1
+
+                hidden = await drafts.soft_delete_catalog_draft(
+                    session, owner_id=owner.id, product_id=product.id,
+                    request_id=uuid4(), expected_version=1,
+                )
+                assert hidden.version == 2 and hidden.deleted_at is not None
+                saved_offer = await session.get(CatalogOffer, offer.id, populate_existing=True)
+                assert (saved_offer.deleted_at, saved_offer.status, saved_offer.version) == (None, "draft", 1)
+
+                product_history = (await session.scalars(
+                    select(CatalogProductRevision).where(
+                        CatalogProductRevision.user_id == owner.id,
+                        CatalogProductRevision.product_id == product.id,
+                    ).order_by(CatalogProductRevision.version)
+                )).all()
+                offer_history = (await session.scalars(
+                    select(CatalogOfferRevision).where(
+                        CatalogOfferRevision.user_id == owner.id,
+                        CatalogOfferRevision.offer_id == offer.id,
+                    ).order_by(CatalogOfferRevision.version)
+                )).all()
+                assert [(item.version, item.action) for item in product_history] == [
+                    (1, "create"), (2, "soft_delete"),
+                ]
+                assert product_history[1].snapshot["deleted_at"] == hidden.deleted_at.isoformat()
+                assert [(item.version, item.action) for item in offer_history] == [(1, "create")]
+
+                with pytest.raises(drafts.CatalogDraftError) as hidden_read:
+                    await drafts.read_catalog_product(session, owner_id=owner.id, product_id=product.id)
+                assert hidden_read.value.code == "PRODUCT_NOT_FOUND"
+                with pytest.raises(drafts.CatalogDraftError) as hidden_offers:
+                    await drafts.list_catalog_offer_drafts(
+                        session, owner_id=owner.id, product_id=product.id, limit=10, offset=0,
+                    )
+                assert hidden_offers.value.code == "PRODUCT_NOT_FOUND"
+                with pytest.raises(drafts.CatalogDraftError) as stale_restore:
+                    await drafts.restore_catalog_draft(
+                        session, owner_id=owner.id, product_id=product.id,
+                        request_id=uuid4(), expected_version=1,
+                    )
+                assert (stale_restore.value.code, stale_restore.value.current_version) == ("VERSION_CONFLICT", 2)
+
+                restored = await drafts.restore_catalog_draft(
+                    session, owner_id=owner.id, product_id=product.id,
+                    request_id=uuid4(), expected_version=2,
+                )
+                assert restored.deleted_at is None and restored.version == 3
+                product_history = (await session.scalars(
+                    select(CatalogProductRevision).where(
+                        CatalogProductRevision.user_id == owner.id,
+                        CatalogProductRevision.product_id == product.id,
+                    ).order_by(CatalogProductRevision.version)
+                )).all()
+                assert [(item.version, item.action) for item in product_history] == [
+                    (1, "create"), (2, "soft_delete"), (3, "restore_soft_delete"),
+                ]
+                assert "deleted_at" not in product_history[2].snapshot
+                offers, has_more = await drafts.list_catalog_offer_drafts(
+                    session, owner_id=owner.id, product_id=product.id, limit=10, offset=0,
+                )
+                assert [item.id for item in offers] == [offer.id] and not has_more
+                assert (await session.scalars(
+                    select(CatalogOfferRevision).where(
+                        CatalogOfferRevision.user_id == owner.id,
+                        CatalogOfferRevision.offer_id == offer.id,
+                    )
+                )).all() == offer_history
+            await outside.rollback()
+    finally:
+        await engine.dispose()
+
+
+async def test_concurrent_catalog_soft_delete_uses_one_expected_version():
+    engine = _draft_test_engine()
+    owner = _seller_fixture()
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session, session.begin():
+            session.add(owner)
+            product = await drafts.create_catalog_draft(
+                session, owner_id=owner.id, request_id=uuid4(), fields={"kind": "simple"},
+            )
+            product_id = product.id
+
+        async def hide():
+            async with AsyncSession(engine, expire_on_commit=False) as session, session.begin():
+                try:
+                    result = await drafts.soft_delete_catalog_draft(
+                        session, owner_id=owner.id, product_id=product_id,
+                        request_id=uuid4(), expected_version=1,
+                    )
+                    return "deleted", result.version
+                except drafts.CatalogDraftError as exc:
+                    return exc.code, exc.current_version
+
+        results = await asyncio.wait_for(asyncio.gather(hide(), hide()), timeout=15)
+        assert sorted(result[0] for result in results) == ["VERSION_CONFLICT", "deleted"]
+        async with AsyncSession(engine) as session:
+            saved = await session.get(CatalogProduct, product_id)
+            history = (await session.scalars(
+                select(CatalogProductRevision).where(
+                    CatalogProductRevision.user_id == owner.id,
+                    CatalogProductRevision.product_id == product_id,
+                ).order_by(CatalogProductRevision.version)
+            )).all()
+            assert saved.deleted_at is not None and saved.version == 2
+            assert [(item.version, item.action) for item in history] == [(1, "create"), (2, "soft_delete")]
     finally:
         await engine.dispose()
