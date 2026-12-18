@@ -1,0 +1,196 @@
+<script setup>
+import { onBeforeUnmount, onMounted, ref } from 'vue'
+import CatalogServices from '@/API/Dashboard/CatalogServices.js'
+import DashboardState from '@/components/DashboardState.vue'
+import BaseButton from '@/components/UI/Buttons/BaseButton.vue'
+import { useDashboardAccount } from '@/composables/dashboardAccount.js'
+
+const kinds = {
+  simple: 'Самостоятельный товар',
+  variable: 'Группа торговых предложений',
+  fixed_bundle: 'Фиксированный комплект',
+  variable_bundle: 'Вариативный комплект',
+}
+const statuses = { draft: 'Черновики', active: 'Активные', archived: 'Архив' }
+const statusLabels = { draft: 'Черновик', active: 'Активный', archived: 'Архивный' }
+const { loadAccounts, catalogListAvailable, accountsError } = useDashboardAccount()
+const pageSize = 30
+const maxOffset = 10000
+const query = ref('')
+const kind = ref('')
+const status = ref('draft')
+const items = ref([])
+const offset = ref(0)
+const hasMore = ref(false)
+const loading = ref(true)
+const failure = ref('')
+let appliedFilters = { status: 'draft' }
+let request
+
+async function load(nextOffset, { refreshProfile = false } = {}) {
+  request?.abort()
+  const current = new AbortController()
+  request = current
+  loading.value = true
+  failure.value = ''
+  items.value = []
+  offset.value = nextOffset
+
+  try {
+    await loadAccounts({ force: refreshProfile })
+    if (current.signal.aborted) return
+    if (accountsError.value) {
+      failure.value = 'profile'
+      return
+    }
+    if (!catalogListAvailable.value) {
+      failure.value = 'denied'
+      return
+    }
+    const { data } = await CatalogServices.list({
+      ...appliedFilters, limit: pageSize, offset: nextOffset,
+    }, current.signal)
+    if (current.signal.aborted) return
+    items.value = data.items
+    hasMore.value = data.has_more
+  } catch (error) {
+    if (current.signal.aborted) return
+    failure.value = error.response?.status === 403 ? 'denied' : 'load'
+  } finally {
+    if (!current.signal.aborted) loading.value = false
+  }
+}
+
+function applyFilters() {
+  appliedFilters = {
+    status: status.value,
+    ...(kind.value ? { kind: kind.value } : {}),
+    ...(query.value.trim() ? { q: query.value.trim() } : {}),
+  }
+  load(0)
+}
+
+onMounted(() => load(0, { refreshProfile: true }))
+onBeforeUnmount(() => request?.abort())
+</script>
+
+<template>
+  <section class="catalog-page dashboard-page">
+    <header>
+      <h1>Товары</h1>
+      <p>Ваш каталог. Изменение товаров из списка недоступно.</p>
+    </header>
+
+    <DashboardState v-if="failure === 'denied'" title="Нет доступа к списку товаров" />
+    <DashboardState
+      v-else-if="failure === 'profile'"
+      kind="error"
+      title="Не удалось проверить доступ к каталогу"
+      action-label="Повторить"
+      @retry="load(offset, { refreshProfile: true })"
+    />
+
+    <template v-else>
+      <form v-if="catalogListAvailable" class="catalog-filters" aria-label="Фильтры товаров" @submit.prevent="applyFilters">
+        <label>
+          Название или SKU
+          <input v-model="query" type="search" maxlength="128" />
+        </label>
+        <label>
+          Вид товара
+          <select v-model="kind">
+            <option value="">Все виды</option>
+            <option v-for="(label, value) in kinds" :key="value" :value="value">{{ label }}</option>
+          </select>
+        </label>
+        <label>
+          Статус
+          <select v-model="status">
+            <option v-for="(label, value) in statuses" :key="value" :value="value">{{ label }}</option>
+          </select>
+        </label>
+        <BaseButton type="submit" :disabled="loading">Найти</BaseButton>
+      </form>
+
+      <DashboardState v-if="loading" kind="loading" aria-label="Загрузка товаров" />
+      <DashboardState
+        v-else-if="failure"
+        kind="error"
+        title="Не удалось загрузить товары"
+        action-label="Повторить"
+        @retry="load(offset, { refreshProfile: true })"
+      />
+      <DashboardState v-else-if="!items.length" title="Товары не найдены" />
+      <ul v-else class="catalog-list" aria-label="Список товаров">
+        <li v-for="item in items" :key="item.id">
+          <strong>{{ item.title || 'Без названия' }}</strong>
+          <span>{{ kinds[item.kind] }} · {{ statusLabels[item.status] }}</span>
+        </li>
+      </ul>
+
+      <nav v-if="catalogListAvailable && !failure && (offset || hasMore)" class="catalog-pagination" aria-label="Страницы товаров">
+        <BaseButton variant="outline" :disabled="loading || offset === 0" @click="load(offset - pageSize)">Назад</BaseButton>
+        <span aria-live="polite">Страница {{ Math.floor(offset / pageSize) + 1 }}</span>
+        <BaseButton variant="outline" :disabled="loading || !hasMore || offset + pageSize > maxOffset" @click="load(offset + pageSize)">Далее</BaseButton>
+      </nav>
+    </template>
+  </section>
+</template>
+
+<style scoped>
+.catalog-page {
+  width: min(100% - 32px, var(--content-width));
+  margin: 24px auto 44px;
+}
+.catalog-page header p,
+.catalog-list li span {
+  color: var(--text-muted);
+}
+.catalog-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+  margin-block: 20px;
+}
+.catalog-filters label {
+  min-width: 0;
+  flex: 1 1 160px;
+  display: grid;
+  gap: 6px;
+}
+.catalog-filters input,
+.catalog-filters select {
+  min-width: 0;
+  width: 100%;
+  min-height: 40px;
+  border: 1px solid var(--border-color);
+  border-radius: 9px;
+  padding: 8px;
+  color: var(--text-color);
+  background: var(--card-bg);
+}
+.catalog-list {
+  margin-block: 16px;
+  list-style: none;
+  padding: 0;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  background: var(--card-bg);
+}
+.catalog-list li {
+  padding: 12px 16px;
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.catalog-list li + li {
+  border-top: 1px solid var(--border-color);
+}
+.catalog-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+</style>

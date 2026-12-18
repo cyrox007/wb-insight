@@ -78,9 +78,13 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Install Chromium for local demo smoke
+      - name: Install Chromium for browser checks
         timeout-minutes: 5
         run: npx --no-install playwright install --with-deps chromium
+
+      - name: Check seller catalog navigation and read-only states
+        timeout-minutes: 2
+        run: node scripts/check-catalog-list-browser.mjs
 
       - uses: actions/setup-python@v5
         with:

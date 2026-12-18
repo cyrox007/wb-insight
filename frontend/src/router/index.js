@@ -42,6 +42,7 @@ const router = createRouter({
 		{ path: '/verify-email', name: 'auth.verify-email', component: () => import('../pages/Auth/VerifyEmail.vue'), meta: { title: 'Подтверждение email · WB Insight' } },
 		{ path: '/staff', name: 'staff.home', component: () => import('../pages/Staff/Home.vue'), meta: { title: 'Рабочий стол · WB Insight', requestAuth: true, requestStaff: true } },
 		{ path: '/dashboard', name: 'dashboard.home', component: () => import('../pages/Dashboard/Main/index.vue'), meta: { title: 'Обзор · WB Insight', requestAuth: true }, children: [] },
+		{ path: '/dashboard/catalog', name: 'dashboard.catalog', component: () => import('../pages/Dashboard/CatalogList.vue'), meta: { title: 'Товары · WB Insight', requestAuth: true } },
 		{ path: '/dashboard/profile', name: 'dashboard.profile', component: () => import('../pages/Dashboard/Profile/index.vue'), meta: { title: 'Настройки продавца · WB Insight', requestAuth: true } },
 		{ path: '/dashboard/account-security', name: 'dashboard.account-security', component: () => import('../pages/Dashboard/AccountSecurity.vue'), meta: { title: 'Безопасность аккаунта · WB Insight', requestAuth: true } },
 		{ path: '/dashboard/unity', name: 'dashboard.unity', component: () => import('../pages/Dashboard/UnityEconomy/index.vue'), meta: { title: 'Юнит-экономика · WB Insight', requestAuth: true } },

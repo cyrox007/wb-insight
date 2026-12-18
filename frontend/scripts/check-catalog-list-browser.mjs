@@ -1,0 +1,142 @@
+import assert from 'node:assert/strict'
+import { chromium, expect } from 'playwright/test'
+import { preview } from 'vite'
+
+const server = await preview({ configFile: false, preview: { host: '127.0.0.1', port: 0 } })
+const origin = 'http://127.0.0.1:' + server.httpServer.address().port
+const path = '/dashboard/catalog'
+let browser
+try {
+  browser = await chromium.launch({ executablePath: process.env.WB_QA_BROWSER || undefined })
+  for (const width of [360, 390, 768, 1280, 1440]) {
+    const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: 'reduce' })
+    try {
+      const seen = []
+      const unexpected = []
+      await context.route('**/*', async route => {
+        const request = route.request()
+        const url = new URL(request.url())
+        if (url.origin !== origin) return route.abort()
+        if (!url.pathname.startsWith('/api/')) return route.continue()
+        const endpoint = request.method() + ' ' + url.pathname
+        if (endpoint === 'POST /api/auth/refresh') {
+          return route.fulfill({ json: {
+            access_token: 'local-fixture',
+            user: { id: 'seller-1', roles: ['user'], full_name: 'Продавец' },
+          } })
+        }
+        if (endpoint === 'GET /api/dashboard/profile/') {
+          return route.fulfill({ json: { tokens: [], capabilities: { catalog_list: true } } })
+        }
+        if (endpoint.startsWith('GET /api/dashboard/')) return route.fulfill({ json: { stats: {} } })
+        if (endpoint === 'GET /api/catalog/products') {
+          const params = Object.fromEntries(url.searchParams)
+          seen.push(params)
+          const second = params.offset === '30'
+          const filtered = Boolean(params.q)
+          const name = second ? 'Товар со второй страницы' : 'А'.repeat(255)
+          return route.fulfill({ json: {
+            items: filtered ? [] : [{ id: second ? 'second' : 'first', title: name, kind: 'simple', status: 'draft' }],
+            offset: Number(params.offset), limit: 30, has_more: !second && !filtered,
+          } })
+        }
+        unexpected.push(endpoint)
+        return route.fulfill({ status: 501 })
+      })
+      const page = await context.newPage()
+      await page.goto(origin + '/dashboard')
+      const link = page.getByRole('link', { name: 'Товары', exact: true })
+      await expect(link).toBeVisible()
+      await link.press('Enter')
+      await expect(page).toHaveURL(origin + path)
+      const list = page.getByRole('list', { name: 'Список товаров' })
+      await expect(list).toContainText('А'.repeat(255))
+      assert.equal(await page.evaluate(() => window.innerWidth), width)
+      assert.equal(await page.evaluate(() => {
+        const root = document.documentElement
+        return Math.max(0, root.scrollWidth - root.clientWidth)
+      }), 0)
+      assert.equal(await list.evaluate(element => element.scrollWidth - element.clientWidth), 0)
+      const nav = page.getByRole('navigation', { name: 'Страницы товаров' })
+      await nav.getByRole('button', { name: 'Далее' }).press('Enter')
+      await expect(list).toContainText('Товар со второй страницы')
+      await expect(nav.getByRole('button', { name: 'Далее' })).toBeDisabled()
+      await nav.getByRole('button', { name: 'Назад' }).press('Enter')
+      await expect(list).toContainText('А'.repeat(255))
+      const filters = page.getByRole('form', { name: 'Фильтры товаров' })
+      await filters.getByLabel('Вид товара').selectOption('fixed_bundle')
+      await filters.getByLabel('Статус').selectOption('archived')
+      await filters.getByLabel('Название или SKU').fill('  SKU-123  ')
+      await filters.getByLabel('Название или SKU').press('Enter')
+      await expect(page.getByRole('heading', { name: 'Товары не найдены' })).toBeVisible()
+      assert.deepEqual(seen, [
+        { offset: '0', limit: '30', status: 'draft' },
+        { offset: '30', limit: '30', status: 'draft' },
+        { offset: '0', limit: '30', status: 'draft' },
+        { offset: '0', limit: '30', status: 'archived', kind: 'fixed_bundle', q: 'SKU-123' },
+      ])
+      assert.deepEqual(unexpected, [])
+    } finally {
+      await context.close()
+    }
+  }
+
+  for (const scenario of ['no-capability', 'demo', 'staff', 'server-revoked', 'profile-retry', 'list-retry']) {
+    const context = await browser.newContext()
+    try {
+      let profileCalls = 0
+      let listCalls = 0
+      await context.route('**/*', async route => {
+        const request = route.request()
+        const url = new URL(request.url())
+        if (url.origin !== origin) return route.abort()
+        if (!url.pathname.startsWith('/api/')) return route.continue()
+        switch (request.method() + ' ' + url.pathname) {
+          case 'POST /api/auth/refresh':
+            return route.fulfill({ json: {
+              access_token: 'local-fixture',
+              user: { id: 'test-user', roles: scenario === 'staff' ? ['admin'] : ['user'] },
+            } })
+          case 'GET /api/dashboard/profile/': {
+            profileCalls += 1
+            if (scenario === 'profile-retry' && profileCalls === 1) return route.fulfill({ status: 503 })
+            const allowed = !['no-capability', 'demo', 'staff'].includes(scenario)
+            return route.fulfill({ json: {
+              tokens: [], capabilities: { catalog_list: allowed },
+              ...(scenario === 'demo' ? { meta: { demo: true, read_only: true } } : {}),
+            } })
+          }
+          case 'GET /api/catalog/products':
+            listCalls += 1
+            if (scenario === 'server-revoked') return route.fulfill({ status: 403 })
+            if (scenario === 'list-retry' && listCalls === 1) return route.fulfill({ status: 503 })
+            return route.fulfill({ json: { items: [], offset: 0, limit: 30, has_more: false } })
+          default:
+            throw new Error('Unexpected fixture request: ' + request.method() + ' ' + url.pathname)
+        }
+      })
+      const page = await context.newPage()
+      await page.goto(origin + path)
+      if (scenario.endsWith('-retry')) {
+        await expect(page.getByRole('heading', { name: scenario === 'profile-retry'
+          ? 'Не удалось проверить доступ к каталогу' : 'Не удалось загрузить товары' })).toBeVisible()
+        await page.getByRole('button', { name: 'Повторить' }).press('Enter')
+        await expect(page.getByRole('heading', { name: 'Товары не найдены' })).toBeVisible()
+        assert.equal(profileCalls, 2)
+        assert.equal(listCalls, scenario === 'list-retry' ? 2 : 1)
+      } else {
+        await expect(page.getByRole('heading', { name: 'Нет доступа к списку товаров' })).toBeVisible()
+        await expect(page.getByRole('form', { name: 'Фильтры товаров' })).toHaveCount(0)
+        if (scenario !== 'server-revoked') {
+          await expect(page.getByRole('link', { name: 'Товары', exact: true })).toHaveCount(0)
+        }
+        assert.equal(listCalls, scenario === 'server-revoked' ? 1 : 0)
+      }
+    } finally {
+      await context.close()
+    }
+  }
+  console.log('11 catalog browser scenarios passed (isolated API fixtures).')
+} finally {
+  try { await browser?.close() } finally { await server.close() }
+}

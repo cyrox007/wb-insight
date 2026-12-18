@@ -8,6 +8,7 @@ const selectedTokenId = ref(
     typeof window !== 'undefined' ? (window.localStorage.getItem(STORAGE_KEY) || '') : ''
 )
 const dashboardVersion = ref(0)
+const catalogListAvailable = ref(false)
 const accountsLoaded = ref(false)
 const accountsLoading = ref(false)
 const accountsError = ref('')
@@ -39,6 +40,7 @@ export function resetDashboardAccountState() {
     stateGeneration += 1
     accounts.value = []
     allWbAccounts.value = []
+    catalogListAvailable.value = false
     accountsLoaded.value = false
     accountsLoading.value = false
     accountsError.value = ''
@@ -75,6 +77,7 @@ export function useDashboardAccount() {
                 if (requestGeneration !== stateGeneration) return accounts.value
 
                 const payload = response?.data || {}
+                catalogListAvailable.value = (payload.capabilities || payload.data?.capabilities)?.catalog_list === true
                 const tokens = payload.tokens || payload.data?.tokens || []
                 allWbAccounts.value = tokens.filter(
                     (token) => token.marketplace === 'wildberries'
@@ -100,6 +103,7 @@ export function useDashboardAccount() {
                 console.error('Не удалось загрузить список кабинетов Wildberries:', error)
                 accounts.value = []
                 allWbAccounts.value = []
+                catalogListAvailable.value = false
                 accountsLoaded.value = true
                 accountsError.value =
                     error.response?.data?.error?.message ||
@@ -127,6 +131,7 @@ export function useDashboardAccount() {
     return {
         accounts,
         allWbAccounts,
+        catalogListAvailable,
         accountsLoaded,
         accountsLoading,
         accountsError,
