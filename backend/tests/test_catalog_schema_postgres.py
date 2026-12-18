@@ -10,7 +10,10 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from models.catalog import CatalogOffer, CatalogOfferRevision, CatalogProduct, CatalogProductRevision
+from models.catalog import (
+    CatalogAttributeDefinition, CatalogAttributeOption, CatalogOffer, CatalogOfferRevision,
+    CatalogProduct, CatalogProductRevision,
+)
 from models.users_model import User
 from services import catalog_draft_service as drafts
 from settings import config
@@ -1771,5 +1774,86 @@ async def test_concurrent_catalog_soft_delete_uses_one_expected_version():
             )).all()
             assert saved.deleted_at is not None and saved.version == 2
             assert [(item.version, item.action) for item in history] == [(1, "create"), (2, "soft_delete")]
+    finally:
+        await engine.dispose()
+
+
+async def test_catalog_attribute_dictionary_scopes_values_to_sellers_and_definitions():
+    engine = _draft_test_engine()
+    try:
+        async with engine.connect() as connection:
+            outer = await connection.begin()
+            async with AsyncSession(bind=connection, join_transaction_mode="create_savepoint") as session:
+                owner, other = _seller_fixture(), _seller_fixture()
+                showcase = _seller_fixture(account_kind="showcase_demo")
+                session.add_all([owner, other, showcase])
+                await session.flush()
+
+                types = ("string", "enum", "number", "boolean", "color", "date")
+                definitions = {
+                    kind: CatalogAttributeDefinition(
+                        user_id=owner.id, slug=kind, type=kind, multiple=kind == "string",
+                    )
+                    for kind in types
+                }
+                color, size = definitions["color"], definitions["enum"]
+                color.is_variant_axis = True
+                foreign = CatalogAttributeDefinition(user_id=other.id, slug="color", type="color")
+                session.add_all([*definitions.values(), foreign])
+                await session.flush()
+                assert {item.type for item in definitions.values()} == set(types)
+                assert (size.required, size.multiple, size.allow_custom, size.is_variant_axis, size.unit, size.sort_order) == (
+                    False, False, False, False, None, 0,
+                )
+
+                def option(user_id, attribute_id, **overrides):
+                    values = {"user_id": user_id, "attribute_id": attribute_id, "code": "standard", "label": "Образец"}
+                    return CatalogAttributeOption(**(values | overrides))
+
+                entries = [
+                    option(owner.id, color.id, color_hex="#519cFF"),
+                    option(owner.id, size.id),
+                    option(other.id, foreign.id),
+                ]
+                session.add_all(entries)
+                await session.flush()
+
+                async def must_reject(record, constraint):
+                    with pytest.raises(IntegrityError, match=constraint):
+                        async with session.begin_nested():
+                            session.add(record)
+                            await session.flush()
+
+                await must_reject(
+                    CatalogAttributeDefinition(user_id=owner.id, slug=color.slug, type="enum"),
+                    "uq_catalog_attribute_definitions_owner_slug",
+                )
+                await must_reject(
+                    CatalogAttributeDefinition(user_id=owner.id, slug="bad-type", type="integer"),
+                    "ck_catalog_attribute_definitions_type",
+                )
+                await must_reject(
+                    CatalogAttributeDefinition(user_id=owner.id, slug="axis", type="enum", multiple=True, is_variant_axis=True),
+                    "ck_catalog_attribute_definitions_axis_single",
+                )
+                await must_reject(
+                    CatalogAttributeDefinition(user_id=showcase.id, slug="size", type="enum"),
+                    "fk_catalog_attribute_definitions_seller",
+                )
+                await must_reject(
+                    option(owner.id, color.id), "uq_catalog_attribute_options_owner_attr_code",
+                )
+                await must_reject(
+                    option(other.id, color.id), "fk_catalog_attribute_options_owner_attribute",
+                )
+                await must_reject(
+                    option(owner.id, foreign.id), "fk_catalog_attribute_options_owner_attribute",
+                )
+                await must_reject(
+                    option(owner.id, color.id, code="bad", color_hex="#0G1234"),
+                    "ck_catalog_attribute_options_color_hex",
+                )
+                assert set(await session.scalars(select(CatalogAttributeOption.id))) == {item.id for item in entries}
+            await outer.rollback()
     finally:
         await engine.dispose()
