@@ -45,11 +45,10 @@ _STATUS_BY_CODE = {
 }
 
 
-async def _catalog_actor(
-    request: Request,
-    session: AsyncSession = Depends(get_db_session, scope="function"),
+async def _catalog_actor_with_limits(
+    request: Request, session: AsyncSession, limit_types: tuple[str, ...],
 ) -> UUID:
-    if not config.CATALOG_DRAFT_WRITE_ENABLED:
+    if not limit_types:
         raise HTTPException(status_code=404, detail="Маршрут недоступен")
     await auth_middle(request)
     identity = request.state.user
@@ -67,13 +66,37 @@ async def _catalog_actor(
     ):
         tariff = await get_tariff_by_id(session, subscription.tariff_id)
         if tariff is not None and tariff.is_active and not is_system_tariff(tariff):
-            allowed = await get_limit(session, tariff.id, "catalog_write")
-            if allowed is not None and allowed.limit_value > 0:
-                return user_id
+            for limit_type in limit_types:
+                allowed = await get_limit(session, tariff.id, limit_type)
+                if allowed is not None and allowed.limit_value > 0:
+                    return user_id
     raise HTTPException(
         status_code=403,
         detail={"code": "CATALOG_FORBIDDEN", "message": "Тариф не разрешает доступ к каталогу"},
     )
+
+
+async def _catalog_actor(
+    request: Request,
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+) -> UUID:
+    return await _catalog_actor_with_limits(
+        request, session, ("catalog_write",) if config.CATALOG_DRAFT_WRITE_ENABLED else (),
+    )
+
+
+async def _catalog_list_actor(
+    request: Request,
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+) -> UUID:
+    # Право просмотра не наследуется командами; прежний доступ редактора сохранён.
+    limit_types = tuple(
+        name for name, enabled in (
+            ("catalog_write", config.CATALOG_DRAFT_WRITE_ENABLED),
+            ("catalog_read", config.CATALOG_READ_ENABLED),
+        ) if enabled
+    )
+    return await _catalog_actor_with_limits(request, session, limit_types)
 
 
 def _draft_error(exc: CatalogDraftError) -> JSONResponse:
@@ -87,7 +110,8 @@ def _draft_error(exc: CatalogDraftError) -> JSONResponse:
 @router.get("", response_model=CatalogDraftPage)
 async def list_products(
     query: Annotated[CatalogDraftQuery, Query()],
-    owner_id: UUID = Depends(_catalog_actor),
+    response: Response,
+    owner_id: UUID = Depends(_catalog_list_actor),
     session: AsyncSession = Depends(get_db_session, scope="function"),
 ):
     try:
@@ -95,6 +119,7 @@ async def list_products(
             session, owner_id=owner_id, limit=query.limit, offset=query.offset, kind=query.kind, q=query.q,
             status=query.status,
         )
+        response.headers["Cache-Control"] = "private, no-store"
         return {"items": items, "limit": query.limit, "offset": query.offset, "has_more": has_more}
     except CatalogDraftError as exc:
         return _draft_error(exc)
