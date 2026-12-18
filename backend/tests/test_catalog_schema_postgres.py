@@ -2136,3 +2136,108 @@ async def test_catalog_offer_variant_signature_is_stable_and_never_invents_combi
             await outer.rollback()
     finally:
         await engine.dispose()
+
+
+async def test_active_offer_variant_signature_is_unique_without_reserving_drafts():
+    engine = _draft_test_engine()
+    try:
+        async with engine.connect() as connection:
+            outer = await connection.begin()
+            async with AsyncSession(bind=connection, join_transaction_mode="create_savepoint") as session:
+                owner, other_owner = _seller_fixture(), _seller_fixture()
+                session.add_all([owner, other_owner])
+                await session.flush()
+                product, sibling, foreign = (
+                    CatalogProduct(user_id=seller.id, kind="variable")
+                    for seller in (owner, owner, other_owner)
+                )
+                session.add_all([product, sibling, foreign])
+                await session.flush()
+                signature = "a" * 64
+
+                def offer(parent, sku, status="active", digest=signature):
+                    return CatalogOffer(
+                        user_id=parent.user_id, product_id=parent.id, sku=sku,
+                        status=status, variant_signature=digest,
+                    )
+
+                first = offer(product, "FIRST")
+                draft = offer(product, "DRAFT", "draft")
+                archived = offer(product, "ARCHIVED", "archived")
+                deleted = offer(product, "DELETED")
+                deleted.deleted_at = func.now()
+                legacy = offer(product, "NO-SIGNATURE", digest=None)
+                session.add_all([
+                    first, draft, archived, deleted, legacy,
+                    offer(product, "DISTINCT", digest="b" * 64),
+                    offer(sibling, "SIBLING"), offer(foreign, "FIRST"),
+                ])
+                await session.flush()
+
+                with pytest.raises(IntegrityError, match="ck_catalog_offers_variant_signature"):
+                    async with session.begin_nested():
+                        session.add(offer(product, "INVALID", "draft", "A" * 64))
+                        await session.flush()
+
+                for candidate in (draft, archived):
+                    with pytest.raises(IntegrityError, match="uq_catalog_offers_active_variant_signature"):
+                        async with session.begin_nested():
+                            candidate.status = "active"
+                            await session.flush()
+                with pytest.raises(IntegrityError, match="uq_catalog_offers_active_variant_signature"):
+                    async with session.begin_nested():
+                        deleted.deleted_at = None
+                        await session.flush()
+
+                first.status = "archived"
+                await session.flush()
+                await session.refresh(draft)
+                draft.status = "active"
+                await session.flush()
+                await session.refresh(draft)
+                assert draft.variant_signature == signature
+                assert draft.sku == "DRAFT"
+            await outer.rollback()
+    finally:
+        await engine.dispose()
+
+
+async def test_parallel_active_offers_only_one_can_claim_signature():
+    engine = _draft_test_engine()
+    owner = _seller_fixture()
+    owner_id = owner.id
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as session, session.begin():
+            session.add(owner)
+            await session.flush()
+            product = CatalogProduct(user_id=owner_id, kind="variable")
+            session.add(product)
+            await session.flush()
+            product_id = product.id
+
+        ready = [asyncio.Event(), asyncio.Event()]
+
+        async def claim(position):
+            try:
+                async with AsyncSession(engine) as session, session.begin():
+                    await session.execute(text("SELECT 1"))
+                    ready[position].set()
+                    await ready[1 - position].wait()
+                    session.add(CatalogOffer(
+                        user_id=owner_id, product_id=product_id, sku=f"PARALLEL-{position}",
+                        status="active", variant_signature="c" * 64,
+                    ))
+                    await session.flush()
+                return "stored"
+            except IntegrityError as exc:
+                assert "uq_catalog_offers_active_variant_signature" in str(exc)
+                return "duplicate"
+
+        results = await asyncio.wait_for(asyncio.gather(claim(0), claim(1)), timeout=10)
+        assert sorted(results) == ["duplicate", "stored"]
+        async with AsyncSession(engine) as session:
+            assert await session.scalar(select(func.count()).select_from(CatalogOffer).where(
+                CatalogOffer.product_id == product_id, CatalogOffer.status == "active",
+            )) == 1
+    finally:
+        await engine.dispose()
