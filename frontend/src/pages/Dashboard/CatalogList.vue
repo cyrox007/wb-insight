@@ -1,6 +1,8 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import CatalogServices from '@/API/Dashboard/CatalogServices.js'
+import SimpleDraftForm from '@/components/catalog/SimpleDraftForm.vue'
+import FormMessage from '@/components/UI/FormMessage.vue'
 import DashboardState from '@/components/DashboardState.vue'
 import BaseButton from '@/components/UI/Buttons/BaseButton.vue'
 import { useDashboardAccount } from '@/composables/dashboardAccount.js'
@@ -34,6 +36,29 @@ const canOpenDraft = computed(() => catalogListAvailable.value && catalogWriteAv
 const openedDraftId = ref(null)
 const draftDetails = ref(null)
 const draftError = ref('')
+const creating = ref(false)
+const confirmation = ref('')
+const createAction = ref(null)
+
+function startCreate() {
+  if (!canOpenDraft.value || loading.value || failure.value) return
+  closeDraft()
+  confirmation.value = ''
+  creating.value = true
+}
+
+async function finishCreate(title) {
+  creating.value = false
+  if (title !== undefined) {
+    confirmation.value = 'Черновик сохранён: ' + title
+    query.value = ''
+    kind.value = ''
+    status.value = 'draft'
+    await applyFilters()
+  }
+  await nextTick()
+  if (document.activeElement === document.body) createAction.value?.querySelector('button')?.focus()
+}
 
 function closeDraft() {
   detailRequest?.abort()
@@ -68,7 +93,11 @@ async function toggleDraft(item) {
 }
 
 watch(canOpenDraft, (allowed) => {
-  if (!allowed) closeDraft()
+  if (!allowed) {
+    closeDraft()
+    creating.value = false
+    confirmation.value = ''
+  }
 }, { flush: 'sync' })
 
 async function load(nextOffset, { refreshProfile = false, restoreFocus = false } = {}) {
@@ -124,7 +153,7 @@ function applyFilters() {
     ...(kind.value ? { kind: kind.value } : {}),
     ...(query.value.trim() ? { q: query.value.trim() } : {}),
   }
-  load(0, { restoreFocus: true })
+  return load(0, { restoreFocus: true })
 }
 
 onMounted(() => load(0, { refreshProfile: true }))
@@ -138,10 +167,16 @@ onBeforeUnmount(() => {
   <section ref="pageRoot" class="catalog-page dashboard-page">
     <header>
       <h1 ref="pageTitle" tabindex="-1">Товары</h1>
-      <p>Ваш каталог. Изменение товаров из списка недоступно.</p>
+      <p>Ваш каталог. Здесь можно просматривать товары и сохранять локальные черновики.</p>
+      <div v-if="canOpenDraft && !failure" ref="createAction">
+        <BaseButton v-show="!creating" :disabled="loading" @click="startCreate">Создать простой товар</BaseButton>
+      </div>
     </header>
 
-    <DashboardState v-if="failure === 'denied'" title="Нет доступа к списку товаров" />
+    <FormMessage v-if="confirmation" message-type="success" :message="confirmation" />
+    <SimpleDraftForm v-if="creating && canOpenDraft" @cancel="finishCreate()" @created="finishCreate" />
+
+    <DashboardState v-else-if="failure === 'denied'" title="Нет доступа к списку товаров" />
     <DashboardState
       v-else-if="failure === 'profile'"
       kind="error"
