@@ -2027,3 +2027,112 @@ async def test_product_variant_axes_are_explicit_ordered_and_seller_scoped():
             await outer.rollback()
     finally:
         await engine.dispose()
+
+
+async def test_catalog_offer_variant_signature_is_stable_and_never_invents_combinations():
+    engine = _draft_test_engine()
+    try:
+        async with engine.connect() as connection:
+            outer = await connection.begin()
+            async with AsyncSession(bind=connection, join_transaction_mode="create_savepoint") as session:
+                owner = _seller_fixture()
+                session.add(owner)
+                await session.flush()
+                product = CatalogProduct(user_id=owner.id, kind="variable")
+                attrs = [CatalogAttributeDefinition(
+                    user_id=owner.id, slug=slug, type="enum", is_variant_axis=True,
+                ) for slug in ("color-choice", "size-choice")]
+                session.add_all([product, *attrs])
+                await session.flush()
+                color, size = attrs
+                colors = [CatalogAttributeOption(
+                    user_id=owner.id, attribute_id=color.id, code=label, label=label,
+                ) for label in ("red", "blue")]
+                sizes = [CatalogAttributeOption(
+                    user_id=owner.id, attribute_id=size.id, code=label, label=label,
+                ) for label in ("S", "M", "L")]
+                axes = [CatalogProductVariantAxis(
+                    user_id=owner.id, product_id=product.id, attribute_id=attr.id, position=i,
+                ) for i, attr in enumerate(attrs)]
+                session.add_all([*colors, *sizes, *axes])
+                pairs = [(i, j) for i in range(2) for j in range(3) if (i, j) != (1, 2)]
+                offers = [CatalogOffer(user_id=owner.id, product_id=product.id, sku=f"SIG-{i}-{j}") for i, j in pairs]
+                session.add_all(offers)
+                await session.flush()
+                for offer, (i, j) in zip(offers, pairs, strict=True):
+                    session.add_all([CatalogOfferAttributeValue(
+                        user_id=owner.id, offer_id=offer.id, attribute_id=attr.id,
+                        value_type="enum", option_id=option.id,
+                    ) for attr, option in ((color, colors[i]), (size, sizes[j]))])
+                await session.flush()
+
+                actual_axes = list(await session.scalars(select(CatalogProductVariantAxis).where(
+                    CatalogProductVariantAxis.product_id == product.id,
+                )))
+                signatures = set()
+                sign = drafts.catalog_offer_variant_signature
+                for offer in offers:
+                    rows = list(await session.scalars(select(CatalogOfferAttributeValue).where(
+                        CatalogOfferAttributeValue.offer_id == offer.id,
+                    )))
+                    signature = sign(offer, actual_axes, rows)
+                    assert len(signature) == 64
+                    assert sign(offer, reversed(actual_axes), reversed(rows)) == signature
+                    signatures.add(signature)
+                assert len(signatures) == 5
+                assert (await session.scalar(select(func.count()).select_from(CatalogOffer).where(
+                    CatalogOffer.product_id == product.id,
+                ))) == 5
+
+                offer = offers[0]
+                axis = axes[0]
+                def row(kind, **values):
+                    params = dict(user_id=owner.id, offer_id=offer.id, attribute_id=axis.attribute_id,
+                                  value_type=kind, position=0, multiple=False)
+                    return CatalogOfferAttributeValue(**(params | values))
+
+                def value_signature(kind, **values):
+                    return sign(offer, [axis], [row(kind, **values)])
+
+                assert value_signature("number", value_number=Decimal("12.000")) == value_signature(
+                    "number", value_number=Decimal("12"),
+                )
+                assert value_signature("number", value_number=Decimal("-0.000")) == value_signature(
+                    "number", value_number=Decimal("0"),
+                )
+                assert value_signature("color", value_text="#aAbB00") == value_signature(
+                    "color", value_text="#AABB00",
+                )
+                assert value_signature("color", option_id=colors[0].id) != value_signature(
+                    "color", value_text="#AABB00",
+                )
+                assert len({
+                    value_signature("boolean", value_boolean=False),
+                    value_signature("string", value_text="false"),
+                    value_signature("number", value_number=Decimal("0")),
+                    value_signature("date", value_date=date(2026, 12, 18)),
+                    value_signature("string", value_text="2026-12-18"),
+                }) == 5
+                assert value_signature("string", value_text="Текст") != value_signature(
+                    "string", value_text="текст",
+                )
+                good = row("enum", option_id=colors[0].id)
+                irrelevant = row("string", value_text="Описание", attribute_id=uuid4(), multiple=True)
+                assert sign(offer, [axis], [good, irrelevant]) == sign(offer, [axis], [good])
+                for picked_axes, picked_rows, code in (
+                    ([], [good], "INVALID_VARIANT_AXES"),
+                    ([axis, axis], [good], "INVALID_VARIANT_AXES"),
+                    ([axis], [], "MISSING_AXIS_VALUE"),
+                    ([axis], [good, good], "INVALID_AXIS_VALUE"),
+                    ([axis], [row("enum", option_id=colors[0].id, multiple=True)], "INVALID_AXIS_VALUE"),
+                    ([axis], [row("enum", option_id=colors[0].id, user_id=uuid4())], "INVALID_AXIS_VALUE"),
+                    ([axis], [row("enum", option_id=colors[0].id, offer_id=uuid4())], "INVALID_AXIS_VALUE"),
+                    ([axis], [row("enum", option_id=colors[0].id, value_text="extra")], "INVALID_AXIS_VALUE"),
+                    ([axis], [row("number", value_number=Decimal("NaN"))], "INVALID_AXIS_VALUE"),
+                ):
+                    with pytest.raises(drafts.CatalogDraftError) as result:
+                        sign(offer, picked_axes, picked_rows)
+                    assert result.value.code == code
+            await outer.rollback()
+    finally:
+        await engine.dispose()

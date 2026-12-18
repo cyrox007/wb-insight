@@ -1,6 +1,11 @@
 """Внутренние команды сохранения. Владелец берётся из доверенной сессии, не из тела запроса."""
 
-from datetime import datetime, timezone
+from collections.abc import Iterable
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from hashlib import sha256
+import json
+import re
 from uuid import UUID
 
 from sqlalchemy import cast, func, or_, select, true
@@ -9,7 +14,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from models.catalog import CatalogOffer, CatalogOfferRevision, CatalogProduct, CatalogProductRevision
+from models.catalog import (
+    CatalogOffer, CatalogOfferAttributeValue, CatalogOfferRevision, CatalogProduct,
+    CatalogProductRevision, CatalogProductVariantAxis,
+)
 from models.users_model import User
 
 
@@ -22,6 +30,67 @@ class CatalogDraftError(ValueError):
         super().__init__(message)
         self.code = code
         self.current_version = current_version
+
+
+def _variant_axis_value(row: CatalogOfferAttributeValue) -> tuple[str, str | bool]:
+    option, text_value = row.option_id, row.value_text
+    number, boolean, day = row.value_number, row.value_boolean, row.value_date
+    values = (option, text_value, number, boolean, day)
+    if row.multiple is not False or row.position != 0 or sum(value is not None for value in values) != 1:
+        raise CatalogDraftError("INVALID_AXIS_VALUE", "Ось требует одного типизированного значения")
+
+    kind = row.value_type
+    if kind in ("enum", "color") and isinstance(option, UUID):
+        return "option", option.hex
+    if kind == "color" and isinstance(text_value, str) and re.fullmatch(r"#[0-9A-Fa-f]{6}", text_value):
+        return "color", text_value.lower()
+    if kind == "string" and isinstance(text_value, str) and text_value.strip(" "):
+        if "\0" not in text_value and not any(0xD800 <= ord(c) <= 0xDFFF for c in text_value):
+            return "string", text_value
+    if (kind == "number" and isinstance(number, Decimal) and number.is_finite()
+            and number.copy_abs() < Decimal("1e24") and number.as_tuple().exponent >= -8):
+        if not number:
+            return "number", "0"
+        literal = format(number, "f")
+        return "number", literal.rstrip("0").rstrip(".") if "." in literal else literal
+    if kind == "boolean" and type(boolean) is bool:
+        return "boolean", boolean
+    if kind == "date" and type(day) is date:
+        return "date", day.isoformat()
+    raise CatalogDraftError("INVALID_AXIS_VALUE", "Значение не соответствует типу оси")
+
+
+def catalog_offer_variant_signature(
+    offer: CatalogOffer,
+    axes: Iterable[CatalogProductVariantAxis],
+    values: Iterable[CatalogOfferAttributeValue],
+) -> str:
+    """Подпись явной комбинации из проверенных ORM-строк; ничего не сохраняет."""
+    required: set[UUID] = set()
+    for axis in axes:
+        if (axis.user_id != offer.user_id or axis.product_id != offer.product_id
+                or axis.axis_enabled is not True or not isinstance(axis.attribute_id, UUID)
+                or axis.attribute_id in required):
+            raise CatalogDraftError("INVALID_VARIANT_AXES", "Некорректный набор осей карточки")
+        required.add(axis.attribute_id)
+    if not required:
+        raise CatalogDraftError("INVALID_VARIANT_AXES", "Выберите оси карточки")
+
+    selected: dict[UUID, tuple[str, str | bool]] = {}
+    for row in values:
+        if row.user_id != offer.user_id or row.offer_id != offer.id:
+            raise CatalogDraftError("INVALID_AXIS_VALUE", "Значение должно принадлежать этому предложению")
+        if row.attribute_id not in required:
+            continue
+        if row.attribute_id in selected:
+            raise CatalogDraftError("INVALID_AXIS_VALUE", "В комбинации нельзя повторять одну ось")
+        selected[row.attribute_id] = _variant_axis_value(row)
+    if required != selected.keys():
+        raise CatalogDraftError("MISSING_AXIS_VALUE", "Заполните каждую выбранную ось")
+
+    canonical = [[axis_id.hex, *selected[axis_id]] for axis_id in sorted(required)]
+    payload = json.dumps(["wb.variant.v1", canonical], ensure_ascii=False, separators=(",", ":"))
+    return sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _normalize(fields: dict, *, allow_kind: bool) -> dict:
