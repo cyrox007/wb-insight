@@ -400,9 +400,54 @@ def _activation_issues(kind: str, title: str, counts: dict[str, int]) -> list[di
     if counts["active"]:
         issues.append({"code": "ACTIVE_OFFER_PRESENT", "message": "У черновика есть активные предложения"})
     if kind in ("variable", "variable_bundle"):
-        issues.append({"code": "VARIANT_COMBINATIONS_UNVERIFIED", "message": "Комбинации характеристик ещё не проверяются"})
+        issues.append({"code": "VARIANT_COMBINATIONS_UNVERIFIED", "message": "Локальная активация вариантов пока недоступна"})
     if kind in ("fixed_bundle", "variable_bundle"):
         issues.append({"code": "BUNDLE_RECIPE_UNVERIFIED", "message": "Состав комплекта ещё не проверяется"})
+    return issues
+
+
+async def _preview_variant_issues(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID,
+) -> list[dict[str, str]]:
+    """Диагностика только явно выбранных осей и открытых предложений-черновиков."""
+    axis, value = CatalogProductVariantAxis, CatalogOfferAttributeValue
+    statement = (
+        select(CatalogOffer, axis, value).select_from(CatalogOffer)
+        .outerjoin(axis, (axis.user_id == CatalogOffer.user_id) & (axis.product_id == CatalogOffer.product_id))
+        .outerjoin(value, (value.user_id == CatalogOffer.user_id) & (value.offer_id == CatalogOffer.id)
+                   & (value.attribute_id == axis.attribute_id))
+        .where(CatalogOffer.user_id == owner_id, CatalogOffer.product_id == product_id,
+               CatalogOffer.status == "draft", CatalogOffer.deleted_at.is_(None))
+        .order_by(CatalogOffer.sku_normalized, CatalogOffer.id, axis.position, value.position)
+    )
+    offers: dict[UUID, CatalogOffer] = {}
+    axes: dict[UUID, CatalogProductVariantAxis] = {}
+    values: dict[UUID, list[CatalogOfferAttributeValue]] = {}
+    for offer, selected_axis, selected_value in await session.execute(statement):
+        offers[offer.id] = offer
+        if selected_axis is not None:
+            axes[selected_axis.attribute_id] = selected_axis
+        if selected_value is not None:
+            values.setdefault(offer.id, []).append(selected_value)
+    if not offers:
+        return []
+    if not axes:
+        return [{"code": "INVALID_VARIANT_AXES", "message": "Выберите оси карточки"}]
+
+    issues = []
+    first_by_signature: dict[str, CatalogOffer] = {}
+    for offer in offers.values():
+        try:
+            signature = catalog_offer_variant_signature(offer, axes.values(), values.get(offer.id, ()))
+        except CatalogDraftError as exc:
+            issues.append({"code": exc.code, "message": f"SKU {offer.sku}: {exc}"})
+            continue
+        first = first_by_signature.setdefault(signature, offer)
+        if first is not offer:
+            issues.append({
+                "code": "DUPLICATE_VARIANT_COMBINATION",
+                "message": f"SKU {offer.sku}: комбинация совпадает с SKU {first.sku}",
+            })
     return issues
 
 
@@ -425,6 +470,8 @@ async def preview_catalog_draft_activation(
         raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
     counts = {state: getattr(row, state) for state in ("draft", "active", "archived", "deleted")}
     issues = _activation_issues(row.kind, row.title, counts)
+    if row.kind in ("variable", "variable_bundle") and counts["draft"]:
+        issues.extend(await _preview_variant_issues(session, owner_id=owner_id, product_id=product_id))
     offers_snapshot = sorted(
         (
             {"id": UUID(str(item["id"])), "version": item["version"]}

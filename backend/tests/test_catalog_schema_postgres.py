@@ -2,7 +2,7 @@
 
 import asyncio
 import os
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -782,8 +782,8 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                     ))
             assert [issue["code"] for issue in (await activation_preview()).json()["issues"]] == ["TITLE_REQUIRED"]
             for item, expected in zip(created[1:], (
-                ["VARIANT_COMBINATIONS_UNVERIFIED"], ["BUNDLE_RECIPE_UNVERIFIED"],
-                ["VARIANT_COMBINATIONS_UNVERIFIED", "BUNDLE_RECIPE_UNVERIFIED"],
+                ["VARIANT_COMBINATIONS_UNVERIFIED", "INVALID_VARIANT_AXES"], ["BUNDLE_RECIPE_UNVERIFIED"],
+                ["VARIANT_COMBINATIONS_UNVERIFIED", "BUNDLE_RECIPE_UNVERIFIED", "INVALID_VARIANT_AXES"],
             )):
                 result = (await activation_preview(item["id"])).json()
                 assert result["offers_by_status"]["draft"] == 1
@@ -2239,5 +2239,92 @@ async def test_parallel_active_offers_only_one_can_claim_signature():
             assert await session.scalar(select(func.count()).select_from(CatalogOffer).where(
                 CatalogOffer.product_id == product_id, CatalogOffer.status == "active",
             )) == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("kind", ["variable", "variable_bundle"])
+async def test_catalog_activation_preview_reports_explicit_variant_combination_issues(kind):
+    from schemas.catalog import CatalogActivationPreview
+
+    engine = _draft_test_engine()
+    try:
+        async with engine.connect() as connection:
+            outer = await connection.begin()
+            async with AsyncSession(bind=connection, join_transaction_mode="create_savepoint") as session:
+                owner = _seller_fixture()
+                session.add(owner)
+                await session.flush()
+                card = CatalogProduct(user_id=owner.id, kind=kind, title="Варианты")
+                other_card = CatalogProduct(user_id=owner.id, kind=kind, title="Другая карточка")
+                color, size, unused = [
+                    CatalogAttributeDefinition(user_id=owner.id, slug=slug, type="enum", is_variant_axis=True)
+                    for slug in ("preview-color", "preview-size", "preview-unused")
+                ]
+                session.add_all([card, other_card, color, size, unused])
+                await session.flush()
+                red, blue, small = [
+                    CatalogAttributeOption(user_id=owner.id, attribute_id=attr.id, code=code, label=code)
+                    for attr, code in ((color, "red"), (color, "blue"), (size, "small"))
+                ]
+                session.add_all([red, blue, small] + [
+                    CatalogProductVariantAxis(
+                        user_id=owner.id, product_id=card.id, attribute_id=attr.id, position=i,
+                    ) for i, attr in enumerate((color, size))
+                ])
+                offers = {
+                    sku: CatalogOffer(
+                        user_id=owner.id, product_id=other_card.id if sku == "OTHER" else card.id, sku=sku,
+                        status="archived" if sku == "ARCHIVED" else "draft",
+                        deleted_at=datetime.now(timezone.utc) if sku == "DELETED" else None,
+                    )
+                    for sku in ("FIRST", "DUPLICATE", "MISSING", "DISTINCT", "ARCHIVED", "DELETED", "OTHER")
+                }
+                session.add_all(offers.values())
+                await session.flush()
+                for sku, offer in offers.items():
+                    opts = [(color, blue if sku == "DISTINCT" else red)]
+                    if sku != "MISSING":
+                        opts.append((size, small))
+                    session.add_all([
+                        CatalogOfferAttributeValue(
+                            user_id=owner.id, offer_id=offer.id, attribute_id=attr.id, value_type="enum",
+                            option_id=option.id,
+                        ) for attr, option in opts
+                    ])
+                await session.flush()
+
+                async def preview():
+                    return CatalogActivationPreview.model_validate(await drafts.preview_catalog_draft_activation(
+                        session, owner_id=owner.id, product_id=card.id,
+                    ))
+
+                result = await preview()
+                assert result == await preview()
+                assert result.offers_by_status.model_dump() == dict(draft=4, active=0, archived=1, deleted=1)
+                issues = [i for i in result.issues if not i.code.endswith("_UNVERIFIED")]
+                assert [i.code for i in issues] == ["DUPLICATE_VARIANT_COMBINATION", "MISSING_AXIS_VALUE"]
+                assert all(sku in issues[0].message for sku in ("FIRST", "DUPLICATE"))
+                assert "MISSING" in issues[1].message
+                assert result.ready_for_local_activation is False
+                assert result.marketplace_operation_performed is False
+
+                missing = offers["MISSING"]
+                session.add(CatalogOfferAttributeValue(
+                    user_id=owner.id, offer_id=missing.id, attribute_id=size.id, value_type="enum",
+                    option_id=small.id,
+                ))
+                offers["DUPLICATE"].status = "archived"
+                offers["FIRST"].deleted_at = datetime.now(timezone.utc)
+                await session.flush()
+                corrected = await preview()
+                assert [i.code for i in corrected.issues] == (
+                    ["VARIANT_COMBINATIONS_UNVERIFIED", "BUNDLE_RECIPE_UNVERIFIED"]
+                    if kind == "variable_bundle" else ["VARIANT_COMBINATIONS_UNVERIFIED"]
+                )
+                assert corrected.ready_for_local_activation is False
+                assert all(offer.variant_signature is None and offer.version == 1 for offer in offers.values())
+                assert card.version == 1 and card.status == "draft"
+            await outer.rollback()
     finally:
         await engine.dispose()
