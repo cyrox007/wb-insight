@@ -371,9 +371,11 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
     sessions = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
     monkeypatch.setattr(Database, "_async_session_maker", sessions)
     monkeypatch.setattr(config, "CATALOG_DRAFT_WRITE_ENABLED", False)
+    monkeypatch.setattr(config, "CATALOG_READ_ENABLED", False)
     now = datetime.now(timezone.utc)
-    ids = {key: uuid4() for key in ("owner", "other", "none", "expired", "demo", "future")}
-    tariff_id, no_grant_id = uuid4(), uuid4()
+    ids = {key: uuid4() for key in ("owner", "other", "none", "expired", "demo", "future", "reader")}
+    tariff_id, no_grant_id, read_grant_id = uuid4(), uuid4(), uuid4()
+    reader_product_id = uuid4()
     endpoint = "/catalog/products"
 
     def headers(role, version=1):
@@ -388,16 +390,19 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                     full_name="Тестовый продавец", entity_type="individual", hashed_password="fixture",
                     account_kind="showcase_demo" if key == "demo" else "seller",
                 ))
-            for plan_id in (tariff_id, no_grant_id):
+            for plan_id in (tariff_id, no_grant_id, read_grant_id):
                 db.add(TariffPlan(
                     id=plan_id, code=f"test-{plan_id}", name="Тестовый тариф",
                     description="Синтетический тариф", is_public=False,
                 ))
             await db.flush()
             db.add(TariffLimit(tariff_id=tariff_id, limit_type="catalog_write", limit_value=1))
-            for key in ("owner", "other", "none", "expired", "future"):
+            db.add(TariffLimit(tariff_id=read_grant_id, limit_type="catalog_read", limit_value=1))
+            db.add(CatalogProduct(id=reader_product_id, user_id=ids["reader"], kind="simple", title="Товар для просмотра"))
+            plans = {"none": no_grant_id, "reader": read_grant_id}
+            for key in ("owner", "other", "none", "expired", "future", "reader"):
                 db.add(Subscription(
-                    user_id=ids[key], tariff_id=no_grant_id if key == "none" else tariff_id,
+                    user_id=ids[key], tariff_id=plans.get(key, tariff_id),
                     status=SubscriptionStatus.ACTIVE,
                     current_period_start=now + timedelta(days=1 if key == "future" else -2),
                     current_period_end=now + timedelta(days=-1 if key == "expired" else 2),
@@ -465,6 +470,29 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             for query in ({"limit": 101}, {"offset": -1}, {"offset": 10_001}, {"kind": "invalid"},
                           {"q": "x" * 129}, {"user_id": str(ids["owner"])}, {"status": "invalid"}, {"status": "deleted"}):
                 assert (await client.get(endpoint, headers=headers("owner"), params=query)).status_code == 422
+
+            assert (await client.get(endpoint, headers=headers("reader"))).status_code == 403
+            monkeypatch.setattr(config, "CATALOG_READ_ENABLED", True)
+            result = await client.get(endpoint, headers=headers("reader"), params={"kind": "simple", "q": "просмотра"})
+            assert result.status_code == 200
+            assert result.headers["cache-control"] == "private, no-store"
+            assert [row["id"] for row in result.json()["items"]] == [str(reader_product_id)]
+            assert (await create(role="reader")).status_code == 403
+            assert (await client.get(f"{endpoint}/{reader_product_id}", headers=headers("reader"))).status_code == 403
+            assert (await client.get(endpoint, headers=headers("owner"))).status_code == 200
+
+            monkeypatch.setattr(config, "CATALOG_DRAFT_WRITE_ENABLED", False)
+            assert (await client.get(endpoint, headers=headers("reader"))).json() == result.json()
+            assert (await client.get(endpoint, headers=headers("owner"))).status_code == 403
+            assert (await client.get(endpoint)).status_code == 401
+            assert (await client.get(endpoint, headers={"Authorization": f"Bearer {demo_token}"})).status_code in {401, 403}
+            assert (await create(role="reader")).status_code == 404
+            async with sessions() as db, db.begin():
+                grant = await db.get(TariffLimit, (read_grant_id, "catalog_read"))
+                grant.limit_value = 0
+            assert (await client.get(endpoint, headers=headers("reader"))).status_code == 403
+            monkeypatch.setattr(config, "CATALOG_READ_ENABLED", False)
+            monkeypatch.setattr(config, "CATALOG_DRAFT_WRITE_ENABLED", True)
 
             pid = created[0]["id"]
             update_url = f"{endpoint}/{pid}"
@@ -1395,6 +1423,9 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
 
         async with sessions() as db:
             rows = (await db.scalars(select(CatalogProduct).where(CatalogProduct.user_id.in_(ids.values())))).all()
+            reader_rows = [row for row in rows if row.user_id == ids["reader"]]
+            assert [(row.id, row.status, row.version) for row in reader_rows] == [(reader_product_id, "draft", 1)]
+            rows = [row for row in rows if row.user_id != ids["reader"]]
             assert len(rows) == 4 and sum(row.status == "draft" for row in rows) == 3
             selected = next(row for row in rows if str(row.id) == pid)
             assert selected.status == "active" and selected.version == 5 and selected.title == "Новый товар" and selected.brand is None
