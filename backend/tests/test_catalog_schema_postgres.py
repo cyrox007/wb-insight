@@ -412,15 +412,17 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             def create(data=None, role="owner"):
                 return client.post(endpoint, json={"kind": "simple"} if data is None else data, headers=headers(role))
 
-            async def profile_can_list(role):
+            async def assert_catalog_capabilities(role, *, can_list=False, can_write=False):
                 profile = await client.get("/dashboard/profile/", headers=headers(role))
                 assert profile.status_code == 200, profile.text
                 assert profile.headers["cache-control"] == "private, no-store"
-                return profile.json()["capabilities"]["catalog_list"]
+                assert profile.json()["capabilities"] == {
+                    "catalog_list": can_list, "catalog_write": can_write,
+                }
 
             assert (await client.get("/dashboard/profile/")).status_code == 401
-            assert await profile_can_list("owner") is False
-            assert await profile_can_list("reader") is False
+            await assert_catalog_capabilities("owner")
+            await assert_catalog_capabilities("reader")
 
             off_offer = f"{endpoint}/{uuid4()}/offers"
             assert (await client.post(off_offer, json={"sku": "NOT-ENABLED"}, headers=headers("owner"))).status_code == 404
@@ -450,9 +452,9 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert denied_demo.status_code in {401, 403}
             for role in ("none", "expired", "future"):
                 assert (await create(role=role)).status_code == 403
-                assert await profile_can_list(role) is False
-            assert await profile_can_list("owner") is True
-            assert await profile_can_list("reader") is False
+                await assert_catalog_capabilities(role)
+            await assert_catalog_capabilities("owner", can_list=True, can_write=True)
+            await assert_catalog_capabilities("reader")
             for forbidden in ("user_id", "status", "version", "marketplace_account_id"):
                 assert (await create({"kind": "simple", forbidden: str(ids["other"])})).status_code == 422
             assert (await create({"kind": "invalid"})).status_code == 422
@@ -489,7 +491,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             result = await client.get(endpoint, headers=headers("reader"), params={"kind": "simple", "q": "просмотра"})
             assert result.status_code == 200
             assert result.headers["cache-control"] == "private, no-store"
-            assert await profile_can_list("reader") is True
+            await assert_catalog_capabilities("reader", can_list=True)
             assert [row["id"] for row in result.json()["items"]] == [str(reader_product_id)]
             assert (await create(role="reader")).status_code == 403
             assert (await client.get(f"{endpoint}/{reader_product_id}", headers=headers("reader"))).status_code == 403
@@ -498,15 +500,15 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             monkeypatch.setattr(config, "CATALOG_DRAFT_WRITE_ENABLED", False)
             assert (await client.get(endpoint, headers=headers("reader"))).json() == result.json()
             assert (await client.get(endpoint, headers=headers("owner"))).status_code == 403
-            assert await profile_can_list("owner") is False
-            assert await profile_can_list("reader") is True
+            await assert_catalog_capabilities("owner")
+            await assert_catalog_capabilities("reader", can_list=True)
             assert (await client.get(endpoint)).status_code == 401
             assert (await client.get(endpoint, headers={"Authorization": f"Bearer {demo_token}"})).status_code in {401, 403}
             assert (await create(role="reader")).status_code == 404
             async with sessions() as db, db.begin():
                 grant = await db.get(TariffLimit, (read_grant_id, "catalog_read"))
                 grant.limit_value = 0
-            assert await profile_can_list("reader") is False
+            await assert_catalog_capabilities("reader")
             assert (await client.get(endpoint, headers=headers("reader"))).status_code == 403
             monkeypatch.setattr(config, "CATALOG_READ_ENABLED", False)
             monkeypatch.setattr(config, "CATALOG_DRAFT_WRITE_ENABLED", True)
