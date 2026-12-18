@@ -13,6 +13,10 @@ try {
     try {
       const seen = []
       const unexpected = []
+      const detailCalls = []
+      const canOpenDraft = [360, 390, 768].includes(width)
+      let releaseDetail
+      const pendingDetail = new Promise(resolve => { releaseDetail = resolve })
       await context.route('**/*', async route => {
         const request = route.request()
         const url = new URL(request.url())
@@ -26,7 +30,7 @@ try {
           } })
         }
         if (endpoint === 'GET /api/dashboard/profile/') {
-          return route.fulfill({ json: { tokens: [], capabilities: { catalog_list: true } } })
+          return route.fulfill({ json: { tokens: [], capabilities: { catalog_list: true, catalog_write: canOpenDraft } } })
         }
         if (endpoint.startsWith('GET /api/dashboard/')) return route.fulfill({ json: { stats: {} } })
         if (endpoint === 'GET /api/catalog/products') {
@@ -38,6 +42,15 @@ try {
           return route.fulfill({ json: {
             items: filtered ? [] : [{ id: second ? 'second' : 'first', title: name, kind: 'simple', status: 'draft' }],
             offset: Number(params.offset), limit: 30, has_more: !second && !filtered,
+          } })
+        }
+        if (endpoint.startsWith('GET /api/catalog/products/')) {
+          const id = url.pathname.split('/').at(-1)
+          detailCalls.push(id)
+          if (width === 390) return route.fulfill({ status: 403 })
+          if (width === 768 && id === 'first') await pendingDetail
+          return route.fulfill({ json: {
+            id, status: 'draft', description: 'Описание ' + id, brand: 'Бренд стенда', manufacturer: null,
           } })
         }
         unexpected.push(endpoint)
@@ -57,11 +70,49 @@ try {
         return Math.max(0, root.scrollWidth - root.clientWidth)
       }), 0)
       assert.equal(await list.evaluate(element => element.scrollWidth - element.clientWidth), 0)
+      const detailsButton = page.getByRole('button', { name: 'Сведения о черновике: ' + 'А'.repeat(255) })
+      assert.deepEqual(detailCalls, [])
+      if (canOpenDraft) {
+        await detailsButton.press('Enter')
+        await expect(detailsButton).toHaveAttribute('aria-expanded', 'true')
+        await expect(detailsButton).toBeFocused()
+        assert.ok(await detailsButton.evaluate(element => element.matches(':focus-visible')))
+        if (width === 360) {
+          await expect(page.getByText('Описание first', { exact: true })).toBeVisible()
+          await expect(page.getByText('Бренд стенда', { exact: true })).toBeVisible()
+          assert.equal(await list.evaluate(element => element.scrollWidth - element.clientWidth), 0)
+        } else if (width === 768) {
+          await expect(page.getByText('Загрузка сведений…', { exact: true })).toBeVisible()
+          await expect.poll(() => detailCalls.length).toBe(1)
+        } else {
+          await expect(page.getByText('Черновик недоступен. Обновите список.', { exact: true })).toBeVisible()
+          await expect(page.getByText('Описание first', { exact: true })).toHaveCount(0)
+        }
+        assert.deepEqual(detailCalls, ['first'])
+        await detailsButton.press('Enter')
+        await expect(detailsButton).toHaveAttribute('aria-expanded', 'false')
+        await expect(detailsButton).toBeFocused()
+        await expect(page.getByText('Описание first', { exact: true })).toHaveCount(0)
+      } else {
+        await expect(detailsButton).toHaveCount(0)
+      }
       const results = page.getByRole('region', { name: 'Результаты каталога' })
       const nav = page.getByRole('navigation', { name: 'Страницы товаров' })
       await nav.getByRole('button', { name: 'Далее' }).press('Enter')
       await expect(list).toContainText('Товар со второй страницы')
       await expect(results).toBeFocused()
+      if (width === 768) {
+        const nextDraft = page.getByRole('button', { name: 'Сведения о черновике: Товар со второй страницы' })
+        await nextDraft.press('Enter')
+        await expect(page.getByText('Описание second', { exact: true })).toBeVisible()
+        releaseDetail()
+        await expect(page.getByText('Описание first', { exact: true })).toHaveCount(0)
+        await expect(page.getByText('Описание second', { exact: true })).toBeVisible()
+        await nextDraft.press('Enter')
+        await expect(results).not.toBeFocused()
+        // Имитируем возвращение к результатам перед продолжением основного сценария.
+        await results.focus()
+      }
       assert.ok(await results.evaluate(element => element.matches(':focus-visible')))
       await expect(nav.getByRole('button', { name: 'Далее' })).toBeDisabled()
       await nav.getByRole('button', { name: 'Назад' }).press('Enter')
@@ -80,6 +131,7 @@ try {
         { offset: '0', limit: '30', status: 'draft' },
         { offset: '0', limit: '30', status: 'archived', kind: 'fixed_bundle', q: 'SKU-123' },
       ])
+      assert.deepEqual(detailCalls, width === 768 ? ['first', 'second'] : canOpenDraft ? ['first'] : [])
       assert.deepEqual(unexpected, [])
     } finally {
       await context.close()
