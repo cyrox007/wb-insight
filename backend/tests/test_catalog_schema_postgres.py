@@ -2,6 +2,8 @@
 
 import asyncio
 import os
+from datetime import date
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 import pytest
@@ -12,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from models.catalog import (
     CatalogAttributeDefinition, CatalogAttributeOption, CatalogOffer, CatalogOfferRevision,
-    CatalogProduct, CatalogProductRevision,
+    CatalogProduct, CatalogProductAttributeValue, CatalogProductRevision,
 )
 from models.users_model import User
 from services import catalog_draft_service as drafts
@@ -1854,6 +1856,83 @@ async def test_catalog_attribute_dictionary_scopes_values_to_sellers_and_definit
                     "ck_catalog_attribute_options_color_hex",
                 )
                 assert set(await session.scalars(select(CatalogAttributeOption.id))) == {item.id for item in entries}
+            await outer.rollback()
+    finally:
+        await engine.dispose()
+
+
+async def test_catalog_product_values_enforce_type_position_and_owner():
+    engine = _draft_test_engine()
+    try:
+        async with engine.connect() as connection:
+            outer = await connection.begin()
+            async with AsyncSession(bind=connection, join_transaction_mode="create_savepoint") as session:
+                owner, other = _seller_fixture(), _seller_fixture()
+                session.add_all([owner, other])
+                await session.flush()
+                card = CatalogProduct(user_id=owner.id, kind="simple")
+                foreign_card = CatalogProduct(user_id=other.id, kind="simple")
+                definitions = {kind: CatalogAttributeDefinition(
+                    user_id=owner.id, slug=kind, type=kind, multiple=kind in ("string", "color"),
+                ) for kind in ("string", "enum", "number", "boolean", "color", "date")}
+                foreign_attr = CatalogAttributeDefinition(user_id=other.id, slug="size", type="enum")
+                session.add_all([card, foreign_card, foreign_attr, *definitions.values()])
+                await session.flush()
+                size = CatalogAttributeOption(
+                    user_id=owner.id, attribute_id=definitions["enum"].id, code="s", label="S",
+                )
+                color = CatalogAttributeOption(
+                    user_id=owner.id, attribute_id=definitions["color"].id, code="red", label="Красный",
+                )
+                session.add_all([size, color])
+                await session.flush()
+                def value(kind, **overrides):
+                    d = definitions[kind]
+                    return CatalogProductAttributeValue(**({
+                        "user_id": owner.id, "product_id": card.id, "attribute_id": d.id,
+                        "value_type": kind, "multiple": d.multiple,
+                    } | overrides))
+
+                stored = [
+                    value("string", value_text="Хлопок"),
+                    value("string", position=1, value_text="Лён"),
+                    value("enum", option_id=size.id),
+                    value("number", value_number=Decimal("3.125")),
+                    value("boolean", value_boolean=False),
+                    value("color", value_text="#FF4400"),
+                    value("color", position=1, option_id=color.id),
+                    value("date", value_date=date(2026, 12, 18)),
+                ]
+                session.add_all(stored)
+                await session.flush()
+
+                async def must_reject(record, constraint):
+                    with pytest.raises(IntegrityError, match=constraint):
+                        async with session.begin_nested():
+                            session.add(record)
+                            await session.flush()
+
+                for record, constraint in [
+                    (value("string", position=2, value_text="Хлопок"), "uq_catalog_pav_value"),
+                    (value("enum", position=1, option_id=size.id), "ck_catalog_pav_position"),
+                    (value("date", position=2, multiple=True, value_date=date(2026, 1, 1)), "fk_catalog_pav_definition"),
+                    (value("color", position=2, value_type="string", value_text="цвет"), "fk_catalog_pav_definition"),
+                    (value("string", position=2, value_number=Decimal("1")), "ck_catalog_pav_typed_value"),
+                    (value("color", position=2, value_number=Decimal("1")), "ck_catalog_pav_typed_value"),
+                    (value("color", position=2, value_text="#GG4400"), "ck_catalog_pav_typed_value"),
+                    (value("color", position=2, option_id=size.id), "fk_catalog_pav_option"),
+                    (value("color", position=2, option_id=color.id, value_text="#FF0000"), "ck_catalog_pav_typed_value"),
+                    (value("string", position=2, product_id=foreign_card.id, value_text="чужой"), "fk_catalog_pav_owner_product"),
+                    (value("enum", attribute_id=foreign_attr.id, option_id=size.id), "fk_catalog_pav_definition"),
+                ]:
+                    await must_reject(record, constraint)
+
+                n = await session.scalar(select(func.count()).select_from(CatalogProductAttributeValue).where(
+                    CatalogProductAttributeValue.product_id == card.id,
+                ))
+                assert n == len(stored)
+                assert stored[3].value_number == Decimal("3.125")
+                assert stored[4].value_boolean is False
             await outer.rollback()
     finally:
         await engine.dispose()

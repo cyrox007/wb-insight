@@ -1,10 +1,11 @@
 """Локальный каталог продавца; не связан с токенами и фактами WB."""
 
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
-    Boolean, CheckConstraint, Computed, DateTime, ForeignKeyConstraint, Index, Integer, String,
+    Boolean, CheckConstraint, Computed, Date, DateTime, ForeignKeyConstraint, Index, Integer, Numeric, String,
     Text, UniqueConstraint, Uuid, false, func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -131,6 +132,7 @@ class CatalogAttributeDefinition(Database.Base):
     __table_args__ = (
         UniqueConstraint("user_id", "id", name="uq_catalog_attribute_definitions_owner_id"),
         UniqueConstraint("user_id", "slug", name="uq_catalog_attribute_definitions_owner_slug"),
+        UniqueConstraint("user_id", "id", "type", "multiple", name="uq_catalog_attr_value_contract"),
         ForeignKeyConstraint(
             ("user_id", "account_kind"), ("users.id", "users.account_kind"),
             name="fk_catalog_attribute_definitions_seller",
@@ -183,3 +185,57 @@ class CatalogAttributeOption(Database.Base):
     code: Mapped[str] = mapped_column(String(128))
     label: Mapped[str] = mapped_column(String(255))
     color_hex: Mapped[str | None] = mapped_column(String(7))
+
+
+class CatalogProductAttributeValue(Database.Base):
+    """Типизированное значение карточки, не значение отдельного ТП."""
+
+    __tablename__ = "catalog_product_attribute_values"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ("user_id", "product_id"), ("catalog_products.user_id", "catalog_products.id"),
+            name="fk_catalog_pav_owner_product",
+        ),
+        ForeignKeyConstraint(
+            ("user_id", "attribute_id", "value_type", "multiple"),
+            ("catalog_attribute_definitions.user_id", "catalog_attribute_definitions.id",
+             "catalog_attribute_definitions.type", "catalog_attribute_definitions.multiple"),
+            name="fk_catalog_pav_definition",
+        ),
+        ForeignKeyConstraint(
+            ("user_id", "attribute_id", "option_id"),
+            ("catalog_attribute_options.user_id", "catalog_attribute_options.attribute_id",
+             "catalog_attribute_options.id"),
+            name="fk_catalog_pav_option",
+        ),
+        UniqueConstraint(
+            "user_id", "product_id", "attribute_id", "option_id", "value_text", "value_number",
+            "value_boolean", "value_date", name="uq_catalog_pav_value", postgresql_nulls_not_distinct=True,
+        ),
+        CheckConstraint("position >= 0 AND (multiple OR position = 0)", name="ck_catalog_pav_position"),
+        CheckConstraint(
+            "num_nonnulls(option_id, value_text, value_number, value_boolean, value_date) = 1 AND ("
+            "(value_type = 'enum' AND option_id IS NOT NULL) OR "
+            "(value_type = 'color' AND (option_id IS NOT NULL OR value_text ~ '^#[0-9A-F]{6}$')) OR "
+            "(value_type = 'string' AND value_text IS NOT NULL AND btrim(value_text) <> '') OR "
+            "(value_type = 'number' AND value_number IS NOT NULL AND abs(value_number) < 1e24 "
+            "AND scale(value_number) <= 8) OR "
+            "(value_type = 'boolean' AND value_boolean IS NOT NULL) OR "
+            "(value_type = 'date' AND value_date IS NOT NULL AND isfinite(value_date) "
+            "AND value_date BETWEEN DATE '0001-01-01' AND DATE '9999-12-31')) IS TRUE",
+            name="ck_catalog_pav_typed_value",
+        ),
+        Index("ix_catalog_pav_definition", "user_id", "attribute_id"),
+    )
+
+    user_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    product_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    attribute_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    position: Mapped[int] = mapped_column(Integer, primary_key=True, server_default="0")
+    value_type: Mapped[str] = mapped_column(String(10))
+    multiple: Mapped[bool] = mapped_column(Boolean, server_default=false())
+    option_id: Mapped[UUID | None] = mapped_column(Uuid)
+    value_text: Mapped[str | None] = mapped_column(String(512))
+    value_number: Mapped[Decimal | None] = mapped_column(Numeric)
+    value_boolean: Mapped[bool | None] = mapped_column(Boolean)
+    value_date: Mapped[date | None] = mapped_column(Date)
