@@ -1,5 +1,6 @@
 """Внутренние команды сохранения. Владелец берётся из доверенной сессии, не из тела запроса."""
 
+from datetime import datetime, timezone
 from uuid import UUID
 
 from sqlalchemy import cast, func, or_, select, true
@@ -298,9 +299,11 @@ async def _catalog_draft_dependencies(
             blockers.append("PRIOR_LOCAL_ACTIVATION")
         if any(preview["offers_by_status"].values()) or row.offer_revisions > 0:
             blockers.append("LOCAL_OFFER_DEPENDENCIES")
-        # Пока не проверяются все связи и факты, даже пустой черновик нельзя удалить.
+        # Пока не проверяются все связи и факты, физическое удаление запрещено даже для пустого черновика.
         blockers.append("DEPENDENCIES_UNVERIFIED")
         preview["blockers"] = blockers
+        preview["soft_delete_allowed"] = True
+        preview["soft_delete_effect"] = "LOCAL_ONLY"
         preview["hard_delete_allowed"] = False
     return preview
 
@@ -370,13 +373,15 @@ async def preview_catalog_draft_activation(
 async def _append_revision(
     session: AsyncSession, product: CatalogProduct, request_id: UUID, action: str,
 ) -> None:
+    snapshot = {
+        "kind": product.kind, "status": product.status,
+        **{name: getattr(product, name) for name in _TEXT_LIMITS},
+    }
+    if product.deleted_at is not None:
+        snapshot["deleted_at"] = product.deleted_at.isoformat()
     session.add(CatalogProductRevision(
         user_id=product.user_id, product_id=product.id, version=product.version,
-        actor_id=product.user_id, request_id=request_id, action=action,
-        snapshot={
-            "kind": product.kind, "status": product.status,
-            **{name: getattr(product, name) for name in _TEXT_LIMITS},
-        },
+        actor_id=product.user_id, request_id=request_id, action=action, snapshot=snapshot,
     ))
     await session.flush()
 
@@ -412,18 +417,28 @@ def _require_expected_version(expected_version: int) -> None:
         raise CatalogDraftError("INVALID_VERSION", "Укажите положительный номер версии")
 
 
-async def _lock_product_for_change(
+async def _lock_owned_product(
     session: AsyncSession, owner_id: UUID, product_id: UUID, expected_version: int,
 ) -> CatalogProduct:
     await _require_active_seller(session, owner_id)
     product = await session.scalar(
-        _own_products(owner_id).where(CatalogProduct.id == product_id)
-        .with_for_update().execution_options(populate_existing=True)
+        select(CatalogProduct).where(
+            CatalogProduct.user_id == owner_id, CatalogProduct.id == product_id,
+        ).with_for_update().execution_options(populate_existing=True)
     )
     if product is None:
         raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
     if product.version != expected_version:
         raise CatalogDraftError("VERSION_CONFLICT", "Товар уже изменён", product.version)
+    return product
+
+
+async def _lock_product_for_change(
+    session: AsyncSession, owner_id: UUID, product_id: UUID, expected_version: int,
+) -> CatalogProduct:
+    product = await _lock_owned_product(session, owner_id, product_id, expected_version)
+    if product.deleted_at is not None:
+        raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
     return product
 
 
@@ -462,6 +477,24 @@ async def archive_catalog_draft(
         product.status = "archived"
         product.version += 1
         return await _save_revision(session, product, request_id, "archive")
+
+
+async def soft_delete_catalog_draft(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, request_id: UUID,
+    expected_version: int,
+) -> CatalogProduct:
+    """Скрывает собственный черновик локально, сохраняя товар, предложения и историю."""
+    _require_request_id(request_id)
+    _require_expected_version(expected_version)
+    async with session.begin_nested():
+        product = await _lock_owned_product(session, owner_id, product_id, expected_version)
+        if product.deleted_at is not None:
+            raise CatalogDraftError("PRODUCT_ALREADY_DELETED", "Товар уже скрыт в локальном каталоге")
+        if product.status != "draft":
+            raise CatalogDraftError("PRODUCT_NOT_DRAFT", "Скрыть можно только черновик")
+        product.deleted_at = datetime.now(timezone.utc)
+        product.version += 1
+        return await _save_revision(session, product, request_id, "soft_delete")
 
 
 async def activate_catalog_draft(
@@ -523,11 +556,37 @@ async def restore_catalog_draft(
     session: AsyncSession, *, owner_id: UUID, product_id: UUID, request_id: UUID,
     expected_version: int,
 ) -> CatalogProduct:
-    """Возвращает только доказанный локальный архив черновика, без активации."""
+    """Возвращает доказанный архивный или скрытый черновик без активации."""
     _require_request_id(request_id)
     _require_expected_version(expected_version)
     async with session.begin_nested():
-        product = await _lock_product_for_change(session, owner_id, product_id, expected_version)
+        product = await _lock_owned_product(session, owner_id, product_id, expected_version)
+        if product.deleted_at is not None:
+            if product.status != "draft":
+                raise CatalogDraftError("PRODUCT_NOT_RESTORABLE", "Восстановить можно только скрытый черновик")
+            revisions = (await session.scalars(
+                select(CatalogProductRevision).where(
+                    CatalogProductRevision.user_id == owner_id,
+                    CatalogProductRevision.product_id == product_id,
+                    CatalogProductRevision.version.in_((product.version, product.version - 1)),
+                )
+            )).all()
+            history = {revision.version: revision for revision in revisions}
+            current = history.get(product.version)
+            previous = history.get(product.version - 1)
+            if (
+                current is None
+                or current.action != "soft_delete"
+                or current.snapshot.get("deleted_at") != product.deleted_at.isoformat()
+                or current.snapshot.get("status") != "draft"
+                or previous is None
+                or previous.snapshot.get("status") != "draft"
+            ):
+                raise CatalogDraftError("PRODUCT_NOT_RESTORABLE", "История не подтверждает локальное скрытие черновика")
+            product.deleted_at = None
+            product.version += 1
+            return await _save_revision(session, product, request_id, "restore_soft_delete")
+
         if product.status != "archived":
             raise CatalogDraftError("PRODUCT_NOT_RESTORABLE", "Можно восстановить только архивный черновик")
         revision = CatalogProductRevision

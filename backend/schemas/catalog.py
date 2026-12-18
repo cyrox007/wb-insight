@@ -134,6 +134,16 @@ class CatalogArchiveResult(BaseModel):
     marketplace_operation_performed: Literal[False]
 
 
+class CatalogSoftDeleteResult(BaseModel):
+    id: UUID
+    status: Literal["draft"]
+    version: int
+    deleted_at: datetime
+    physical_delete_performed: Literal[False]
+    marketplace_operation_performed: Literal[False]
+    history_preserved: Literal[True]
+
+
 class CatalogArchiveOfferCounts(BaseModel):
     draft: int
     active: int
@@ -172,6 +182,8 @@ class CatalogArchivePreview(BaseModel):
 
 class CatalogDeletePreview(CatalogArchivePreview):
     blockers: list[Literal["PRIOR_LOCAL_ACTIVATION", "LOCAL_OFFER_DEPENDENCIES", "DEPENDENCIES_UNVERIFIED"]]
+    soft_delete_allowed: Literal[True]
+    soft_delete_effect: Literal["LOCAL_ONLY"]
     hard_delete_allowed: Literal[False]
 
 
@@ -185,6 +197,7 @@ class CatalogProductRevisionSnapshot(BaseModel):
     description: str | None = None
     brand: str | None = None
     manufacturer: str | None = None
+    deleted_at: datetime | None = None
 
 
 class CatalogRevisionResult(BaseModel):
