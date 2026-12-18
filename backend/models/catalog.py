@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     Boolean, CheckConstraint, Computed, Date, DateTime, ForeignKeyConstraint, Index, Integer, Numeric, String,
-    Text, UniqueConstraint, Uuid, false, func, true,
+    Text, UniqueConstraint, Uuid, false, func, text, true,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -62,6 +62,14 @@ class CatalogOffer(Database.Base):
             name="fk_catalog_offers_owner_product",
         ),
         Index("ix_catalog_offers_owner_product", "user_id", "product_id"),
+        Index(
+            "uq_catalog_offers_active_variant_signature", "product_id", "variant_signature",
+            unique=True,
+            postgresql_where=text("status = 'active' AND deleted_at IS NULL AND variant_signature IS NOT NULL"),
+        ),
+        CheckConstraint(
+            "variant_signature ~ '^[0-9a-f]{64}$'", name="ck_catalog_offers_variant_signature",
+        ),
         CheckConstraint("sku_normalized <> ''", name="ck_catalog_offers_sku"),
         CheckConstraint("status IN ('draft', 'active', 'archived')", name="ck_catalog_offers_status"),
         CheckConstraint("version > 0", name="ck_catalog_offers_version"),
@@ -72,6 +80,7 @@ class CatalogOffer(Database.Base):
     product_id: Mapped[UUID] = mapped_column(Uuid)
     sku: Mapped[str] = mapped_column(String(128))
     sku_normalized: Mapped[str] = mapped_column(String(128), Computed(_SKU_NORMALIZED_SQL, persisted=True))
+    variant_signature: Mapped[str | None] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(10), server_default="draft")
     version: Mapped[int] = mapped_column(Integer, server_default="1")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
