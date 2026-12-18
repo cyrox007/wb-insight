@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     Boolean, CheckConstraint, Computed, Date, DateTime, ForeignKeyConstraint, Index, Integer, Numeric, String,
-    Text, UniqueConstraint, Uuid, false, func,
+    Text, UniqueConstraint, Uuid, false, func, true,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -133,6 +133,7 @@ class CatalogAttributeDefinition(Database.Base):
         UniqueConstraint("user_id", "id", name="uq_catalog_attribute_definitions_owner_id"),
         UniqueConstraint("user_id", "slug", name="uq_catalog_attribute_definitions_owner_slug"),
         UniqueConstraint("user_id", "id", "type", "multiple", name="uq_catalog_attr_value_contract"),
+        UniqueConstraint("user_id", "id", "is_variant_axis", name="uq_catalog_attr_axis_contract"),
         ForeignKeyConstraint(
             ("user_id", "account_kind"), ("users.id", "users.account_kind"),
             name="fk_catalog_attribute_definitions_seller",
@@ -157,6 +158,34 @@ class CatalogAttributeDefinition(Database.Base):
     allow_custom: Mapped[bool] = mapped_column(Boolean, server_default=false())
     is_variant_axis: Mapped[bool] = mapped_column(Boolean, server_default=false())
     sort_order: Mapped[int] = mapped_column(Integer, server_default="0")
+
+
+class CatalogProductVariantAxis(Database.Base):
+    """Явный порядок выбранных осей одной карточки."""
+
+    __tablename__ = "catalog_product_variant_axes"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ("user_id", "product_id"), ("catalog_products.user_id", "catalog_products.id"),
+            name="fk_catalog_pva_owner_product",
+        ),
+        ForeignKeyConstraint(
+            ("user_id", "attribute_id", "axis_enabled"),
+            ("catalog_attribute_definitions.user_id", "catalog_attribute_definitions.id",
+             "catalog_attribute_definitions.is_variant_axis"),
+            name="fk_catalog_pva_axis_definition",
+        ),
+        UniqueConstraint("user_id", "product_id", "position", name="uq_catalog_pva_position"),
+        CheckConstraint("position >= 0", name="ck_catalog_pva_position"),
+        CheckConstraint("axis_enabled", name="ck_catalog_pva_enabled"),
+        Index("ix_catalog_pva_definition", "user_id", "attribute_id"),
+    )
+
+    user_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    product_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    attribute_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    position: Mapped[int] = mapped_column(Integer)
+    axis_enabled: Mapped[bool] = mapped_column(Boolean, server_default=true())
 
 
 class CatalogAttributeOption(Database.Base):

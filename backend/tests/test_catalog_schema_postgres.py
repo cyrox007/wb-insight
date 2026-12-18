@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from models.catalog import (
     CatalogAttributeDefinition, CatalogAttributeOption, CatalogOffer, CatalogOfferRevision,
     CatalogProduct, CatalogProductAttributeValue, CatalogOfferAttributeValue, CatalogProductRevision,
+    CatalogProductVariantAxis,
 )
 from models.users_model import User
 from services import catalog_draft_service as drafts
@@ -1958,6 +1959,71 @@ async def test_catalog_values_enforce_type_position_and_owner(target):
                     assert (entity.sku, entity.product_id, entity.version) == ("QA-PIM-1", card.id, 1)
                     assert (peer.sku, peer.product_id) == ("QA-PIM-2", card.id)
 
+            await outer.rollback()
+    finally:
+        await engine.dispose()
+
+
+async def test_product_variant_axes_are_explicit_ordered_and_seller_scoped():
+    engine = _draft_test_engine()
+    try:
+        async with engine.connect() as connection:
+            outer = await connection.begin()
+            async with AsyncSession(bind=connection, join_transaction_mode="create_savepoint") as session:
+                owner, other = _seller_fixture(), _seller_fixture()
+                session.add_all([owner, other])
+                await session.flush()
+                card = CatalogProduct(user_id=owner.id, kind="variable")
+                another = CatalogProduct(user_id=owner.id, kind="variable")
+                foreign_card = CatalogProduct(user_id=other.id, kind="variable")
+                color = CatalogAttributeDefinition(user_id=owner.id, slug="color", type="color", is_variant_axis=True)
+                size = CatalogAttributeDefinition(user_id=owner.id, slug="size", type="enum", is_variant_axis=True)
+                unused = CatalogAttributeDefinition(user_id=owner.id, slug="material", type="enum", is_variant_axis=True)
+                multi = CatalogAttributeDefinition(user_id=owner.id, slug="tags", type="string", multiple=True)
+                foreign = CatalogAttributeDefinition(user_id=other.id, slug="color", type="color", is_variant_axis=True)
+                session.add_all([card, another, foreign_card, color, size, unused, multi, foreign])
+                await session.flush()
+                offer = CatalogOffer(user_id=owner.id, product_id=card.id, sku="QA-AXIS-001")
+                session.add(offer)
+                await session.flush()
+
+                def axis(attribute, position, product=card, **kwargs):
+                    return CatalogProductVariantAxis(
+                        user_id=owner.id, product_id=product.id, attribute_id=attribute.id, position=position, **kwargs,
+                    )
+
+                session.add_all([axis(color, 1), axis(size, 0), axis(color, 0, another)])
+                await session.flush()
+                assert list(await session.scalars(
+                    select(CatalogProductVariantAxis.attribute_id).where(
+                        CatalogProductVariantAxis.user_id == owner.id,
+                        CatalogProductVariantAxis.product_id == card.id,
+                    ).order_by(CatalogProductVariantAxis.position),
+                )) == [size.id, color.id]
+
+                for invalid, constraint in (
+                    (axis(size, 2), "catalog_product_variant_axes_pkey"),
+                    (axis(unused, 1), "uq_catalog_pva_position"),
+                    (axis(unused, -1), "ck_catalog_pva_position"),
+                    (axis(multi, 2), "fk_catalog_pva_axis_definition"),
+                    (axis(multi, 2, axis_enabled=False), "ck_catalog_pva_enabled"),
+                    (axis(foreign, 2), "fk_catalog_pva_axis_definition"),
+                    (axis(color, 0, foreign_card), "fk_catalog_pva_owner_product"),
+                ):
+                    with pytest.raises(IntegrityError, match=constraint):
+                        async with session.begin_nested():
+                            session.add(invalid)
+                            await session.flush()
+
+                with pytest.raises(IntegrityError, match="fk_catalog_pva_axis_definition"):
+                    async with session.begin_nested():
+                        await session.execute(
+                            update(CatalogAttributeDefinition).where(CatalogAttributeDefinition.id == color.id)
+                            .values(is_variant_axis=False)
+                        )
+
+                assert (offer.sku, offer.product_id, offer.version) == ("QA-AXIS-001", card.id, 1)
+                assert card.version == 1
             await outer.rollback()
     finally:
         await engine.dispose()
