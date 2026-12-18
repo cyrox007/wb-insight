@@ -18,11 +18,47 @@ from models.catalog import (
     CatalogOffer, CatalogOfferAttributeValue, CatalogOfferRevision, CatalogProduct,
     CatalogProductRevision, CatalogProductVariantAxis,
 )
+from models.subscription_model import SubscriptionStatus
 from models.users_model import User
+from services.subscription_service import get_active_subscription
+from services.tariff_service import get_limit, get_tariff_by_id, is_system_tariff
+from settings import config
 
 
 _KINDS = ("simple", "variable", "fixed_bundle", "variable_bundle")
 _TEXT_LIMITS = {"title": 255, "description": 32_000, "brand": 255, "manufacturer": 255}
+
+
+def catalog_list_limit_types() -> tuple[str, ...]:
+    return tuple(
+        name for name, enabled in (
+            ("catalog_write", config.CATALOG_DRAFT_WRITE_ENABLED),
+            ("catalog_read", config.CATALOG_READ_ENABLED),
+        ) if enabled
+    )
+
+
+async def has_catalog_tariff_access(
+    session: AsyncSession, user_id: UUID, limit_types: tuple[str, ...],
+) -> bool:
+    """Проверка тарифа для доступа к каталогу; не заменяет авторизацию запроса."""
+    if not limit_types:
+        return False
+    subscription = await get_active_subscription(session, user_id)
+    if (
+        subscription is None
+        or subscription.status != SubscriptionStatus.ACTIVE
+        or subscription.current_period_start > datetime.now(timezone.utc)
+    ):
+        return False
+    tariff = await get_tariff_by_id(session, subscription.tariff_id)
+    if tariff is None or not tariff.is_active or is_system_tariff(tariff):
+        return False
+    for limit_type in limit_types:
+        allowed = await get_limit(session, tariff.id, limit_type)
+        if allowed is not None and allowed.limit_value > 0:
+            return True
+    return False
 
 
 class CatalogDraftError(ValueError):
