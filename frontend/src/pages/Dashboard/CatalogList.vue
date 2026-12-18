@@ -1,5 +1,5 @@
 <script setup>
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import CatalogServices from '@/API/Dashboard/CatalogServices.js'
 import DashboardState from '@/components/DashboardState.vue'
 import BaseButton from '@/components/UI/Buttons/BaseButton.vue'
@@ -13,7 +13,7 @@ const kinds = {
 }
 const statuses = { draft: 'Черновики', active: 'Активные', archived: 'Архив' }
 const statusLabels = { draft: 'Черновик', active: 'Активный', archived: 'Архивный' }
-const { loadAccounts, catalogListAvailable, accountsError } = useDashboardAccount()
+const { loadAccounts, catalogListAvailable, catalogWriteAvailable, accountsError } = useDashboardAccount()
 const pageSize = 30
 const maxOffset = 10000
 const query = ref('')
@@ -29,10 +29,52 @@ const pageTitle = ref(null)
 const results = ref(null)
 let appliedFilters = { status: 'draft' }
 let request
+let detailRequest
+const canOpenDraft = computed(() => catalogListAvailable.value && catalogWriteAvailable.value)
+const openedDraftId = ref(null)
+const draftDetails = ref(null)
+const draftError = ref('')
+
+function closeDraft() {
+  detailRequest?.abort()
+  openedDraftId.value = null
+  draftDetails.value = null
+  draftError.value = ''
+}
+
+async function toggleDraft(item) {
+  const alreadyOpened = openedDraftId.value === item.id
+  closeDraft()
+  if (alreadyOpened || item.status !== 'draft' || !canOpenDraft.value) return
+
+  const current = new AbortController()
+  detailRequest = current
+  openedDraftId.value = item.id
+  try {
+    const { data } = await CatalogServices.detail(item.id, current.signal)
+    if (current.signal.aborted || !canOpenDraft.value) return
+    if (data.id === item.id && data.status === 'draft') {
+      draftDetails.value = data
+    } else {
+      draftError.value = 'Этот товар больше не является черновиком. Обновите список.'
+    }
+  } catch (error) {
+    if (current.signal.aborted) return
+    const status = error.response?.status
+    draftError.value = [401, 403, 404].includes(status)
+      ? 'Черновик недоступен. Обновите список.'
+      : 'Не удалось загрузить черновик. Закройте и откройте сведения ещё раз.'
+  }
+}
+
+watch(canOpenDraft, (allowed) => {
+  if (!allowed) closeDraft()
+}, { flush: 'sync' })
 
 async function load(nextOffset, { refreshProfile = false, restoreFocus = false } = {}) {
   const hadFocus = restoreFocus && pageRoot.value?.contains(document.activeElement)
   request?.abort()
+  closeDraft()
   const current = new AbortController()
   request = current
   loading.value = true
@@ -86,7 +128,10 @@ function applyFilters() {
 }
 
 onMounted(() => load(0, { refreshProfile: true }))
-onBeforeUnmount(() => request?.abort())
+onBeforeUnmount(() => {
+  request?.abort()
+  closeDraft()
+})
 </script>
 
 <template>
@@ -141,6 +186,28 @@ onBeforeUnmount(() => request?.abort())
           <li v-for="item in items" :key="item.id">
             <strong>{{ item.title || 'Без названия' }}</strong>
             <span>{{ kinds[item.kind] }} · {{ statusLabels[item.status] }}</span>
+            <template v-if="canOpenDraft && item.status === 'draft'">
+              <BaseButton
+                type="button"
+                variant="outline"
+                class="draft-toggle"
+                :aria-label="`Сведения о черновике: ${item.title || 'Без названия'}`"
+                :aria-expanded="openedDraftId === item.id"
+                :aria-controls="`draft-details-${item.id}`"
+                @click="toggleDraft(item)"
+              >Сведения о черновике</BaseButton>
+              <div :id="`draft-details-${item.id}`" v-show="openedDraftId === item.id">
+                <template v-if="openedDraftId === item.id">
+                  <dl v-if="draftDetails" class="draft-details" aria-label="Сведения о черновике">
+                    <dt>Описание</dt><dd>{{ draftDetails.description || 'Не указано' }}</dd>
+                    <dt>Бренд</dt><dd>{{ draftDetails.brand || 'Не указан' }}</dd>
+                    <dt>Производитель</dt><dd>{{ draftDetails.manufacturer || 'Не указан' }}</dd>
+                  </dl>
+                  <p v-else-if="draftError" role="status">{{ draftError }}</p>
+                  <p v-else role="status">Загрузка сведений…</p>
+                </template>
+              </div>
+            </template>
           </li>
         </ul>
       </section>
@@ -208,6 +275,13 @@ onBeforeUnmount(() => request?.abort())
 }
 .catalog-list li + li {
   border-top: 1px solid var(--border-color);
+}
+.draft-toggle {
+  justify-self: start;
+}
+.draft-details dd {
+  margin: 0 0 8px;
+  white-space: pre-wrap;
 }
 .catalog-pagination {
   display: flex;

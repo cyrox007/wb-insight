@@ -9,6 +9,7 @@ const selectedTokenId = ref(
 )
 const dashboardVersion = ref(0)
 const catalogListAvailable = ref(false)
+const catalogWriteAvailable = ref(false)
 const accountsLoaded = ref(false)
 const accountsLoading = ref(false)
 const accountsError = ref('')
@@ -41,6 +42,7 @@ export function resetDashboardAccountState() {
     accounts.value = []
     allWbAccounts.value = []
     catalogListAvailable.value = false
+    catalogWriteAvailable.value = false
     accountsLoaded.value = false
     accountsLoading.value = false
     accountsError.value = ''
@@ -77,7 +79,9 @@ export function useDashboardAccount() {
                 if (requestGeneration !== stateGeneration) return accounts.value
 
                 const payload = response?.data || {}
-                catalogListAvailable.value = (payload.capabilities || payload.data?.capabilities)?.catalog_list === true
+                const capabilities = payload.capabilities || payload.data?.capabilities
+                catalogListAvailable.value = capabilities?.catalog_list === true
+                catalogWriteAvailable.value = capabilities?.catalog_write === true
                 const tokens = payload.tokens || payload.data?.tokens || []
                 allWbAccounts.value = tokens.filter(
                     (token) => token.marketplace === 'wildberries'
@@ -104,6 +108,7 @@ export function useDashboardAccount() {
                 accounts.value = []
                 allWbAccounts.value = []
                 catalogListAvailable.value = false
+                catalogWriteAvailable.value = false
                 accountsLoaded.value = true
                 accountsError.value =
                     error.response?.data?.error?.message ||
@@ -132,6 +137,7 @@ export function useDashboardAccount() {
         accounts,
         allWbAccounts,
         catalogListAvailable,
+        catalogWriteAvailable,
         accountsLoaded,
         accountsLoading,
         accountsError,
