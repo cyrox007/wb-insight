@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from models.catalog import (
     CatalogAttributeDefinition, CatalogAttributeOption, CatalogOffer, CatalogOfferRevision,
-    CatalogProduct, CatalogProductAttributeValue, CatalogProductRevision,
+    CatalogProduct, CatalogProductAttributeValue, CatalogOfferAttributeValue, CatalogProductRevision,
 )
 from models.users_model import User
 from services import catalog_draft_service as drafts
@@ -1861,7 +1861,11 @@ async def test_catalog_attribute_dictionary_scopes_values_to_sellers_and_definit
         await engine.dispose()
 
 
-async def test_catalog_product_values_enforce_type_position_and_owner():
+@pytest.mark.parametrize("target", ("product", "offer"))
+async def test_catalog_values_enforce_type_position_and_owner(target):
+    value_model = CatalogProductAttributeValue if target == "product" else CatalogOfferAttributeValue
+    key_field = f"{target}_id"
+    short = "pav" if target == "product" else "oav"
     engine = _draft_test_engine()
     try:
         async with engine.connect() as connection:
@@ -1878,6 +1882,12 @@ async def test_catalog_product_values_enforce_type_position_and_owner():
                 foreign_attr = CatalogAttributeDefinition(user_id=other.id, slug="size", type="enum")
                 session.add_all([card, foreign_card, foreign_attr, *definitions.values()])
                 await session.flush()
+                entity, foreign_entity = card, foreign_card
+                if target == "offer":
+                    entity = CatalogOffer(user_id=owner.id, product_id=card.id, sku="QA-PIM-1")
+                    foreign_entity = CatalogOffer(user_id=other.id, product_id=foreign_card.id, sku="QA-PIM-1")
+                    session.add_all([entity, foreign_entity])
+                    await session.flush()
                 size = CatalogAttributeOption(
                     user_id=owner.id, attribute_id=definitions["enum"].id, code="s", label="S",
                 )
@@ -1888,8 +1898,8 @@ async def test_catalog_product_values_enforce_type_position_and_owner():
                 await session.flush()
                 def value(kind, **overrides):
                     d = definitions[kind]
-                    return CatalogProductAttributeValue(**({
-                        "user_id": owner.id, "product_id": card.id, "attribute_id": d.id,
+                    return value_model(**({
+                        "user_id": owner.id, key_field: entity.id, "attribute_id": d.id,
                         "value_type": kind, "multiple": d.multiple,
                     } | overrides))
 
@@ -1913,26 +1923,41 @@ async def test_catalog_product_values_enforce_type_position_and_owner():
                             await session.flush()
 
                 for record, constraint in [
-                    (value("string", position=2, value_text="Хлопок"), "uq_catalog_pav_value"),
-                    (value("enum", position=1, option_id=size.id), "ck_catalog_pav_position"),
-                    (value("date", position=2, multiple=True, value_date=date(2026, 1, 1)), "fk_catalog_pav_definition"),
-                    (value("color", position=2, value_type="string", value_text="цвет"), "fk_catalog_pav_definition"),
-                    (value("string", position=2, value_number=Decimal("1")), "ck_catalog_pav_typed_value"),
-                    (value("color", position=2, value_number=Decimal("1")), "ck_catalog_pav_typed_value"),
-                    (value("color", position=2, value_text="#GG4400"), "ck_catalog_pav_typed_value"),
-                    (value("color", position=2, option_id=size.id), "fk_catalog_pav_option"),
-                    (value("color", position=2, option_id=color.id, value_text="#FF0000"), "ck_catalog_pav_typed_value"),
-                    (value("string", position=2, product_id=foreign_card.id, value_text="чужой"), "fk_catalog_pav_owner_product"),
-                    (value("enum", attribute_id=foreign_attr.id, option_id=size.id), "fk_catalog_pav_definition"),
+                    (value("string", position=2, value_text="Хлопок"), f"uq_catalog_{short}_value"),
+                    (value("enum", position=1, option_id=size.id), f"ck_catalog_{short}_position"),
+                    (value("date", position=2, multiple=True, value_date=date(2026, 1, 1)), f"fk_catalog_{short}_definition"),
+                    (value("color", position=2, value_type="string", value_text="цвет"), f"fk_catalog_{short}_definition"),
+                    (value("string", position=2, value_number=Decimal("1")), f"ck_catalog_{short}_typed_value"),
+                    (value("color", position=2, value_number=Decimal("1")), f"ck_catalog_{short}_typed_value"),
+                    (value("color", position=2, value_text="#GG4400"), f"ck_catalog_{short}_typed_value"),
+                    (value("color", position=2, option_id=size.id), f"fk_catalog_{short}_option"),
+                    (value("color", position=2, option_id=color.id, value_text="#FF0000"), f"ck_catalog_{short}_typed_value"),
+                    (value("string", position=2, value_text="чужой", **{key_field: foreign_entity.id}), f"fk_catalog_{short}_owner_{target}"),
+                    (value("enum", attribute_id=foreign_attr.id, option_id=size.id), f"fk_catalog_{short}_definition"),
                 ]:
                     await must_reject(record, constraint)
 
-                n = await session.scalar(select(func.count()).select_from(CatalogProductAttributeValue).where(
-                    CatalogProductAttributeValue.product_id == card.id,
+                n = await session.scalar(select(func.count()).select_from(value_model).where(
+                    getattr(value_model, key_field) == entity.id,
                 ))
                 assert n == len(stored)
                 assert stored[3].value_number == Decimal("3.125")
                 assert stored[4].value_boolean is False
+                if target == "offer":
+                    peer = CatalogOffer(user_id=owner.id, product_id=card.id, sku="QA-PIM-2")
+                    session.add(peer)
+                    await session.flush()
+                    session.add_all([
+                        value("enum", option_id=size.id, offer_id=peer.id),
+                        CatalogProductAttributeValue(
+                            user_id=owner.id, product_id=card.id, attribute_id=definitions["enum"].id,
+                            value_type="enum", multiple=False, option_id=size.id,
+                        ),
+                    ])
+                    await session.flush()
+                    assert (entity.sku, entity.product_id, entity.version) == ("QA-PIM-1", card.id, 1)
+                    assert (peer.sku, peer.product_id) == ("QA-PIM-2", card.id)
+
             await outer.rollback()
     finally:
         await engine.dispose()
