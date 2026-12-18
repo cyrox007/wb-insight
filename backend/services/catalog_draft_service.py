@@ -29,13 +29,12 @@ _KINDS = ("simple", "variable", "fixed_bundle", "variable_bundle")
 _TEXT_LIMITS = {"title": 255, "description": 32_000, "brand": 255, "manufacturer": 255}
 
 
+def catalog_write_limit_types() -> tuple[str, ...]:
+    return ("catalog_write",) if config.CATALOG_DRAFT_WRITE_ENABLED else ()
+
+
 def catalog_list_limit_types() -> tuple[str, ...]:
-    return tuple(
-        name for name, enabled in (
-            ("catalog_write", config.CATALOG_DRAFT_WRITE_ENABLED),
-            ("catalog_read", config.CATALOG_READ_ENABLED),
-        ) if enabled
-    )
+    return catalog_write_limit_types() + (("catalog_read",) if config.CATALOG_READ_ENABLED else ())
 
 
 async def has_catalog_tariff_access(

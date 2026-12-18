@@ -339,7 +339,7 @@ async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
                     )).status_code == 403
                     assert route_calls == ["overview", "prices", "stocks"]
                     profile = (await client.get("/dashboard/profile/", headers=headers)).json()
-                    assert profile["capabilities"]["catalog_list"] is False
+                    assert profile["capabilities"] == {"catalog_list": False, "catalog_write": False}
                     assert profile["user"]["permissions"] == []
                     assert "email" not in profile["user"]
                     assert profile["tokens"][0]["id"] == str(installation.token_id)

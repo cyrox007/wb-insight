@@ -16,12 +16,11 @@ from schemas.catalog import (
     CatalogPageQuery, CatalogProductResult, CatalogProductRevisionPage, CatalogProductVersionCommand, CatalogSoftDeleteResult,
 )
 from services.catalog_draft_service import (
-    CatalogDraftError, activate_catalog_draft, catalog_list_limit_types, has_catalog_tariff_access, archive_catalog_draft, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
+    CatalogDraftError, activate_catalog_draft, catalog_list_limit_types, catalog_write_limit_types, has_catalog_tariff_access, archive_catalog_draft, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
     list_catalog_offer_drafts, list_catalog_offer_revisions, list_catalog_product_revisions,
     preview_catalog_draft_activation, preview_catalog_draft_archive, preview_catalog_draft_delete,
     read_catalog_product, restore_catalog_draft, soft_delete_catalog_draft, update_catalog_draft, update_catalog_offer_draft,
 )
-from settings import config
 from utils.responce_helps import response_error
 
 
@@ -67,7 +66,7 @@ async def _catalog_actor(
     session: AsyncSession = Depends(get_db_session, scope="function"),
 ) -> UUID:
     return await _catalog_actor_with_limits(
-        request, session, ("catalog_write",) if config.CATALOG_DRAFT_WRITE_ENABLED else (),
+        request, session, catalog_write_limit_types(),
     )
 
 
