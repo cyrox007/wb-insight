@@ -1,5 +1,5 @@
 <script setup>
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import CatalogServices from '@/API/Dashboard/CatalogServices.js'
 import DashboardState from '@/components/DashboardState.vue'
 import BaseButton from '@/components/UI/Buttons/BaseButton.vue'
@@ -24,10 +24,14 @@ const offset = ref(0)
 const hasMore = ref(false)
 const loading = ref(true)
 const failure = ref('')
+const pageRoot = ref(null)
+const pageTitle = ref(null)
+const results = ref(null)
 let appliedFilters = { status: 'draft' }
 let request
 
-async function load(nextOffset, { refreshProfile = false } = {}) {
+async function load(nextOffset, { refreshProfile = false, restoreFocus = false } = {}) {
+  const hadFocus = restoreFocus && pageRoot.value?.contains(document.activeElement)
   request?.abort()
   const current = new AbortController()
   request = current
@@ -57,7 +61,18 @@ async function load(nextOffset, { refreshProfile = false } = {}) {
     if (current.signal.aborted) return
     failure.value = error.response?.status === 403 ? 'denied' : 'load'
   } finally {
-    if (!current.signal.aborted) loading.value = false
+    if (!current.signal.aborted) {
+      loading.value = false
+      if (hadFocus) {
+        await nextTick()
+        // A disabled or replaced control may have dropped focus. Do not steal it
+        // if the user has already moved to something else during the request.
+        if (request === current && !current.signal.aborted && document.activeElement === document.body) {
+          const target = results.value ?? pageTitle.value
+          target?.focus()
+        }
+      }
+    }
   }
 }
 
@@ -67,7 +82,7 @@ function applyFilters() {
     ...(kind.value ? { kind: kind.value } : {}),
     ...(query.value.trim() ? { q: query.value.trim() } : {}),
   }
-  load(0)
+  load(0, { restoreFocus: true })
 }
 
 onMounted(() => load(0, { refreshProfile: true }))
@@ -75,9 +90,9 @@ onBeforeUnmount(() => request?.abort())
 </script>
 
 <template>
-  <section class="catalog-page dashboard-page">
+  <section ref="pageRoot" class="catalog-page dashboard-page">
     <header>
-      <h1>Товары</h1>
+      <h1 ref="pageTitle" tabindex="-1">Товары</h1>
       <p>Ваш каталог. Изменение товаров из списка недоступно.</p>
     </header>
 
@@ -87,7 +102,7 @@ onBeforeUnmount(() => request?.abort())
       kind="error"
       title="Не удалось проверить доступ к каталогу"
       action-label="Повторить"
-      @retry="load(offset, { refreshProfile: true })"
+      @retry="load(offset, { refreshProfile: true, restoreFocus: true })"
     />
 
     <template v-else>
@@ -112,26 +127,28 @@ onBeforeUnmount(() => request?.abort())
         <BaseButton type="submit" :disabled="loading">Найти</BaseButton>
       </form>
 
-      <DashboardState v-if="loading" kind="loading" aria-label="Загрузка товаров" />
-      <DashboardState
-        v-else-if="failure"
-        kind="error"
-        title="Не удалось загрузить товары"
-        action-label="Повторить"
-        @retry="load(offset, { refreshProfile: true })"
-      />
-      <DashboardState v-else-if="!items.length" title="Товары не найдены" />
-      <ul v-else class="catalog-list" aria-label="Список товаров">
-        <li v-for="item in items" :key="item.id">
-          <strong>{{ item.title || 'Без названия' }}</strong>
-          <span>{{ kinds[item.kind] }} · {{ statusLabels[item.status] }}</span>
-        </li>
-      </ul>
+      <section ref="results" class="catalog-results" tabindex="-1" aria-label="Результаты каталога">
+        <DashboardState v-if="loading" kind="loading" aria-label="Загрузка товаров" />
+        <DashboardState
+          v-else-if="failure"
+          kind="error"
+          title="Не удалось загрузить товары"
+          action-label="Повторить"
+          @retry="load(offset, { refreshProfile: true, restoreFocus: true })"
+        />
+        <DashboardState v-else-if="!items.length" title="Товары не найдены" />
+        <ul v-else class="catalog-list" aria-label="Список товаров">
+          <li v-for="item in items" :key="item.id">
+            <strong>{{ item.title || 'Без названия' }}</strong>
+            <span>{{ kinds[item.kind] }} · {{ statusLabels[item.status] }}</span>
+          </li>
+        </ul>
+      </section>
 
       <nav v-if="catalogListAvailable && !failure && (offset || hasMore)" class="catalog-pagination" aria-label="Страницы товаров">
-        <BaseButton variant="outline" :disabled="loading || offset === 0" @click="load(offset - pageSize)">Назад</BaseButton>
+        <BaseButton variant="outline" :disabled="loading || offset === 0" @click="load(offset - pageSize, { restoreFocus: true })">Назад</BaseButton>
         <span aria-live="polite">Страница {{ Math.floor(offset / pageSize) + 1 }}</span>
-        <BaseButton variant="outline" :disabled="loading || !hasMore || offset + pageSize > maxOffset" @click="load(offset + pageSize)">Далее</BaseButton>
+        <BaseButton variant="outline" :disabled="loading || !hasMore || offset + pageSize > maxOffset" @click="load(offset + pageSize, { restoreFocus: true })">Далее</BaseButton>
       </nav>
     </template>
   </section>
@@ -141,6 +158,11 @@ onBeforeUnmount(() => request?.abort())
 .catalog-page {
   width: min(100% - 32px, var(--content-width));
   margin: 24px auto 44px;
+}
+.catalog-results:focus-visible,
+.catalog-page h1:focus-visible {
+  outline: 2px solid var(--secondary-color);
+  outline-offset: 3px;
 }
 .catalog-page header p,
 .catalog-list li span {

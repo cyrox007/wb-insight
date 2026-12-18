@@ -57,18 +57,23 @@ try {
         return Math.max(0, root.scrollWidth - root.clientWidth)
       }), 0)
       assert.equal(await list.evaluate(element => element.scrollWidth - element.clientWidth), 0)
+      const results = page.getByRole('region', { name: 'Результаты каталога' })
       const nav = page.getByRole('navigation', { name: 'Страницы товаров' })
       await nav.getByRole('button', { name: 'Далее' }).press('Enter')
       await expect(list).toContainText('Товар со второй страницы')
+      await expect(results).toBeFocused()
+      assert.ok(await results.evaluate(element => element.matches(':focus-visible')))
       await expect(nav.getByRole('button', { name: 'Далее' })).toBeDisabled()
       await nav.getByRole('button', { name: 'Назад' }).press('Enter')
       await expect(list).toContainText('А'.repeat(255))
+      await expect(results).toBeFocused()
       const filters = page.getByRole('form', { name: 'Фильтры товаров' })
       await filters.getByLabel('Вид товара').selectOption('fixed_bundle')
       await filters.getByLabel('Статус').selectOption('archived')
       await filters.getByLabel('Название или SKU').fill('  SKU-123  ')
       await filters.getByLabel('Название или SKU').press('Enter')
       await expect(page.getByRole('heading', { name: 'Товары не найдены' })).toBeVisible()
+      await expect(filters.getByLabel('Название или SKU')).toBeFocused()
       assert.deepEqual(seen, [
         { offset: '0', limit: '30', status: 'draft' },
         { offset: '30', limit: '30', status: 'draft' },
@@ -81,11 +86,13 @@ try {
     }
   }
 
-  for (const scenario of ['no-capability', 'demo', 'staff', 'server-revoked', 'profile-retry', 'list-retry']) {
+  for (const scenario of ['no-capability', 'demo', 'staff', 'server-revoked', 'profile-retry', 'list-retry', 'keep-manual-focus']) {
     const context = await browser.newContext()
     try {
       let profileCalls = 0
       let listCalls = 0
+      let finishPage
+      const pendingPage = new Promise(resolve => { finishPage = resolve })
       await context.route('**/*', async route => {
         const request = route.request()
         const url = new URL(request.url())
@@ -110,6 +117,14 @@ try {
             listCalls += 1
             if (scenario === 'server-revoked') return route.fulfill({ status: 403 })
             if (scenario === 'list-retry' && listCalls === 1) return route.fulfill({ status: 503 })
+            if (scenario === 'keep-manual-focus') {
+              const first = url.searchParams.get('offset') === '0'
+              if (!first) await pendingPage
+              return route.fulfill({ json: {
+                items: [{ id: first ? 'first' : 'second', title: first ? 'Первая страница' : 'Вторая страница', kind: 'simple', status: 'draft' }],
+                offset: first ? 0 : 30, limit: 30, has_more: first,
+              } })
+            }
             return route.fulfill({ json: { items: [], offset: 0, limit: 30, has_more: false } })
           default:
             throw new Error('Unexpected fixture request: ' + request.method() + ' ' + url.pathname)
@@ -117,7 +132,17 @@ try {
       })
       const page = await context.newPage()
       await page.goto(origin + path)
-      if (scenario.endsWith('-retry')) {
+      if (scenario === 'keep-manual-focus') {
+        const next = page.getByRole('button', { name: 'Далее' })
+        const search = page.getByLabel('Название или SKU')
+        await expect(next).toBeEnabled()
+        await next.press('Enter')
+        await expect(next).toBeDisabled()
+        await search.focus()
+        finishPage()
+        await expect(page.getByRole('list', { name: 'Список товаров' })).toContainText('Вторая страница')
+        await expect(search).toBeFocused()
+      } else if (scenario.endsWith('-retry')) {
         await expect(page.getByRole('heading', { name: scenario === 'profile-retry'
           ? 'Не удалось проверить доступ к каталогу' : 'Не удалось загрузить товары' })).toBeVisible()
         await page.getByRole('button', { name: 'Повторить' }).press('Enter')
@@ -136,7 +161,7 @@ try {
       await context.close()
     }
   }
-  console.log('11 catalog browser scenarios passed (isolated API fixtures).')
+  console.log('12 catalog browser scenarios passed (isolated API fixtures).')
 } finally {
   try { await browser?.close() } finally { await server.close() }
 }
