@@ -1,6 +1,5 @@
 """Локальный каталог черновиков, без публикации и запросов на площадки."""
 
-from datetime import datetime, timezone
 from typing import Annotated
 from uuid import UUID, uuid4
 
@@ -10,7 +9,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.dependencies import get_db_session
 from core.middleware import auth_middle
-from models.subscription_model import SubscriptionStatus
 from schemas.catalog import (
     CatalogActivationCommand, CatalogActivationPreview, CatalogActivationResult, CatalogArchivePreview, CatalogArchiveResult, CatalogDeletePreview, CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch,
     CatalogDraftQuery, CatalogDraftResult,
@@ -18,13 +16,11 @@ from schemas.catalog import (
     CatalogPageQuery, CatalogProductResult, CatalogProductRevisionPage, CatalogProductVersionCommand, CatalogSoftDeleteResult,
 )
 from services.catalog_draft_service import (
-    CatalogDraftError, activate_catalog_draft, archive_catalog_draft, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
+    CatalogDraftError, activate_catalog_draft, catalog_list_limit_types, has_catalog_tariff_access, archive_catalog_draft, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
     list_catalog_offer_drafts, list_catalog_offer_revisions, list_catalog_product_revisions,
     preview_catalog_draft_activation, preview_catalog_draft_archive, preview_catalog_draft_delete,
     read_catalog_product, restore_catalog_draft, soft_delete_catalog_draft, update_catalog_draft, update_catalog_offer_draft,
 )
-from services.subscription_service import get_active_subscription
-from services.tariff_service import get_limit, get_tariff_by_id, is_system_tariff
 from settings import config
 from utils.responce_helps import response_error
 
@@ -58,18 +54,8 @@ async def _catalog_actor_with_limits(
         user_id = UUID(str(identity.get("sub")))
     except (ValueError, TypeError):
         raise HTTPException(status_code=401, detail="Недействительная сессия") from None
-    subscription = await get_active_subscription(session, user_id)
-    if (
-        subscription is not None
-        and subscription.status == SubscriptionStatus.ACTIVE
-        and subscription.current_period_start <= datetime.now(timezone.utc)
-    ):
-        tariff = await get_tariff_by_id(session, subscription.tariff_id)
-        if tariff is not None and tariff.is_active and not is_system_tariff(tariff):
-            for limit_type in limit_types:
-                allowed = await get_limit(session, tariff.id, limit_type)
-                if allowed is not None and allowed.limit_value > 0:
-                    return user_id
+    if await has_catalog_tariff_access(session, user_id, limit_types):
+        return user_id
     raise HTTPException(
         status_code=403,
         detail={"code": "CATALOG_FORBIDDEN", "message": "Тариф не разрешает доступ к каталогу"},
@@ -90,13 +76,7 @@ async def _catalog_list_actor(
     session: AsyncSession = Depends(get_db_session, scope="function"),
 ) -> UUID:
     # Право просмотра не наследуется командами; прежний доступ редактора сохранён.
-    limit_types = tuple(
-        name for name, enabled in (
-            ("catalog_write", config.CATALOG_DRAFT_WRITE_ENABLED),
-            ("catalog_read", config.CATALOG_READ_ENABLED),
-        ) if enabled
-    )
-    return await _catalog_actor_with_limits(request, session, limit_types)
+    return await _catalog_actor_with_limits(request, session, catalog_list_limit_types())
 
 
 def _draft_error(exc: CatalogDraftError) -> JSONResponse:
