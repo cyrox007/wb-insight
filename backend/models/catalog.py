@@ -4,8 +4,8 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
-    CheckConstraint, Computed, DateTime, ForeignKeyConstraint, Index, Integer, String,
-    Text, UniqueConstraint, Uuid, func,
+    Boolean, CheckConstraint, Computed, DateTime, ForeignKeyConstraint, Index, Integer, String,
+    Text, UniqueConstraint, Uuid, false, func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -122,3 +122,64 @@ class CatalogOfferRevision(Database.Base):
     action: Mapped[str] = mapped_column(String(32))
     snapshot: Mapped[dict] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class CatalogAttributeDefinition(Database.Base):
+    """Справочник характеристик продавца, независимо от карточек и площадок."""
+
+    __tablename__ = "catalog_attribute_definitions"
+    __table_args__ = (
+        UniqueConstraint("user_id", "id", name="uq_catalog_attribute_definitions_owner_id"),
+        UniqueConstraint("user_id", "slug", name="uq_catalog_attribute_definitions_owner_slug"),
+        ForeignKeyConstraint(
+            ("user_id", "account_kind"), ("users.id", "users.account_kind"),
+            name="fk_catalog_attribute_definitions_seller",
+        ),
+        CheckConstraint("account_kind = 'seller'", name="ck_catalog_attribute_definitions_seller"),
+        CheckConstraint("slug = btrim(slug) AND slug <> ''", name="ck_catalog_attribute_definitions_slug"),
+        CheckConstraint(
+            "type IN ('string', 'enum', 'number', 'boolean', 'color', 'date')",
+            name="ck_catalog_attribute_definitions_type",
+        ),
+        CheckConstraint("NOT is_variant_axis OR NOT multiple", name="ck_catalog_attribute_definitions_axis_single"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(Uuid)
+    account_kind: Mapped[str] = mapped_column(String(20), server_default="seller")
+    slug: Mapped[str] = mapped_column(String(128))
+    type: Mapped[str] = mapped_column(String(10))
+    unit: Mapped[str | None] = mapped_column(String(32))
+    required: Mapped[bool] = mapped_column(Boolean, server_default=false())
+    multiple: Mapped[bool] = mapped_column(Boolean, server_default=false())
+    allow_custom: Mapped[bool] = mapped_column(Boolean, server_default=false())
+    is_variant_axis: Mapped[bool] = mapped_column(Boolean, server_default=false())
+    sort_order: Mapped[int] = mapped_column(Integer, server_default="0")
+
+
+class CatalogAttributeOption(Database.Base):
+    """Вариант значения принадлежит одной характеристике того же продавца."""
+
+    __tablename__ = "catalog_attribute_options"
+    __table_args__ = (
+        UniqueConstraint("user_id", "attribute_id", "id", name="uq_catalog_attribute_options_owner_attr_id"),
+        UniqueConstraint("user_id", "attribute_id", "code", name="uq_catalog_attribute_options_owner_attr_code"),
+        ForeignKeyConstraint(
+            ("user_id", "attribute_id"),
+            ("catalog_attribute_definitions.user_id", "catalog_attribute_definitions.id"),
+            name="fk_catalog_attribute_options_owner_attribute",
+        ),
+        CheckConstraint("code = btrim(code) AND code <> ''", name="ck_catalog_attribute_options_code"),
+        CheckConstraint("btrim(label) <> ''", name="ck_catalog_attribute_options_label"),
+        CheckConstraint(
+            "color_hex IS NULL OR color_hex ~ '^#[0-9A-Fa-f]{6}$'",
+            name="ck_catalog_attribute_options_color_hex",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(Uuid)
+    attribute_id: Mapped[UUID] = mapped_column(Uuid)
+    code: Mapped[str] = mapped_column(String(128))
+    label: Mapped[str] = mapped_column(String(255))
+    color_hex: Mapped[str | None] = mapped_column(String(7))
