@@ -8,8 +8,16 @@ import BaseButton from '@/components/UI/Buttons/BaseButton.vue'
 const props = defineProps({
   productId: { type: String, required: true },
   history: Boolean,
+  offerId: { type: String, default: '' },
+  offerSku: { type: String, default: '' },
 })
-const labels = props.history ? {
+const showHistory = props.history || Boolean(props.offerId)
+const labels = props.offerId ? {
+  region: 'История SKU: ' + props.offerSku, heading: 'История SKU', open: 'Показать историю SKU',
+  loading: 'Загрузка истории SKU', denied: 'История SKU недоступна', error: 'Не удалось загрузить историю SKU',
+  empty: 'У предложения пока нет истории', emptyPage: 'На этой странице нет версий SKU',
+  list: 'Версии SKU', pages: 'Страницы истории SKU',
+} : props.history ? {
   region: 'История черновика', heading: 'История черновика', open: 'Показать историю',
   loading: 'Загрузка истории', denied: 'История недоступна', error: 'Не удалось загрузить историю',
   empty: 'У черновика пока нет истории', emptyPage: 'На этой странице нет версий',
@@ -26,9 +34,9 @@ const actions = new Map([
   ['soft_delete', 'Удаление черновика'], ['restore_soft_delete', 'Восстановление черновика'],
 ])
 function validItem(item) {
-  return props.history
+  return showHistory
     ? Number.isInteger(item?.version) && item.version > 0 && typeof item.action === 'string'
-    : item?.product_id === props.productId && item.status === 'draft' && typeof item.sku === 'string'
+    : item?.product_id === props.productId && typeof item.id === 'string' && item.id !== '' && item.status === 'draft' && typeof item.sku === 'string'
 }
 const limit = 30
 const maxOffset = 10000
@@ -52,7 +60,10 @@ async function load(nextOffset) {
   items.value = null
   try {
     const read = props.history ? CatalogServices.listRevisions : CatalogServices.listOffers
-    const { data } = await read(props.productId, { limit, offset: nextOffset }, request.signal)
+    const params = { limit, offset: nextOffset }
+    const { data } = props.offerId
+      ? await CatalogServices.listOfferRevisions(props.productId, props.offerId, params, request.signal)
+      : await read(props.productId, params, request.signal)
     if (request.signal.aborted) return
     if (!Array.isArray(data?.items) || !data.items.every(validItem)) throw new Error('Unexpected draft records')
     items.value = data.items
@@ -91,13 +102,17 @@ onBeforeUnmount(() => current?.abort())
     <template v-else>
       <p v-if="!items.length" role="status">{{ offset ? labels.emptyPage : labels.empty }}</p>
       <ul v-else :aria-label="labels.list">
-        <li v-for="item in items" :key="history ? item.version : item.id">
-          <template v-if="history">
+        <li v-for="item in items" :key="showHistory ? item.version : item.id">
+          <template v-if="showHistory">
             <strong>Версия {{ item.version }} · {{ actions.get(item.action) ?? 'Другое изменение' }}</strong>
             <time v-if="item.created_at" :datetime="item.created_at">{{ DateTransform.formatDate(item.created_at) }}</time>
-            <span v-if="item.snapshot?.title">Название: {{ item.snapshot.title }}</span>
+            <span v-if="offerId && item.snapshot?.sku">SKU: {{ item.snapshot.sku }}</span>
+            <span v-else-if="!offerId && item.snapshot?.title">Название: {{ item.snapshot.title }}</span>
           </template>
-          <template v-else>SKU: {{ item.sku }}</template>
+          <template v-else>
+            <span>SKU: {{ item.sku }}</span>
+            <slot name="offer-actions" :offer="item" />
+          </template>
         </li>
       </ul>
       <nav
@@ -118,6 +133,7 @@ onBeforeUnmount(() => current?.abort())
 .draft-records:focus-visible { outline: 2px solid var(--secondary-color); outline-offset: 3px; }
 .draft-records ul { padding-inline-start: 24px; overflow-wrap: anywhere; }
 .draft-records li { display: list-item; border: 0; padding: 2px 0; }
+.draft-records :deep(.draft-records) { padding-inline-start: 4px; }
 .draft-records li :is(time, span) { display: block; }
 .draft-record-pages { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 </style>

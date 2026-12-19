@@ -362,7 +362,11 @@ onBeforeUnmount(() => {
                     variant="outline"
                     @click="startEdit"
                   >Редактировать черновик</BaseButton>
-                  <DraftRecordList v-if="draftDetails?.kind === 'simple'" :product-id="item.id" />
+                  <DraftRecordList v-if="draftDetails?.kind === 'simple'" :product-id="item.id">
+                    <template #offer-actions="{ offer }">
+                      <DraftRecordList :product-id="item.id" :offer-id="offer.id" :offer-sku="offer.sku" />
+                    </template>
+                  </DraftRecordList>
                   <DraftRecordList v-if="draftDetails?.kind === 'simple'" :product-id="item.id" history />
                   <section
                     v-if="draftDetails?.status === 'draft' && draftDetails.kind === 'simple' && Number.isInteger(draftDetails.version) && draftDetails.version > 0"

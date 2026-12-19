@@ -16,6 +16,7 @@ try {
       const detailCalls = []
       const createCalls = []
       const offerCalls = []
+      const offerHistoryCalls = []
       const historyCalls = []
       const archivePreviewCalls = []
       const archiveWrites = []
@@ -115,6 +116,18 @@ try {
           return route.fulfill({ json: {
             items: params.offset === '0' ? [{ id: 'offer-1', product_id: 'first', sku: 'SKU-' + 'Я'.repeat(124), status: 'draft' }] : [],
             offset: Number(params.offset), limit: 30, has_more: params.offset === '0',
+          } })
+        }
+        if (width === 360 && endpoint === 'GET /api/catalog/products/first/offers/offer-1/revisions') {
+          const params = Object.fromEntries(url.searchParams)
+          offerHistoryCalls.push(params)
+          if (offerHistoryCalls.length === 1) return route.fulfill({ status: 503 })
+          const first = params.offset === '0'
+          return route.fulfill({ json: {
+            items: [first
+              ? { version: 31, action: 'edit', created_at: '2026-01-02T10:00:00Z', snapshot: { sku: 'CURRENT-SKU', sku_normalized: 'DO-NOT-SHOW', status: 'draft' } }
+              : { version: 1, action: 'create', snapshot: { sku: 'ORIGINAL-SKU', status: 'draft' } }],
+            offset: Number(params.offset), limit: 30, has_more: first,
           } })
         }
         if (endpoint === 'GET /api/catalog/products/first/revisions') {
@@ -242,7 +255,21 @@ try {
           await expect(offers.getByText('Не удалось загрузить предложения')).toBeVisible()
           await expect(offers).toBeFocused()
           await offers.getByRole('button', { name: 'Повторить' }).press('Enter')
-          await expect(offers.getByRole('list', { name: 'SKU предложений' })).toHaveText('SKU: SKU-' + 'Я'.repeat(124))
+          await expect(offers.getByRole('list', { name: 'SKU предложений' })).toContainText('SKU: SKU-' + 'Я'.repeat(124))
+          const skuHistory = offers.getByRole('region', { name: 'История SKU: SKU-' + 'Я'.repeat(124) })
+          const openSkuHistory = skuHistory.getByRole('button', { name: 'Показать историю SKU' })
+          await expect(openSkuHistory).toBeVisible()
+          assert.deepEqual(offerHistoryCalls, [])
+          await openSkuHistory.press('Enter')
+          await expect(skuHistory).toContainText('Не удалось загрузить историю SKU')
+          await skuHistory.getByRole('button', { name: 'Повторить' }).press('Enter')
+          await expect(skuHistory.getByRole('list', { name: 'Версии SKU' })).toContainText('Версия 31 · Изменение')
+          await expect(skuHistory).toContainText('SKU: CURRENT-SKU')
+          await expect(skuHistory).not.toContainText('DO-NOT-SHOW')
+          await expect(skuHistory).toBeFocused()
+          await skuHistory.getByRole('button', { name: 'Далее' }).press('Enter')
+          await expect(skuHistory).toContainText('SKU: ORIGINAL-SKU')
+          assert.deepEqual(offerHistoryCalls, ['0', '0', '30'].map(offset => ({ limit: '30', offset })))
           assert.equal(await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth)), 0)
           await offerNav.getByRole('button', { name: 'Далее' }).press('Enter')
           await expect(offers.getByText('На этой странице нет предложений')).toBeVisible()
