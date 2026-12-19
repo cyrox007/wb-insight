@@ -125,6 +125,16 @@ try {
             offset: Number(params.offset), limit: 30, has_more: params.offset === '0',
           } })
         }
+        if (width === 768 && endpoint === 'GET /api/catalog/products/second/offers/group-offer-1/revisions') {
+          offerHistoryCalls.push(Object.fromEntries(url.searchParams))
+          return route.fulfill({ json: {
+            items: [
+              { version: 2, action: 'edit', snapshot: { sku: 'GROUP-SKU-1', sku_normalized: 'DO-NOT-SHOW-GROUP' } },
+              { version: 1, action: 'create', snapshot: { sku: 'ORIGINAL-GROUP-SKU' } },
+            ],
+            offset: 0, limit: 30, has_more: false,
+          } })
+        }
         if (width === 360 && endpoint === 'GET /api/catalog/products/first/offers/offer-1/revisions') {
           const params = Object.fromEntries(url.searchParams)
           offerHistoryCalls.push(params)
@@ -395,8 +405,21 @@ try {
         await expect(groupSkus).toContainText('SKU: GROUP-SKU-1')
         await expect(groupSkus).toContainText('SKU: GROUP-SKU-2')
         await expect(groupSkus).not.toContainText('group-offer-')
-        await expect(offers.getByRole('button', { name: 'Показать историю SKU' })).toHaveCount(0)
         await expect(offers).toBeFocused()
+        assert.deepEqual(offerHistoryCalls, [])
+        const groupHistory = offers.getByRole('region', { name: 'История SKU: GROUP-SKU-1', exact: true })
+        const siblingHistory = offers.getByRole('region', { name: 'История SKU: GROUP-SKU-2', exact: true })
+        await groupHistory.getByRole('button', { name: 'Показать историю SKU' }).press('Enter')
+        const skuRevisions = groupHistory.getByRole('list', { name: 'Версии SKU' })
+        await expect(skuRevisions.getByRole('listitem')).toHaveCount(2)
+        await expect(skuRevisions.getByRole('listitem').nth(0)).toContainText('SKU: GROUP-SKU-1')
+        await expect(skuRevisions.getByRole('listitem').nth(1)).toContainText('SKU: ORIGINAL-GROUP-SKU')
+        await expect(skuRevisions).not.toContainText('DO-NOT-SHOW-GROUP')
+        await expect(groupHistory).toBeFocused()
+        await expect(siblingHistory.getByRole('list')).toHaveCount(0)
+        await expect(siblingHistory.getByRole('button', { name: 'Показать историю SKU' })).toBeVisible()
+        assert.deepEqual(offerHistoryCalls, [{ limit: '30', offset: '0' }])
+        assert.deepEqual(historyCalls, [])
         await nextDraft.press('Enter')
         assert.equal(offerCalls.length, 3)
         await expect(results).not.toBeFocused()
