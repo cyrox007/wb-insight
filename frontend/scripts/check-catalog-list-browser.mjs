@@ -83,7 +83,7 @@ try {
             } })
           }
           return route.fulfill({ json: {
-            items: filtered ? [] : [{ id: second ? 'second' : 'first', title: name, kind: 'simple', status: 'draft' }, ...(created && !archived && !second ? [{ id: 'new-simple', title: createCalls[0].title, kind: 'simple', status: 'draft' }] : [])],
+            items: filtered ? [] : [{ id: second ? 'second' : 'first', title: name, kind: width === 768 && second ? 'variable' : 'simple', status: 'draft' }, ...(created && !archived && !second ? [{ id: 'new-simple', title: createCalls[0].title, kind: 'simple', status: 'draft' }] : [])],
             offset: Number(params.offset), limit: 30, has_more: !second && !filtered,
           } })
         }
@@ -108,7 +108,13 @@ try {
             return route.fulfill({ json: { items: [{ id: 'stale', product_id: 'second', sku: 'STALE', status: 'draft' }] } })
           }
           if (offerCalls.length === 2) return route.fulfill({ status: 403 })
-          return route.fulfill({ json: { items: [], offset: 0, limit: 30, has_more: false } })
+          return route.fulfill({ json: {
+            items: [
+              { id: 'group-offer-1', product_id: 'second', sku: 'GROUP-SKU-1', status: 'draft' },
+              { id: 'group-offer-2', product_id: 'second', sku: 'GROUP-SKU-2', status: 'draft' },
+            ],
+            offset: 0, limit: 30, has_more: false,
+          } })
         }
         if (endpoint === 'GET /api/catalog/products/first/offers') {
           const params = Object.fromEntries(url.searchParams)
@@ -216,7 +222,7 @@ try {
           if (id === 'new-simple' && created) return route.fulfill({ json: { id, status: 'draft', ...createCalls[0], ...editorChanges, version: editorDraftVersion } })
           if (width === 768 && id === 'first') await pendingDetail
           return route.fulfill({ json: {
-            id, kind: 'simple', status: 'draft', version: 1, description: 'Описание ' + id, brand: 'Бренд стенда', manufacturer: null,
+            id, kind: width === 768 && id === 'second' ? 'variable' : 'simple', status: 'draft', version: 1, description: 'Описание ' + id, brand: 'Бренд стенда', manufacturer: null,
           } })
         }
         unexpected.push(endpoint)
@@ -367,6 +373,9 @@ try {
         await expect(page.getByText('Описание first', { exact: true })).toHaveCount(0)
         await expect(page.getByText('Описание second', { exact: true })).toBeVisible()
         const offers = page.getByRole('region', { name: 'Торговые предложения черновика' })
+        assert.deepEqual(offerCalls, [])
+        await expect(page.getByRole('button', { name: 'Редактировать черновик' })).toHaveCount(0)
+        await expect(page.getByRole('region', { name: 'История черновика' })).toHaveCount(0)
         await offers.getByRole('button', { name: 'Показать SKU' }).press('Enter')
         await expect.poll(() => offerCalls.length).toBe(1)
         const aborted = page.waitForEvent('requestfailed', request => new URL(request.url()).pathname.endsWith('/second/offers'))
@@ -381,7 +390,13 @@ try {
         await nextDraft.press('Enter')
         await nextDraft.press('Enter')
         await offers.getByRole('button', { name: 'Показать SKU' }).press('Enter')
-        await expect(offers.getByText('В черновике пока нет предложений')).toBeVisible()
+        const groupSkus = offers.getByRole('list', { name: 'SKU предложений' })
+        await expect(groupSkus.getByRole('listitem')).toHaveCount(2)
+        await expect(groupSkus).toContainText('SKU: GROUP-SKU-1')
+        await expect(groupSkus).toContainText('SKU: GROUP-SKU-2')
+        await expect(groupSkus).not.toContainText('group-offer-')
+        await expect(offers.getByRole('button', { name: 'Показать историю SKU' })).toHaveCount(0)
+        await expect(offers).toBeFocused()
         await nextDraft.press('Enter')
         assert.equal(offerCalls.length, 3)
         await expect(results).not.toBeFocused()
