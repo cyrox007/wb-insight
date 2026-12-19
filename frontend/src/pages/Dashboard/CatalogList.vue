@@ -86,6 +86,7 @@ function startEdit() {
 }
 
 async function finishCreate(title, { refreshDrafts = false } = {}) {
+  const cancelledEdit = title === undefined && !refreshDrafts ? editing.value : null
   const createAction = {
     simple: createSimpleAction,
     variable: createGroupAction,
@@ -104,7 +105,16 @@ async function finishCreate(title, { refreshDrafts = false } = {}) {
     await applyFilters()
   }
   await nextTick()
-  if (document.activeElement === document.body) createAction?.value?.$el.focus()
+  if (document.activeElement !== document.body) return
+  if (cancelledEdit) {
+    // The edit control was inside the collapsed detail, so return to its row's opener.
+    const controls = CSS.escape(`draft-details-${cancelledEdit.id}`)
+    const opener = results.value?.querySelector(`button[aria-controls="${controls}"]`)
+    const target = opener ?? results.value ?? pageTitle.value
+    target?.focus()
+  } else {
+    createAction?.value?.$el.focus()
+  }
 }
 
 function supportsDraftPreview(product, type) {
