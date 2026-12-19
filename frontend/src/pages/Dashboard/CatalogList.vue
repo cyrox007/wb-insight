@@ -382,7 +382,6 @@ onBeforeUnmount(() => {
                   >
                     <template #offer-actions="{ offer }">
                       <DraftRecordList
-                        v-if="draftDetails?.kind === 'simple'"
                         :product-id="item.id"
                         :offer-id="offer.id"
                         :offer-sku="offer.sku"
