@@ -15,12 +15,15 @@ try {
       const unexpected = []
       const detailCalls = []
       const createCalls = []
+      const offerCalls = []
       let created = false
       let editorDraftVersion = 1
       let editorChanges = {}
       const editCalls = []
       const canOpenDraft = [360, 390, 768].includes(width)
       let releaseDetail
+      let releaseOffers
+      const pendingOffers = new Promise(resolve => { releaseOffers = resolve })
       const pendingDetail = new Promise(resolve => { releaseDetail = resolve })
       await context.route('**/*', async route => {
         const request = route.request()
@@ -77,6 +80,24 @@ try {
             json: { id: 'new-simple', status: 'draft', ...createCalls[0], ...editorChanges, version: editorDraftVersion },
           })
         }
+        if (width === 768 && endpoint === 'GET /api/catalog/products/second/offers') {
+          offerCalls.push(Object.fromEntries(url.searchParams))
+          if (offerCalls.length === 1) {
+            await pendingOffers
+            return route.fulfill({ json: { items: [{ id: 'stale', product_id: 'second', sku: 'STALE', status: 'draft' }] } })
+          }
+          if (offerCalls.length === 2) return route.fulfill({ status: 403 })
+          return route.fulfill({ json: { items: [], offset: 0, limit: 30, has_more: false } })
+        }
+        if (endpoint === 'GET /api/catalog/products/first/offers') {
+          const params = Object.fromEntries(url.searchParams)
+          offerCalls.push(params)
+          if (offerCalls.length === 1) return route.fulfill({ status: 503 })
+          return route.fulfill({ json: {
+            items: params.offset === '0' ? [{ id: 'offer-1', product_id: 'first', sku: 'SKU-' + 'Я'.repeat(124), status: 'draft' }] : [],
+            offset: Number(params.offset), limit: 30, has_more: params.offset === '0',
+          } })
+        }
         if (endpoint.startsWith('GET /api/catalog/products/')) {
           const id = url.pathname.split('/').at(-1)
           detailCalls.push(id)
@@ -84,7 +105,7 @@ try {
           if (id === 'new-simple' && created) return route.fulfill({ json: { id, status: 'draft', ...createCalls[0], ...editorChanges, version: editorDraftVersion } })
           if (width === 768 && id === 'first') await pendingDetail
           return route.fulfill({ json: {
-            id, status: 'draft', description: 'Описание ' + id, brand: 'Бренд стенда', manufacturer: null,
+            id, kind: 'simple', status: 'draft', description: 'Описание ' + id, brand: 'Бренд стенда', manufacturer: null,
           } })
         }
         unexpected.push(endpoint)
@@ -114,6 +135,22 @@ try {
         if (width === 360) {
           await expect(page.getByText('Описание first', { exact: true })).toBeVisible()
           await expect(page.getByText('Бренд стенда', { exact: true })).toBeVisible()
+          const offers = page.getByRole('region', { name: 'Торговые предложения черновика' })
+          const offerNav = offers.getByRole('navigation', { name: 'Страницы предложений' })
+          assert.deepEqual(offerCalls, []) // Expanding product metadata does not fetch offers.
+          await offers.getByRole('button', { name: 'Показать SKU' }).press('Enter')
+          await expect(offers.getByText('Не удалось загрузить предложения')).toBeVisible()
+          await expect(offers).toBeFocused()
+          await offers.getByRole('button', { name: 'Повторить' }).press('Enter')
+          await expect(offers.getByRole('list', { name: 'SKU предложений' })).toHaveText('SKU: SKU-' + 'Я'.repeat(124))
+          assert.equal(await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth)), 0)
+          await offerNav.getByRole('button', { name: 'Далее' }).press('Enter')
+          await expect(offers.getByText('На этой странице нет предложений')).toBeVisible()
+          await expect(offers).toBeFocused()
+          await expect(offerNav.getByRole('button', { name: 'Далее' })).toBeDisabled()
+          await offerNav.getByRole('button', { name: 'Назад' }).press('Enter')
+          await expect(offers.getByRole('list', { name: 'SKU предложений' })).toBeVisible()
+          assert.deepEqual(offerCalls, ['0', '0', '30', '0'].map(offset => ({ limit: '30', offset })))
           assert.equal(await list.evaluate(element => element.scrollWidth - element.clientWidth), 0)
         } else if (width === 768) {
           await expect(page.getByText('Загрузка сведений…', { exact: true })).toBeVisible()
@@ -130,6 +167,8 @@ try {
       } else {
         await expect(detailsButton).toHaveCount(0)
       }
+      await expect(page.getByRole('region', { name: 'Торговые предложения черновика' })).toHaveCount(0)
+      if (width !== 360) assert.deepEqual(offerCalls, [])
       const results = page.getByRole('region', { name: 'Результаты каталога' })
       const nav = page.getByRole('navigation', { name: 'Страницы товаров' })
       await nav.getByRole('button', { name: 'Далее' }).press('Enter')
@@ -142,7 +181,24 @@ try {
         releaseDetail()
         await expect(page.getByText('Описание first', { exact: true })).toHaveCount(0)
         await expect(page.getByText('Описание second', { exact: true })).toBeVisible()
+        const offers = page.getByRole('region', { name: 'Торговые предложения черновика' })
+        await offers.getByRole('button', { name: 'Показать SKU' }).press('Enter')
+        await expect.poll(() => offerCalls.length).toBe(1)
+        const aborted = page.waitForEvent('requestfailed', request => new URL(request.url()).pathname.endsWith('/second/offers'))
         await nextDraft.press('Enter')
+        await aborted
+        releaseOffers()
+        await expect(offers).toHaveCount(0)
+        await nextDraft.press('Enter')
+        await offers.getByRole('button', { name: 'Показать SKU' }).press('Enter')
+        await expect(offers.getByText('Предложения недоступны')).toBeVisible()
+        await expect(offers.getByText('STALE')).toHaveCount(0)
+        await nextDraft.press('Enter')
+        await nextDraft.press('Enter')
+        await offers.getByRole('button', { name: 'Показать SKU' }).press('Enter')
+        await expect(offers.getByText('В черновике пока нет предложений')).toBeVisible()
+        await nextDraft.press('Enter')
+        assert.equal(offerCalls.length, 3)
         await expect(results).not.toBeFocused()
         // Имитируем возвращение к результатам перед продолжением основного сценария.
         await results.focus()
@@ -165,7 +221,7 @@ try {
         { offset: '0', limit: '30', status: 'draft' },
         { offset: '0', limit: '30', status: 'archived', kind: 'fixed_bundle', q: 'SKU-123' },
       ])
-      assert.deepEqual(detailCalls, width === 768 ? ['first', 'second'] : canOpenDraft ? ['first'] : [])
+      assert.deepEqual(detailCalls, width === 768 ? ['first', 'second', 'second', 'second'] : canOpenDraft ? ['first'] : [])
       const createButton = page.getByRole('button', { name: 'Создать простой товар' })
       if (!canOpenDraft) await expect(createButton).toHaveCount(0)
       if ([360, 390, 768].includes(width)) {
