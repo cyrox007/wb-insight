@@ -7,7 +7,7 @@ import FormMessage from '@/components/UI/FormMessage.vue'
 
 const props = defineProps({
   draft: Object,
-  createKind: { type: String, default: 'simple', validator: kind => ['simple', 'variable', 'fixed_bundle'].includes(kind) },
+  createKind: { type: String, default: 'simple', validator: kind => ['simple', 'variable', 'fixed_bundle', 'variable_bundle'].includes(kind) },
 })
 const emit = defineEmits(['cancel', 'created'])
 const baseline = ref(props.draft)
@@ -16,6 +16,7 @@ const headings = {
   simple: { create: 'Новый простой товар', edit: 'Редактирование черновика' },
   variable: { create: 'Новая группа ТП', edit: 'Основные данные группы ТП' },
   fixed_bundle: { create: 'Новый фиксированный комплект', edit: 'Основные данные комплекта' },
+  variable_bundle: { create: 'Новый вариативный комплект', edit: 'Основные данные вариативного комплекта' },
 }
 const heading = computed(() => headings[draftKind]?.[props.draft ? 'edit' : 'create'])
 const title = ref(props.draft?.title ?? '')
@@ -183,6 +184,7 @@ async function save() {
     <h2 id="simple-draft-title">{{ heading }}</h2>
     <p v-if="draftKind === 'variable'">Здесь сохраняются только общие данные черновика. Оси и комбинации не настраиваются в этой форме.</p>
     <p v-if="draftKind === 'fixed_bundle'">Здесь сохраняются только общие данные черновика. Состав комплекта не настраивается в этой форме.</p>
+    <p v-if="draftKind === 'variable_bundle'">Здесь сохраняются только общие данные черновика. Слоты, допустимые предложения и комбинации не настраиваются в этой форме.</p>
     <label for="simple-draft-name">Название товара</label>
     <input
       id="simple-draft-name"
