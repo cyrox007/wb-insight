@@ -30,6 +30,9 @@ try {
       let editorDraftVersion = 1
       let editorChanges = {}
       const editCalls = []
+      const groupCreateCalls = []
+      const groupEditCalls = []
+      let createdGroup = null
       const canOpenDraft = [360, 390, 768].includes(width)
       let releaseDetail
       let releaseOffers
@@ -53,6 +56,11 @@ try {
         if (endpoint.startsWith('GET /api/dashboard/')) return route.fulfill({ json: { stats: {} } })
         if (endpoint === 'POST /api/catalog/products') {
           const data = request.postDataJSON()
+          if (width === 768 && data.kind === 'variable') {
+            groupCreateCalls.push(data)
+            createdGroup = { ...data, id: 'new-group', status: 'draft', version: 1 }
+            return route.fulfill({ status: 201, json: createdGroup })
+          }
           createCalls.push(data)
           if (width === 768) {
             created = true // The API saved the draft, but the browser never received its response.
@@ -83,9 +91,22 @@ try {
             } })
           }
           return route.fulfill({ json: {
-            items: filtered ? [] : [{ id: second ? 'second' : 'first', title: name, kind: width === 768 && second ? 'variable' : 'simple', status: 'draft' }, ...(created && !archived && !second ? [{ id: 'new-simple', title: createCalls[0].title, kind: 'simple', status: 'draft' }] : [])],
+            items: filtered ? [] : [{ id: second ? 'second' : 'first', title: name, kind: width === 768 && second ? 'variable' : 'simple', status: 'draft' }, ...(created && !archived && !second ? [{ id: 'new-simple', title: createCalls[0].title, kind: 'simple', status: 'draft' }] : []), ...(createdGroup && !second ? [createdGroup] : [])],
             offset: Number(params.offset), limit: 30, has_more: !second && !filtered,
           } })
+        }
+        if (width === 768 && endpoint === 'PATCH /api/catalog/products/new-group') {
+          const data = request.postDataJSON()
+          groupEditCalls.push(data)
+          if (groupEditCalls.length === 1) {
+            createdGroup = { ...createdGroup, version: 2, manufacturer: 'Изготовитель с сервера' }
+            return route.fulfill({ status: 409, json: { code: 'VERSION_CONFLICT' } })
+          }
+          createdGroup = { ...createdGroup, title: data.title, version: 3 }
+          return route.fulfill({ json: createdGroup })
+        }
+        if (width === 768 && endpoint === 'GET /api/catalog/products/new-group') {
+          return route.fulfill({ json: createdGroup })
         }
         if (endpoint === 'PATCH /api/catalog/products/new-simple' && width === 360) {
           const data = request.postDataJSON()
@@ -395,6 +416,7 @@ try {
         const offers = page.getByRole('region', { name: 'Торговые предложения черновика' })
         assert.deepEqual(offerCalls, [])
         await expect(page.getByRole('button', { name: 'Редактировать черновик' })).toHaveCount(0)
+        await expect(page.getByRole('button', { name: 'Редактировать данные группы' })).toBeVisible()
         await expect(page.getByRole('region', { name: 'История черновика' })).toBeVisible()
         assert.deepEqual(historyCalls, [])
         await offers.getByRole('button', { name: 'Показать SKU' }).press('Enter')
@@ -646,6 +668,61 @@ try {
         } else {
           await expect(archivedDetails).toHaveCount(0)
         }
+      }
+      const createGroup = page.getByRole('button', { name: 'Создать группу ТП', exact: true })
+      if (!canOpenDraft) await expect(createGroup).toHaveCount(0)
+      if (width === 768) {
+        await createGroup.press('Enter')
+        const groupForm = page.getByRole('form', { name: 'Новая группа ТП' })
+        const groupTitle = groupForm.getByLabel('Название товара')
+        const groupSave = groupForm.getByRole('button', { name: 'Сохранить черновик' })
+        await expect(groupTitle).toBeFocused()
+        await expect(groupForm).toContainText('Оси и комбинации не настраиваются')
+        await groupTitle.fill('  Синтетическая группа  ')
+        await groupForm.getByLabel('Бренд (необязательно)').fill('  Бренд группы  ')
+        page.once('dialog', d => d.dismiss())
+        await groupSave.press('Enter')
+        assert.deepEqual(groupCreateCalls, [])
+        page.once('dialog', d => d.accept())
+        await groupSave.press('Enter')
+        await expect(list).toContainText('Синтетическая группа')
+        await expect(createGroup).toBeFocused()
+        assert.deepEqual(groupCreateCalls, [{ kind: 'variable', title: 'Синтетическая группа', brand: 'Бренд группы' }])
+
+        const openGroup = name => list.getByRole('button', { name: 'Сведения о черновике: ' + name, exact: true })
+        await openGroup('Синтетическая группа').press('Enter')
+        await expect(list).toContainText('Бренд группы')
+        await expect(list.getByRole('button', { name: 'Проверить готовность' })).toHaveCount(0)
+        await list.getByRole('button', { name: 'Редактировать данные группы', exact: true }).press('Enter')
+        const editGroup = page.getByRole('form', { name: 'Основные данные группы ТП' })
+        const name = editGroup.getByLabel('Название товара')
+        const saveGroup = editGroup.getByRole('button', { name: 'Сохранить черновик' })
+        await expect(name).toHaveValue('Синтетическая группа')
+        await expect(name).toBeFocused()
+        await name.fill('Моя группа после правки')
+        page.once('dialog', d => d.dismiss())
+        await saveGroup.press('Enter')
+        assert.deepEqual(groupEditCalls, [])
+        page.once('dialog', d => d.accept())
+        await saveGroup.press('Enter')
+        await expect(editGroup.getByRole('heading', { name: 'Сравнение изменений' })).toBeFocused()
+        await expect(editGroup).toContainText('Сейчас на сервере: Синтетическая группа')
+        await expect(name).toHaveValue('Моя группа после правки')
+        await editGroup.getByRole('button', { name: 'Продолжить с актуальной версией' }).press('Enter')
+        await expect(editGroup.getByLabel('Производитель (необязательно)')).toHaveValue('Изготовитель с сервера')
+        assert.equal(groupEditCalls.length, 1)
+        page.once('dialog', d => d.accept())
+        await saveGroup.press('Enter')
+        await expect(openGroup('Моя группа после правки')).toBeVisible()
+        assert.deepEqual(groupEditCalls, [
+          { expected_version: 1, title: 'Моя группа после правки' },
+          { expected_version: 2, title: 'Моя группа после правки' },
+        ])
+        await openGroup('Моя группа после правки').press('Enter')
+        await expect(list).toContainText('Изготовитель с сервера')
+        await expect(list).toContainText('Группа торговых предложений · Черновик')
+        assert.equal(offerCalls.length, 3) // Only the earlier explicit group-offer scenario.
+        assert.equal(await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth)), 0)
       }
       assert.deepEqual(unexpected, [])
     } finally {

@@ -5,9 +5,14 @@ import CatalogServices from '@/API/Dashboard/CatalogServices.js'
 import BaseButton from '@/components/UI/Buttons/BaseButton.vue'
 import FormMessage from '@/components/UI/FormMessage.vue'
 
-const props = defineProps({ draft: Object })
+const props = defineProps({
+  draft: Object,
+  createKind: { type: String, default: 'simple', validator: kind => kind === 'simple' || kind === 'variable' },
+})
 const emit = defineEmits(['cancel', 'created'])
 const baseline = ref(props.draft)
+const draftKind = props.draft?.kind ?? props.createKind
+const isGroup = draftKind === 'variable'
 const title = ref(props.draft?.title ?? '')
 const form = ref(null)
 const optionalFields = [
@@ -74,7 +79,7 @@ async function readConflict(signal) {
   try {
     const { data } = await CatalogServices.detail(baseline.value.id, signal)
     if (signal.aborted) return
-    if (data?.id === baseline.value.id && data.status === 'draft' && data.kind === 'simple'
+    if (data?.id === baseline.value.id && data.status === 'draft' && data.kind === draftKind
         && Number.isInteger(data.version) && data.version > baseline.value.version) {
       conflict.value = data
     } else {
@@ -96,7 +101,7 @@ async function save() {
     return
   }
 
-  const payload = { kind: 'simple', title: name }
+  const payload = { kind: draftKind, title: name }
   for (const field of optionalFields) {
     const value = details.value[field.key].trim()
     if (value.length > field.max) {
@@ -125,7 +130,7 @@ async function save() {
       ? await CatalogServices.updateDraft(draft.id, update, request.signal)
       : await CatalogServices.createDraft(payload, request.signal)
     if (request.signal.aborted) return
-    if (!data?.id || data.kind !== 'simple' || data.status !== 'draft' || (draft && data.id !== draft.id)) throw new Error('Unexpected response')
+    if (!data?.id || data.kind !== draftKind || data.status !== 'draft' || (draft && data.id !== draft.id)) throw new Error('Unexpected response')
     title.value = ''
     details.value = { description: '', brand: '', manufacturer: '' }
     emit('created', data.title)
@@ -170,7 +175,11 @@ async function save() {
 
 <template>
   <form ref="form" class="simple-draft-form" aria-labelledby="simple-draft-title" @submit.prevent="save">
-    <h2 id="simple-draft-title">{{ draft ? 'Редактирование черновика' : 'Новый простой товар' }}</h2>
+    <h2 id="simple-draft-title">{{
+      isGroup ? (draft ? 'Основные данные группы ТП' : 'Новая группа ТП')
+        : (draft ? 'Редактирование черновика' : 'Новый простой товар')
+    }}</h2>
+    <p v-if="isGroup">Здесь сохраняются только общие данные черновика. Оси и комбинации не настраиваются в этой форме.</p>
     <label for="simple-draft-name">Название товара</label>
     <input
       id="simple-draft-name"

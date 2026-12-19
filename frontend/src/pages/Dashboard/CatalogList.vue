@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import CatalogServices from '@/API/Dashboard/CatalogServices.js'
 import DraftRecordList from '@/components/catalog/DraftRecordList.vue'
-import SimpleDraftForm from '@/components/catalog/SimpleDraftForm.vue'
+import DraftBasicsForm from '@/components/catalog/DraftBasicsForm.vue'
 import FormMessage from '@/components/UI/FormMessage.vue'
 import DashboardState from '@/components/DashboardState.vue'
 import BaseButton from '@/components/UI/Buttons/BaseButton.vue'
@@ -50,28 +50,35 @@ const lifecycleStatus = ref('')
 const previewLoading = ref(false)
 const lifecycleSaving = ref(false)
 const lifecycleNeedsReload = ref(false)
-const creating = ref(false)
+const creating = ref(null)
 const editing = ref(null)
 const confirmation = ref('')
-const createAction = ref(null)
+const createSimpleAction = ref(null)
+const createGroupAction = ref(null)
+const canEditDraft = computed(() => {
+  const draft = draftDetails.value
+  return canOpenDraft.value && draft?.status === 'draft' && ['simple', 'variable'].includes(draft.kind)
+    && Number.isInteger(draft.version) && draft.version > 0
+})
 
-function startCreate() {
+function startCreate(draftKind) {
   if (lifecycleSaving.value || !canOpenDraft.value || loading.value || failure.value) return
+  if (draftKind !== 'simple' && draftKind !== 'variable') return
   closeDraft()
   confirmation.value = ''
-  creating.value = true
+  creating.value = draftKind
 }
 
 function startEdit() {
-  const data = draftDetails.value
-  if (lifecycleSaving.value || !canOpenDraft.value || data?.status !== 'draft' || data.kind !== 'simple' || !Number.isInteger(data.version) || data.version < 1) return
-  editing.value = data
+  if (lifecycleSaving.value || !canEditDraft.value) return
+  editing.value = draftDetails.value
   confirmation.value = ''
   closeDraft()
 }
 
 async function finishCreate(title, { refreshDrafts = false } = {}) {
-  creating.value = false
+  const createAction = (editing.value?.kind ?? creating.value) === 'variable' ? createGroupAction : createSimpleAction
+  creating.value = null
   editing.value = null
   if (title !== undefined) {
     confirmation.value = 'Черновик сохранён: ' + title
@@ -83,7 +90,7 @@ async function finishCreate(title, { refreshDrafts = false } = {}) {
     await applyFilters()
   }
   await nextTick()
-  if (document.activeElement === document.body) createAction.value?.querySelector('button')?.focus()
+  if (document.activeElement === document.body) createAction.value?.$el.focus()
 }
 
 async function loadDraftPreview(type) {
@@ -225,7 +232,7 @@ async function toggleDraft(item) {
 watch(canOpenDraft, (allowed) => {
   if (!allowed) {
     closeDraft()
-    creating.value = false
+    creating.value = null
     editing.value = null
     confirmation.value = ''
   }
@@ -301,13 +308,20 @@ onBeforeUnmount(() => {
     <header>
       <h1 ref="pageTitle" tabindex="-1">Товары</h1>
       <p>Ваш каталог. Здесь можно просматривать товары и сохранять локальные черновики.</p>
-      <div v-if="canOpenDraft && !failure" ref="createAction">
-        <BaseButton v-show="!creating && !editing" :disabled="loading" @click="startCreate">Создать простой товар</BaseButton>
+      <div v-if="canOpenDraft && !failure" v-show="!creating && !editing" class="catalog-create-actions">
+        <BaseButton ref="createSimpleAction" :disabled="loading" @click="startCreate('simple')">Создать простой товар</BaseButton>
+        <BaseButton ref="createGroupAction" variant="outline" :disabled="loading" @click="startCreate('variable')">Создать группу ТП</BaseButton>
       </div>
     </header>
 
     <FormMessage v-if="confirmation" message-type="success" :message="confirmation" />
-    <SimpleDraftForm v-if="(creating || editing) && canOpenDraft" :draft="editing ?? undefined" @cancel="options => finishCreate(undefined, options)" @created="finishCreate" />
+    <DraftBasicsForm
+      v-if="(creating || editing) && canOpenDraft"
+      :draft="editing ?? undefined"
+      :create-kind="creating ?? undefined"
+      @cancel="options => finishCreate(undefined, options)"
+      @created="finishCreate"
+    />
 
     <DashboardState v-else-if="failure === 'denied'" title="Нет доступа к списку товаров" />
     <DashboardState
@@ -372,10 +386,10 @@ onBeforeUnmount(() => {
                     <dt>Производитель</dt><dd>{{ draftDetails.manufacturer || 'Не указан' }}</dd>
                   </dl>
                   <BaseButton
-                    v-if="draftDetails?.status === 'draft' && draftDetails.kind === 'simple' && Number.isInteger(draftDetails.version)"
+                    v-if="canEditDraft"
                     variant="outline"
                     @click="startEdit"
-                  >Редактировать черновик</BaseButton>
+                  >{{ draftDetails.kind === 'variable' ? 'Редактировать данные группы' : 'Редактировать черновик' }}</BaseButton>
                   <DraftRecordList
                     v-if="draftDetails?.kind === 'simple' || (draftDetails?.kind === 'variable' && draftDetails.status === 'draft')"
                     :product-id="item.id"
@@ -482,6 +496,7 @@ onBeforeUnmount(() => {
 .catalog-list li span {
   color: var(--text-muted);
 }
+.catalog-create-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .catalog-filters {
   display: flex;
   flex-wrap: wrap;
