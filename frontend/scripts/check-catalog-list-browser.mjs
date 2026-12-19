@@ -42,6 +42,9 @@ try {
             created = true // The API saved the draft, but the browser never received its response.
             return route.abort('failed')
           }
+          if (width === 390) {
+            return route.fulfill({ status: 422, json: { detail: [{ loc: ['body', 'brand'] }] } })
+          }
           if (width !== 360) { unexpected.push(endpoint); return route.fulfill({ status: 403 }) }
           created = true
           return route.fulfill({ status: 201, json: { ...data, id: 'new-simple', status: 'draft' } })
@@ -61,6 +64,7 @@ try {
           const id = url.pathname.split('/').at(-1)
           detailCalls.push(id)
           if (width === 390) return route.fulfill({ status: 403 })
+          if (id === 'new-simple' && created) return route.fulfill({ json: { id, status: 'draft', ...createCalls[0] } })
           if (width === 768 && id === 'first') await pendingDetail
           return route.fulfill({ json: {
             id, status: 'draft', description: 'Описание ' + id, brand: 'Бренд стенда', manufacturer: null,
@@ -147,7 +151,7 @@ try {
       assert.deepEqual(detailCalls, width === 768 ? ['first', 'second'] : canOpenDraft ? ['first'] : [])
       const createButton = page.getByRole('button', { name: 'Создать простой товар' })
       if (!canOpenDraft) await expect(createButton).toHaveCount(0)
-      if ([360, 768].includes(width)) {
+      if ([360, 390, 768].includes(width)) {
         await createButton.press('Enter')
         const form = page.getByRole('form', { name: 'Новый простой товар' })
         const title = form.getByLabel('Название товара')
@@ -161,6 +165,22 @@ try {
           await createButton.press('Enter')
         }
         await title.fill('  Тестовый черновик  ')
+        const description = form.getByLabel('Описание (необязательно)', { exact: true })
+        const brand = form.getByLabel('Бренд (необязательно)', { exact: true })
+        const manufacturer = form.getByLabel('Производитель (необязательно)', { exact: true })
+        await expect(description).toHaveAttribute('maxlength', '32000')
+        await expect(brand).toHaveAttribute('maxlength', '255')
+        await expect(manufacturer).toHaveAttribute('maxlength', '255')
+        assert.equal(await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth)), 0)
+        const payload = { kind: 'simple', title: 'Тестовый черновик' }
+        if (width !== 768) {
+          await description.fill('  Строка 1\nСтрока 2  ')
+          await brand.fill('  Марка стенда  ')
+          await manufacturer.fill('  Завод стенда  ')
+          Object.assign(payload, { description: 'Строка 1\nСтрока 2', brand: 'Марка стенда', manufacturer: 'Завод стенда' })
+        } else {
+          await brand.fill('   ')
+        }
         page.once('dialog', d => d.dismiss())
         await save.press('Enter')
         assert.deepEqual(createCalls, [])
@@ -170,6 +190,18 @@ try {
           await expect(page.getByText('Черновик сохранён: Тестовый черновик', { exact: true })).toBeVisible()
           await expect(list).toContainText('Тестовый черновик')
           await expect(createButton).toBeFocused()
+          await list.getByRole('button', { name: 'Сведения о черновике: Тестовый черновик' }).press('Enter')
+          await expect(list).toContainText('Марка стенда')
+          await expect(list).toContainText('Завод стенда')
+          await expect(list).toContainText(/Строка 1\s+Строка 2/)
+        } else if (width === 390) {
+          await expect(form.getByRole('alert')).toContainText('Проверьте поле «Бренд»')
+          await expect(brand).toBeFocused()
+          await expect(brand).toHaveAttribute('aria-invalid', 'true')
+          await expect(description).toHaveValue('  Строка 1\nСтрока 2  ')
+          await expect(manufacturer).toHaveValue('  Завод стенда  ')
+          await brand.fill('Новая марка')
+          await expect(form.getByRole('alert')).toHaveCount(0)
         } else {
           await expect(form.getByRole('alert')).toContainText('Не удалось подтвердить сохранение')
           await expect(save).toBeDisabled()
@@ -180,7 +212,7 @@ try {
           await expect(page.getByText('Черновик сохранён: Тестовый черновик', { exact: true })).toHaveCount(0)
           assert.deepEqual(seen.slice(previousListCalls), [{ offset: '0', limit: '30', status: 'draft' }])
         }
-        assert.deepEqual(createCalls, [{ kind: 'simple', title: 'Тестовый черновик' }])
+        assert.deepEqual(createCalls, [payload])
       } else {
         assert.deepEqual(createCalls, [])
       }
