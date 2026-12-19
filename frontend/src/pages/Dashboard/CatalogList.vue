@@ -47,13 +47,15 @@ const draftError = ref('')
 const archivePreview = ref(null)
 const archivePreviewStatus = ref('')
 const archivePreviewLoading = ref(false)
+const archiveSaving = ref(false)
+const archiveNeedsReload = ref(false)
 const creating = ref(false)
 const editing = ref(null)
 const confirmation = ref('')
 const createAction = ref(null)
 
 function startCreate() {
-  if (!canOpenDraft.value || loading.value || failure.value) return
+  if (archiveSaving.value || !canOpenDraft.value || loading.value || failure.value) return
   closeDraft()
   confirmation.value = ''
   creating.value = true
@@ -61,7 +63,7 @@ function startCreate() {
 
 function startEdit() {
   const data = draftDetails.value
-  if (!canOpenDraft.value || data?.kind !== 'simple' || !Number.isInteger(data.version) || data.version < 1) return
+  if (archiveSaving.value || !canOpenDraft.value || data?.kind !== 'simple' || !Number.isInteger(data.version) || data.version < 1) return
   editing.value = data
   confirmation.value = ''
   closeDraft()
@@ -87,7 +89,8 @@ async function loadArchivePreview() {
   const product = draftDetails.value
   const signal = detailRequest?.signal
   if (!canOpenDraft.value || product?.kind !== 'simple' || !Number.isInteger(product.version)
-      || product.version < 1 || !signal || signal.aborted || archivePreviewLoading.value) return
+      || product.version < 1 || !signal || signal.aborted || archivePreviewLoading.value
+      || archiveSaving.value || archiveNeedsReload.value) return
   archivePreview.value = null
   archivePreviewStatus.value = 'Загрузка предварительной проверки…'
   archivePreviewLoading.value = true
@@ -110,6 +113,40 @@ async function loadArchivePreview() {
   }
 }
 
+async function archiveDraft() {
+  const product = draftDetails.value
+  const preview = archivePreview.value
+  const signal = detailRequest?.signal
+  if (archiveSaving.value || archivePreviewLoading.value || archiveNeedsReload.value
+      || !canOpenDraft.value || product?.kind !== 'simple' || !signal || signal.aborted
+      || !preview || preview.product_id !== product.id || preview.product_version !== product.version) return
+  if (!window.confirm('Перенести этот черновик в локальный архив? Предложения и продажи на площадках не изменятся.')) return
+  archiveSaving.value = true
+  confirmation.value = ''
+  archivePreviewStatus.value = 'Перенос черновика в локальный архив…'
+  try {
+    const { data } = await CatalogServices.archiveDraft(product.id, { expected_version: product.version }, signal)
+    if (signal.aborted || !canOpenDraft.value) return
+    if (data?.id !== product.id || data.status !== 'archived' || data.version !== product.version + 1
+        || data.marketplace_operation_performed !== false) throw new Error('Unexpected archive response')
+    confirmation.value = 'Черновик перенесён в локальный архив: ' + (product.title || 'Без названия')
+  } catch (error) {
+    if (signal.aborted) return
+    archivePreview.value = null
+    archiveNeedsReload.value = true
+    const code = error.response?.status
+    archivePreviewStatus.value = code === 409
+      ? 'Черновик изменился. Закройте сведения и обновите список перед новой проверкой.'
+      : [401, 403, 404].includes(code)
+        ? 'Черновик недоступен. Обновите список.'
+        : 'Не удалось подтвердить перенос. Сверьте списки «Черновики» и «Архив»; повтор не отправлен.'
+    return
+  } finally {
+    archiveSaving.value = false
+  }
+  await load(0, { restoreFocus: true })
+}
+
 function closeDraft() {
   detailRequest?.abort()
   openedDraftId.value = null
@@ -118,9 +155,11 @@ function closeDraft() {
   archivePreview.value = null
   archivePreviewStatus.value = ''
   archivePreviewLoading.value = false
+  archiveNeedsReload.value = false
 }
 
 async function toggleDraft(item) {
+  if (archiveSaving.value) return
   const alreadyOpened = openedDraftId.value === item.id
   closeDraft()
   if (alreadyOpened || item.status !== 'draft' || !canOpenDraft.value) return
@@ -155,6 +194,7 @@ watch(canOpenDraft, (allowed) => {
 }, { flush: 'sync' })
 
 async function load(nextOffset, { refreshProfile = false, restoreFocus = false } = {}) {
+  if (archiveSaving.value) return
   const hadFocus = restoreFocus && pageRoot.value?.contains(document.activeElement)
   request?.abort()
   closeDraft()
@@ -202,6 +242,7 @@ async function load(nextOffset, { refreshProfile = false, restoreFocus = false }
 }
 
 function applyFilters() {
+  if (archiveSaving.value) return
   appliedFilters = {
     status: status.value,
     ...(kind.value ? { kind: kind.value } : {}),
@@ -305,7 +346,7 @@ onBeforeUnmount(() => {
                   >
                     <BaseButton
                       variant="outline"
-                      :aria-disabled="archivePreviewLoading"
+                      :aria-disabled="archivePreviewLoading || archiveSaving || archiveNeedsReload"
                       @click="loadArchivePreview"
                     >{{ archivePreview ? 'Обновить проверку архива' : 'Проверить перед архивированием' }}</BaseButton>
                     <p v-if="archivePreviewStatus" role="status">{{ archivePreviewStatus }}</p>
@@ -320,6 +361,11 @@ onBeforeUnmount(() => {
                         <dd>{{ archivePreview.unchecked_dependencies.map(key => dependencyLabels[key] ?? 'Другая зависимость').join(', ') || 'Нет в ответе сервера' }}</dd>
                       </dl>
                       <p>Данные о продажах на площадках не проверены.</p>
+                      <BaseButton
+                        variant="outline"
+                        :aria-disabled="archiveSaving"
+                        @click="archiveDraft"
+                      >В локальный архив</BaseButton>
                     </div>
                   </section>
                   <p v-if="draftError" role="status">{{ draftError }}</p>

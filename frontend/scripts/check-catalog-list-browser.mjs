@@ -18,6 +18,8 @@ try {
       const offerCalls = []
       const historyCalls = []
       const archivePreviewCalls = []
+      const archiveWrites = []
+      let archived = false
       let created = false
       let editorDraftVersion = 1
       let editorChanges = {}
@@ -64,7 +66,7 @@ try {
           const filtered = Boolean(params.q)
           const name = second ? 'Товар со второй страницы' : 'А'.repeat(255)
           return route.fulfill({ json: {
-            items: filtered ? [] : [{ id: second ? 'second' : 'first', title: name, kind: 'simple', status: 'draft' }, ...(created && !second ? [{ id: 'new-simple', title: createCalls[0].title, kind: 'simple', status: 'draft' }] : [])],
+            items: filtered ? [] : [{ id: second ? 'second' : 'first', title: name, kind: 'simple', status: 'draft' }, ...(created && !archived && !second ? [{ id: 'new-simple', title: createCalls[0].title, kind: 'simple', status: 'draft' }] : [])],
             offset: Number(params.offset), limit: 30, has_more: !second && !filtered,
           } })
         }
@@ -123,6 +125,25 @@ try {
             product_revisions: 4, offer_revisions: 3,
             unchecked_dependencies: ['marketplace_bindings', 'bundles'],
             marketplace_sales_checked: false,
+          } })
+        }
+        if (width === 360 && endpoint === 'GET /api/catalog/products/new-simple/archive-preview') {
+          return route.fulfill({ json: {
+            product_id: 'new-simple', product_version: editorDraftVersion,
+            offers_by_status: { draft: 1, active: 0, archived: 0, deleted: 0 },
+            product_revisions: 3, offer_revisions: 0,
+            unchecked_dependencies: ['marketplace_bindings'], marketplace_sales_checked: false,
+          } })
+        }
+        if (width === 360 && endpoint === 'POST /api/catalog/products/new-simple/archive') {
+          archiveWrites.push(request.postDataJSON())
+          if (archiveWrites.length === 1) {
+            editorDraftVersion = 4
+            return route.fulfill({ status: 409, json: { code: 'VERSION_CONFLICT' } })
+          }
+          archived = true
+          return route.fulfill({ json: {
+            id: 'new-simple', version: 5, status: 'archived', marketplace_operation_performed: false,
           } })
         }
         if (endpoint.startsWith('GET /api/catalog/products/')) {
@@ -365,6 +386,33 @@ try {
           await list.getByRole('button', { name: 'Сведения о черновике: Тестовый черновик' }).press('Enter')
           await expect(list).toContainText('Моя новая марка')
           await expect(list).toContainText('Актуальное описание')
+          const detailsArchive = list.getByRole('button', { name: 'Сведения о черновике: Тестовый черновик' })
+          const panel = list.getByRole('region', { name: 'Предварительная проверка архива' })
+          const previewArchive = panel.getByRole('button', { name: 'Проверить перед архивированием' })
+          const archiveAction = panel.getByRole('button', { name: 'В локальный архив' })
+          await expect(archiveAction).toHaveCount(0)
+          await previewArchive.press('Enter')
+          await expect(archiveAction).toBeVisible()
+          assert.deepEqual(archiveWrites, [])
+          page.once('dialog', d => d.dismiss())
+          await archiveAction.press('Enter')
+          assert.deepEqual(archiveWrites, [])
+          page.once('dialog', d => d.accept())
+          await archiveAction.press('Enter')
+          await expect(panel.getByRole('status')).toContainText('Черновик изменился')
+          await expect(archiveAction).toHaveCount(0)
+          await expect(previewArchive).toHaveAttribute('aria-disabled', 'true')
+          assert.deepEqual(archiveWrites, [{ expected_version: 3 }])
+          await detailsArchive.press('Enter')
+          await detailsArchive.press('Enter')
+          await previewArchive.press('Enter')
+          page.once('dialog', d => d.accept())
+          await archiveAction.press('Enter')
+          await expect(page.getByText('Черновик перенесён в локальный архив: Тестовый черновик')).toBeVisible()
+          await expect(list).not.toContainText('Тестовый черновик')
+          await expect(results).toBeFocused()
+          assert.deepEqual(archiveWrites, [{ expected_version: 3 }, { expected_version: 4 }])
+
 
         } else if (width === 390) {
           await expect(form.getByRole('alert')).toContainText('Проверьте поле «Бренд»')
