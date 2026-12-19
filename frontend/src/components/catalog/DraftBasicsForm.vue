@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, onBeforeUnmount, ref } from 'vue'
+import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import CatalogServices from '@/API/Dashboard/CatalogServices.js'
 import BaseButton from '@/components/UI/Buttons/BaseButton.vue'
@@ -56,14 +56,27 @@ function clearFieldError(name) {
 }
 let current
 
-const discard = () => !dirty.value || uncertain.value || window.confirm('Уйти без сохранения черновика?')
+const needsDiscardConfirmation = computed(() => dirty.value && !uncertain.value)
+const discard = () => !needsDiscardConfirmation.value || window.confirm('Уйти без сохранения черновика?')
+function warnBeforeUnload(event) {
+  event.preventDefault()
+  event.returnValue = true
+}
+watch(needsDiscardConfirmation, warn => {
+  // Register only while necessary; a permanent listener can disable browser back/forward caching.
+  if (warn) window.addEventListener('beforeunload', warnBeforeUnload)
+  else window.removeEventListener('beforeunload', warnBeforeUnload)
+}, { flush: 'sync' })
 function cancel() {
   if (!saving.value && discard()) emit('cancel', { refreshDrafts: uncertain.value })
 }
 
 onBeforeRouteLeave(() => !saving.value && discard())
 onMounted(() => focusField('title'))
-onBeforeUnmount(() => current?.abort())
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', warnBeforeUnload)
+  current?.abort()
+})
 
 function reviewLatest() {
   if (!conflict.value) return

@@ -847,6 +847,37 @@ try {
         }
         assert.equal(await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth)), 0)
       }
+      if (width === 390) {
+        const writesBefore = createCalls.length + editCalls.length
+        const draftTab = await context.newPage()
+        await draftTab.goto(origin + path)
+        await draftTab.getByRole('button', { name: 'Создать простой товар' }).click()
+        const initialForm = draftTab.getByRole('form', { name: 'Новый простой товар' })
+        const draftTitle = initialForm.getByLabel('Название товара')
+        await draftTitle.click()
+        await draftTitle.fill('Текст черновика не сохранён')
+
+        async function requestTabClose() {
+          const outcome = draftTab.waitForEvent('dialog', { timeout: 5000 }).catch(error => {
+            if (draftTab.isClosed()) return null
+            throw error
+          })
+          const [, dialog] = await Promise.all([draftTab.close({ runBeforeUnload: true }), outcome])
+          return dialog
+        }
+        const warning = await requestTabClose()
+        assert.ok(warning, 'Dirty draft was closed without the native warning')
+        assert.equal(warning.type(), 'beforeunload')
+        await warning.dismiss()
+        await expect(draftTitle).toHaveValue('Текст черновика не сохранён')
+
+        // Returning to the original value removes the native warning.
+        await draftTitle.fill('')
+        const cleanWarning = await requestTabClose()
+        if (cleanWarning) await cleanWarning.accept()
+        assert.equal(cleanWarning, null, 'A clean draft must not warn before closing')
+        assert.equal(createCalls.length + editCalls.length, writesBefore)
+      }
       assert.deepEqual(unexpected, [])
     } finally {
       await context.close()
