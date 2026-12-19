@@ -45,17 +45,17 @@ const openedDraftId = ref(null)
 const draftDetails = ref(null)
 const draftError = ref('')
 const archivePreview = ref(null)
-const archivePreviewStatus = ref('')
+const lifecycleStatus = ref('')
 const archivePreviewLoading = ref(false)
-const archiveSaving = ref(false)
-const archiveNeedsReload = ref(false)
+const lifecycleSaving = ref(false)
+const lifecycleNeedsReload = ref(false)
 const creating = ref(false)
 const editing = ref(null)
 const confirmation = ref('')
 const createAction = ref(null)
 
 function startCreate() {
-  if (archiveSaving.value || !canOpenDraft.value || loading.value || failure.value) return
+  if (lifecycleSaving.value || !canOpenDraft.value || loading.value || failure.value) return
   closeDraft()
   confirmation.value = ''
   creating.value = true
@@ -63,7 +63,7 @@ function startCreate() {
 
 function startEdit() {
   const data = draftDetails.value
-  if (archiveSaving.value || !canOpenDraft.value || data?.kind !== 'simple' || !Number.isInteger(data.version) || data.version < 1) return
+  if (lifecycleSaving.value || !canOpenDraft.value || data?.status !== 'draft' || data.kind !== 'simple' || !Number.isInteger(data.version) || data.version < 1) return
   editing.value = data
   confirmation.value = ''
   closeDraft()
@@ -88,24 +88,24 @@ async function finishCreate(title, { refreshDrafts = false } = {}) {
 async function loadArchivePreview() {
   const product = draftDetails.value
   const signal = detailRequest?.signal
-  if (!canOpenDraft.value || product?.kind !== 'simple' || !Number.isInteger(product.version)
+  if (!canOpenDraft.value || product?.status !== 'draft' || product.kind !== 'simple' || !Number.isInteger(product.version)
       || product.version < 1 || !signal || signal.aborted || archivePreviewLoading.value
-      || archiveSaving.value || archiveNeedsReload.value) return
+      || lifecycleSaving.value || lifecycleNeedsReload.value) return
   archivePreview.value = null
-  archivePreviewStatus.value = 'Загрузка предварительной проверки…'
+  lifecycleStatus.value = 'Загрузка предварительной проверки…'
   archivePreviewLoading.value = true
   try {
     const { data } = await CatalogServices.archivePreview(product.id, signal)
     if (signal.aborted || !canOpenDraft.value) return
     if (data.product_id !== product.id || data.product_version !== product.version) {
-      archivePreviewStatus.value = 'Черновик изменился. Закройте и снова откройте сведения.'
+      lifecycleStatus.value = 'Черновик изменился. Закройте и снова откройте сведения.'
       return
     }
     archivePreview.value = data
-    archivePreviewStatus.value = 'Предварительная проверка загружена.'
+    lifecycleStatus.value = 'Предварительная проверка загружена.'
   } catch (error) {
     if (signal.aborted) return
-    archivePreviewStatus.value = [401, 403, 404].includes(error.response?.status)
+    lifecycleStatus.value = [401, 403, 404].includes(error.response?.status)
       ? 'Предварительная проверка недоступна. Обновите список.'
       : 'Не удалось загрузить предварительную проверку. Попробуйте ещё раз.'
   } finally {
@@ -113,36 +113,58 @@ async function loadArchivePreview() {
   }
 }
 
-async function archiveDraft() {
+function archiveDraft() {
+  return changeDraftLifecycle('archive')
+}
+
+function restoreDraft() {
+  return changeDraftLifecycle('restore')
+}
+
+async function changeDraftLifecycle(operation) {
+  const restoring = operation === 'restore'
+  const originalStatus = restoring ? 'archived' : 'draft'
+  const targetStatus = restoring ? 'draft' : 'archived'
   const product = draftDetails.value
   const preview = archivePreview.value
   const signal = detailRequest?.signal
-  if (archiveSaving.value || archivePreviewLoading.value || archiveNeedsReload.value
-      || !canOpenDraft.value || product?.kind !== 'simple' || !signal || signal.aborted
-      || !preview || preview.product_id !== product.id || preview.product_version !== product.version) return
-  if (!window.confirm('Перенести этот черновик в локальный архив? Предложения и продажи на площадках не изменятся.')) return
-  archiveSaving.value = true
+  if (lifecycleSaving.value || archivePreviewLoading.value || lifecycleNeedsReload.value
+      || !canOpenDraft.value || product?.kind !== 'simple' || product.status !== originalStatus
+      || !Number.isInteger(product.version) || product.version < 1 || !signal || signal.aborted
+      || (!restoring && (!preview || preview.product_id !== product.id || preview.product_version !== product.version))) return
+  const question = restoring ? 'Вернуть товар из локального архива в черновики?' : 'Перенести этот черновик в локальный архив?'
+  if (!window.confirm(question + ' Предложения и продажи на площадках не изменятся.')) return
+  lifecycleSaving.value = true
   confirmation.value = ''
-  archivePreviewStatus.value = 'Перенос черновика в локальный архив…'
+  lifecycleStatus.value = restoring ? 'Восстановление черновика…' : 'Перенос черновика в локальный архив…'
   try {
-    const { data } = await CatalogServices.archiveDraft(product.id, { expected_version: product.version }, signal)
+    const command = { expected_version: product.version }
+    const { data } = restoring
+      ? await CatalogServices.restoreDraft(product.id, command, signal)
+      : await CatalogServices.archiveDraft(product.id, command, signal)
     if (signal.aborted || !canOpenDraft.value) return
-    if (data?.id !== product.id || data.status !== 'archived' || data.version !== product.version + 1
-        || data.marketplace_operation_performed !== false) throw new Error('Unexpected archive response')
-    confirmation.value = 'Черновик перенесён в локальный архив: ' + (product.title || 'Без названия')
+    if (data?.id !== product.id || data.status !== targetStatus || data.version !== product.version + 1
+        || (restoring ? data.kind !== 'simple' : data.marketplace_operation_performed !== false)) {
+      throw new Error('Unexpected catalog lifecycle response')
+    }
+    const result = restoring ? 'Черновик восстановлен: ' : 'Черновик перенесён в локальный архив: '
+    confirmation.value = result + (product.title || 'Без названия')
   } catch (error) {
     if (signal.aborted) return
     archivePreview.value = null
-    archiveNeedsReload.value = true
+    lifecycleNeedsReload.value = true
     const code = error.response?.status
-    archivePreviewStatus.value = code === 409
-      ? 'Черновик изменился. Закройте сведения и обновите список перед новой проверкой.'
-      : [401, 403, 404].includes(code)
-        ? 'Черновик недоступен. Обновите список.'
-        : 'Не удалось подтвердить перенос. Сверьте списки «Черновики» и «Архив»; повтор не отправлен.'
+    lifecycleStatus.value = restoring && error.response?.data?.error?.code === 'PRODUCT_NOT_RESTORABLE'
+      ? 'История не подтверждает, что товар можно вернуть в черновики.'
+      : code === 409
+        ? 'Черновик изменился. Закройте сведения и обновите список перед новой проверкой.'
+        : [401, 403, 404].includes(code)
+          ? 'Черновик недоступен. Обновите список.'
+          : 'Не удалось подтвердить ' + (restoring ? 'восстановление' : 'перенос')
+            + '. Сверьте списки «Черновики» и «Архив»; повтор не отправлен.'
     return
   } finally {
-    archiveSaving.value = false
+    lifecycleSaving.value = false
   }
   await load(0, { restoreFocus: true })
 }
@@ -153,16 +175,17 @@ function closeDraft() {
   draftDetails.value = null
   draftError.value = ''
   archivePreview.value = null
-  archivePreviewStatus.value = ''
+  lifecycleStatus.value = ''
   archivePreviewLoading.value = false
-  archiveNeedsReload.value = false
+  lifecycleNeedsReload.value = false
 }
 
 async function toggleDraft(item) {
-  if (archiveSaving.value) return
+  if (lifecycleSaving.value) return
   const alreadyOpened = openedDraftId.value === item.id
   closeDraft()
-  if (alreadyOpened || item.status !== 'draft' || !canOpenDraft.value) return
+  const archived = item.status === 'archived' && item.kind === 'simple'
+  if (alreadyOpened || (!archived && item.status !== 'draft') || !canOpenDraft.value) return
 
   const current = new AbortController()
   detailRequest = current
@@ -170,10 +193,11 @@ async function toggleDraft(item) {
   try {
     const { data } = await CatalogServices.detail(item.id, current.signal)
     if (current.signal.aborted || !canOpenDraft.value) return
-    if (data.id === item.id && data.status === 'draft') {
+    if (data.id === item.id && data.status === item.status && (!archived || data.kind === 'simple')) {
       draftDetails.value = data
     } else {
-      draftError.value = 'Этот товар больше не является черновиком. Обновите список.'
+      draftError.value = archived ? 'Статус товара изменился. Обновите список.'
+        : 'Этот товар больше не является черновиком. Обновите список.'
     }
   } catch (error) {
     if (current.signal.aborted) return
@@ -194,7 +218,7 @@ watch(canOpenDraft, (allowed) => {
 }, { flush: 'sync' })
 
 async function load(nextOffset, { refreshProfile = false, restoreFocus = false } = {}) {
-  if (archiveSaving.value) return
+  if (lifecycleSaving.value) return
   const hadFocus = restoreFocus && pageRoot.value?.contains(document.activeElement)
   request?.abort()
   closeDraft()
@@ -242,7 +266,7 @@ async function load(nextOffset, { refreshProfile = false, restoreFocus = false }
 }
 
 function applyFilters() {
-  if (archiveSaving.value) return
+  if (lifecycleSaving.value) return
   appliedFilters = {
     status: status.value,
     ...(kind.value ? { kind: kind.value } : {}),
@@ -316,16 +340,16 @@ onBeforeUnmount(() => {
           <li v-for="item in items" :key="item.id">
             <strong>{{ item.title || 'Без названия' }}</strong>
             <span>{{ kinds[item.kind] }} · {{ statusLabels[item.status] }}</span>
-            <template v-if="canOpenDraft && item.status === 'draft'">
+            <template v-if="canOpenDraft && (item.status === 'draft' || (item.status === 'archived' && item.kind === 'simple'))">
               <BaseButton
                 type="button"
                 variant="outline"
                 class="draft-toggle"
-                :aria-label="`Сведения о черновике: ${item.title || 'Без названия'}`"
+                :aria-label="`Сведения о ${item.status === 'archived' ? 'товаре в архиве' : 'черновике'}: ${item.title || 'Без названия'}`"
                 :aria-expanded="openedDraftId === item.id"
                 :aria-controls="`draft-details-${item.id}`"
                 @click="toggleDraft(item)"
-              >Сведения о черновике</BaseButton>
+              >{{ item.status === 'archived' ? 'Сведения об архивном товаре' : 'Сведения о черновике' }}</BaseButton>
               <div :id="`draft-details-${item.id}`" v-show="openedDraftId === item.id">
                 <template v-if="openedDraftId === item.id">
                   <dl v-if="draftDetails" class="draft-details" aria-label="Сведения о черновике">
@@ -334,22 +358,22 @@ onBeforeUnmount(() => {
                     <dt>Производитель</dt><dd>{{ draftDetails.manufacturer || 'Не указан' }}</dd>
                   </dl>
                   <BaseButton
-                    v-if="draftDetails?.kind === 'simple' && Number.isInteger(draftDetails.version)"
+                    v-if="draftDetails?.status === 'draft' && draftDetails.kind === 'simple' && Number.isInteger(draftDetails.version)"
                     variant="outline"
                     @click="startEdit"
                   >Редактировать черновик</BaseButton>
                   <DraftRecordList v-if="draftDetails?.kind === 'simple'" :product-id="item.id" />
                   <DraftRecordList v-if="draftDetails?.kind === 'simple'" :product-id="item.id" history />
                   <section
-                    v-if="draftDetails?.kind === 'simple' && Number.isInteger(draftDetails.version) && draftDetails.version > 0"
+                    v-if="draftDetails?.status === 'draft' && draftDetails.kind === 'simple' && Number.isInteger(draftDetails.version) && draftDetails.version > 0"
                     aria-label="Предварительная проверка архива"
                   >
                     <BaseButton
                       variant="outline"
-                      :aria-disabled="archivePreviewLoading || archiveSaving || archiveNeedsReload"
+                      :aria-disabled="archivePreviewLoading || lifecycleSaving || lifecycleNeedsReload"
                       @click="loadArchivePreview"
                     >{{ archivePreview ? 'Обновить проверку архива' : 'Проверить перед архивированием' }}</BaseButton>
-                    <p v-if="archivePreviewStatus" role="status">{{ archivePreviewStatus }}</p>
+                    <p v-if="lifecycleStatus" role="status">{{ lifecycleStatus }}</p>
                     <div v-if="archivePreview">
                       <p>Только предварительная проверка. Черновик не перенесён в архив.</p>
                       <dl class="draft-details">
@@ -363,10 +387,22 @@ onBeforeUnmount(() => {
                       <p>Данные о продажах на площадках не проверены.</p>
                       <BaseButton
                         variant="outline"
-                        :aria-disabled="archiveSaving"
+                        :aria-disabled="lifecycleSaving"
                         @click="archiveDraft"
                       >В локальный архив</BaseButton>
                     </div>
+                  </section>
+                  <section
+                    v-if="draftDetails?.status === 'archived' && Number.isInteger(draftDetails.version) && draftDetails.version > 0"
+                    aria-label="Восстановление из архива"
+                  >
+                    <p>Товар вернётся в локальные черновики без публикации.</p>
+                    <BaseButton
+                      variant="outline"
+                      :aria-disabled="lifecycleSaving || lifecycleNeedsReload"
+                      @click="restoreDraft"
+                    >Восстановить в черновики</BaseButton>
+                    <p v-if="lifecycleStatus" role="status">{{ lifecycleStatus }}</p>
                   </section>
                   <p v-if="draftError" role="status">{{ draftError }}</p>
                   <p v-else-if="!draftDetails" role="status">Загрузка сведений…</p>

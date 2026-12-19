@@ -29,6 +29,10 @@ export default class CatalogServices {
         return $api.post('/catalog/products/' + encodeURIComponent(id) + '/archive', data, { signal, timeout: 15000 })
     }
 
+    static restoreDraft(id, data, signal) {
+        return $api.post('/catalog/products/' + encodeURIComponent(id) + '/restore', data, { signal, timeout: 15000 })
+    }
+
     static detail(id, signal) {
         return $api.get('/catalog/products/' + encodeURIComponent(id), { signal })
     }
