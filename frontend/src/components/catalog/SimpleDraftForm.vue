@@ -5,22 +5,37 @@ import CatalogServices from '@/API/Dashboard/CatalogServices.js'
 import BaseButton from '@/components/UI/Buttons/BaseButton.vue'
 import FormMessage from '@/components/UI/FormMessage.vue'
 
+const props = defineProps({ draft: Object })
 const emit = defineEmits(['cancel', 'created'])
-const title = ref('')
+const baseline = ref(props.draft)
+const title = ref(props.draft?.title ?? '')
 const form = ref(null)
 const optionalFields = [
   { key: 'description', label: 'Описание', max: 32000, multiline: true },
   { key: 'brand', label: 'Бренд', max: 255 },
   { key: 'manufacturer', label: 'Производитель', max: 255 },
 ]
-const details = ref({ description: '', brand: '', manufacturer: '' })
+const fields = [{ key: 'title', label: 'Название товара' }, ...optionalFields]
+const details = ref(Object.fromEntries(optionalFields.map(({ key }) => [key, props.draft?.[key] ?? ''])))
+const conflict = ref(null)
+const conflictPending = ref(false)
+const comparison = ref(null)
+const conflictHeading = ref(null)
+const normalized = (key, value) => (value ?? '').trim() || (key === 'title' ? '' : null)
+const local = key => key === 'title' ? title.value : details.value[key]
+const changedFields = computed(() => fields.filter(({ key }) =>
+  normalized(key, local(key)) !== normalized(key, baseline.value?.[key]),
+))
+const differences = computed(() => changedFields.value.filter(({ key }) =>
+  normalized(key, local(key)) !== normalized(key, conflict.value?.[key]),
+))
 const saving = ref(false)
 const uncertain = ref(false)
 const denied = ref(false)
 const invalidField = ref('')
 const error = ref('')
-const dirty = computed(() => Boolean(title.value) || optionalFields.some(({ key }) => details.value[key]))
-const unavailable = computed(() => saving.value || uncertain.value || denied.value)
+const dirty = computed(() => changedFields.value.length > 0)
+const unavailable = computed(() => saving.value || uncertain.value || denied.value || conflictPending.value)
 const focusField = name => form.value?.elements.namedItem(name)?.focus()
 function clearFieldError(name) {
   if (invalidField.value === name) {
@@ -39,8 +54,39 @@ onBeforeRouteLeave(() => !saving.value && discard())
 onMounted(() => focusField('title'))
 onBeforeUnmount(() => current?.abort())
 
+function reviewLatest() {
+  if (!conflict.value) return
+  const edited = new Set(changedFields.value.map(({ key }) => key))
+  const latest = conflict.value
+  for (const { key } of fields) {
+    if (edited.has(key)) continue
+    if (key === 'title') title.value = latest.title
+    else details.value[key] = latest[key] ?? ''
+  }
+  baseline.value = latest
+  conflict.value = null
+  conflictPending.value = false
+  error.value = ''
+  nextTick(() => focusField('title'))
+}
+
+async function readConflict(signal) {
+  try {
+    const { data } = await CatalogServices.detail(baseline.value.id, signal)
+    if (signal.aborted) return
+    if (data?.id === baseline.value.id && data.status === 'draft' && data.kind === 'simple'
+        && Number.isInteger(data.version) && data.version > baseline.value.version) {
+      conflict.value = data
+    } else {
+      error.value = 'Нельзя обновить этот черновик. Введённые данные оставлены в форме.'
+    }
+  } catch {
+    if (!signal.aborted) error.value = 'Не удалось загрузить актуальную версию. Введённые данные оставлены в форме.'
+  }
+}
+
 async function save() {
-  if (saving.value || uncertain.value || denied.value) return
+  if (unavailable.value || (baseline.value && !dirty.value)) return
   const name = title.value.trim()
   if (!name || name.length > 255) {
     invalidField.value = 'title'
@@ -62,6 +108,11 @@ async function save() {
     }
     if (value) payload[field.key] = value
   }
+  const draft = baseline.value
+  const update = draft && {
+    expected_version: draft.version,
+    ...Object.fromEntries(changedFields.value.map(({ key }) => [key, normalized(key, local(key))])),
+  }
   if (!window.confirm('Сохранить локальный черновик? Товар не будет опубликован.')) return
 
   const request = new AbortController()
@@ -70,9 +121,11 @@ async function save() {
   error.value = ''
   invalidField.value = ''
   try {
-    const { data } = await CatalogServices.createDraft(payload, request.signal)
+    const { data } = update
+      ? await CatalogServices.updateDraft(draft.id, update, request.signal)
+      : await CatalogServices.createDraft(payload, request.signal)
     if (request.signal.aborted) return
-    if (!data?.id || data.kind !== 'simple' || data.status !== 'draft') throw new Error('Unexpected response')
+    if (!data?.id || data.kind !== 'simple' || data.status !== 'draft' || (draft && data.id !== draft.id)) throw new Error('Unexpected response')
     title.value = ''
     details.value = { description: '', brand: '', manufacturer: '' }
     emit('created', data.title)
@@ -81,10 +134,13 @@ async function save() {
     const status = failure.response?.status
     if ([401, 403, 404].includes(status)) {
       denied.value = true
-      error.value = 'Создание черновиков недоступно. Вернитесь к списку и проверьте доступ.'
+      error.value = 'Черновик недоступен. Вернитесь к списку и проверьте доступ.'
+    } else if (draft && status === 409) {
+      conflictPending.value = true
+      error.value = 'Черновик изменился. Сохранение остановлено, ваши правки не потеряны.'
+      await readConflict(request.signal)
     } else if (status === 422) {
       const issues = failure.response?.data?.detail
-      const fields = [{ key: 'title', label: 'Название товара' }, ...optionalFields]
       const field = fields.find(({ key }) => Array.isArray(issues) && issues.some(issue =>
         Array.isArray(issue?.loc) && issue.loc[0] === 'body' && issue.loc[1] === key,
       ))
@@ -94,7 +150,7 @@ async function save() {
         : 'Черновик не сохранён. Проверьте введённые данные.'
     } else {
       uncertain.value = true
-      error.value = 'Не удалось подтвердить сохранение. Проверьте список черновиков, прежде чем создавать товар повторно.'
+      error.value = 'Не удалось подтвердить сохранение. Проверьте актуальные сведения в списке черновиков.'
     }
   } finally {
     if (!request.signal.aborted) {
@@ -102,6 +158,10 @@ async function save() {
       if (invalidField.value) {
         await nextTick()
         focusField(invalidField.value)
+      } else if (conflictPending.value) {
+        await nextTick()
+        if (conflict.value) conflictHeading.value?.focus()
+        else comparison.value?.focus()
       }
     }
   }
@@ -110,7 +170,7 @@ async function save() {
 
 <template>
   <form ref="form" class="simple-draft-form" aria-labelledby="simple-draft-title" @submit.prevent="save">
-    <h2 id="simple-draft-title">Новый простой товар</h2>
+    <h2 id="simple-draft-title">{{ draft ? 'Редактирование черновика' : 'Новый простой товар' }}</h2>
     <label for="simple-draft-name">Название товара</label>
     <input
       id="simple-draft-name"
@@ -149,9 +209,25 @@ async function save() {
         @input="clearFieldError(field.key)"
       />
     </template>
-    <FormMessage v-if="error" id="simple-draft-error" message-type="error" :message="error" />
+    <div v-if="error" ref="comparison" tabindex="-1">
+      <FormMessage id="simple-draft-error" message-type="error" :message="error" />
+    </div>
+    <section v-if="conflict" class="draft-conflict" aria-labelledby="draft-conflict-title">
+      <h3 id="draft-conflict-title" ref="conflictHeading" tabindex="-1">Сравнение изменений</h3>
+      <dl v-if="differences.length">
+        <template v-for="field in differences" :key="field.key">
+          <dt>{{ field.label }}</dt>
+          <dd>Сейчас на сервере: {{ conflict[field.key] || 'Не указано' }}</dd>
+          <dd>Ваше значение: {{ local(field.key) || 'Не указано' }}</dd>
+        </template>
+      </dl>
+      <p v-else>На сервере уже сохранены введённые вами значения.</p>
+      <BaseButton variant="outline" :disabled="saving" @click="reviewLatest">
+        Продолжить с актуальной версией
+      </BaseButton>
+    </section>
     <div class="simple-draft-actions">
-      <BaseButton type="submit" :loading="saving" :disabled="uncertain || denied">Сохранить черновик</BaseButton>
+      <BaseButton type="submit" :loading="saving" :disabled="unavailable || (Boolean(draft) && !dirty)">Сохранить черновик</BaseButton>
       <BaseButton variant="outline" :disabled="saving" @click="cancel">
         {{ uncertain || denied ? 'Вернуться к списку' : 'Отмена' }}
       </BaseButton>
@@ -167,5 +243,6 @@ async function save() {
   font: inherit; color: var(--text-color); background: var(--card-bg);
 }
 .simple-draft-form textarea { resize: vertical; }
+.draft-conflict dd { overflow-wrap: anywhere; white-space: pre-wrap; }
 .simple-draft-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 </style>

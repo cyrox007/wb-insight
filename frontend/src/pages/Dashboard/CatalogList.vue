@@ -37,6 +37,7 @@ const openedDraftId = ref(null)
 const draftDetails = ref(null)
 const draftError = ref('')
 const creating = ref(false)
+const editing = ref(null)
 const confirmation = ref('')
 const createAction = ref(null)
 
@@ -47,8 +48,17 @@ function startCreate() {
   creating.value = true
 }
 
+function startEdit() {
+  const data = draftDetails.value
+  if (!canOpenDraft.value || data?.kind !== 'simple' || !Number.isInteger(data.version) || data.version < 1) return
+  editing.value = data
+  confirmation.value = ''
+  closeDraft()
+}
+
 async function finishCreate(title, { refreshDrafts = false } = {}) {
   creating.value = false
+  editing.value = null
   if (title !== undefined) {
     confirmation.value = 'Черновик сохранён: ' + title
   }
@@ -98,6 +108,7 @@ watch(canOpenDraft, (allowed) => {
   if (!allowed) {
     closeDraft()
     creating.value = false
+    editing.value = null
     confirmation.value = ''
   }
 }, { flush: 'sync' })
@@ -171,12 +182,12 @@ onBeforeUnmount(() => {
       <h1 ref="pageTitle" tabindex="-1">Товары</h1>
       <p>Ваш каталог. Здесь можно просматривать товары и сохранять локальные черновики.</p>
       <div v-if="canOpenDraft && !failure" ref="createAction">
-        <BaseButton v-show="!creating" :disabled="loading" @click="startCreate">Создать простой товар</BaseButton>
+        <BaseButton v-show="!creating && !editing" :disabled="loading" @click="startCreate">Создать простой товар</BaseButton>
       </div>
     </header>
 
     <FormMessage v-if="confirmation" message-type="success" :message="confirmation" />
-    <SimpleDraftForm v-if="creating && canOpenDraft" @cancel="options => finishCreate(undefined, options)" @created="finishCreate" />
+    <SimpleDraftForm v-if="(creating || editing) && canOpenDraft" :draft="editing ?? undefined" @cancel="options => finishCreate(undefined, options)" @created="finishCreate" />
 
     <DashboardState v-else-if="failure === 'denied'" title="Нет доступа к списку товаров" />
     <DashboardState
@@ -240,8 +251,13 @@ onBeforeUnmount(() => {
                     <dt>Бренд</dt><dd>{{ draftDetails.brand || 'Не указан' }}</dd>
                     <dt>Производитель</dt><dd>{{ draftDetails.manufacturer || 'Не указан' }}</dd>
                   </dl>
-                  <p v-else-if="draftError" role="status">{{ draftError }}</p>
-                  <p v-else role="status">Загрузка сведений…</p>
+                  <BaseButton
+                    v-if="draftDetails?.kind === 'simple' && Number.isInteger(draftDetails.version)"
+                    variant="outline"
+                    @click="startEdit"
+                  >Редактировать черновик</BaseButton>
+                  <p v-if="draftError" role="status">{{ draftError }}</p>
+                  <p v-else-if="!draftDetails" role="status">Загрузка сведений…</p>
                 </template>
               </div>
             </template>

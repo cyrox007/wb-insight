@@ -9,6 +9,10 @@ export default class CatalogServices {
         return $api.post('/catalog/products', data, { signal, timeout: 15000 })
     }
 
+    static updateDraft(id, data, signal) {
+        return $api.patch('/catalog/products/' + encodeURIComponent(id), data, { signal, timeout: 15000 })
+    }
+
     static detail(id, signal) {
         return $api.get('/catalog/products/' + encodeURIComponent(id), { signal })
     }

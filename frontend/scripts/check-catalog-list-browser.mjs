@@ -16,6 +16,9 @@ try {
       const detailCalls = []
       const createCalls = []
       let created = false
+      let editorDraftVersion = 1
+      let editorChanges = {}
+      const editCalls = []
       const canOpenDraft = [360, 390, 768].includes(width)
       let releaseDetail
       const pendingDetail = new Promise(resolve => { releaseDetail = resolve })
@@ -60,11 +63,25 @@ try {
             offset: Number(params.offset), limit: 30, has_more: !second && !filtered,
           } })
         }
+        if (endpoint === 'PATCH /api/catalog/products/new-simple' && width === 360) {
+          const data = request.postDataJSON()
+          editCalls.push(data)
+          if (editCalls.length === 1) {
+            editorDraftVersion = 2
+            editorChanges = { brand: 'Бренд с сервера', description: 'Актуальное описание' }
+            return route.fulfill({ status: 409, json: { code: 'VERSION_CONFLICT' } })
+          }
+          editorDraftVersion = 3
+          editorChanges = { ...editorChanges, brand: data.brand }
+          return route.fulfill({
+            json: { id: 'new-simple', status: 'draft', ...createCalls[0], ...editorChanges, version: editorDraftVersion },
+          })
+        }
         if (endpoint.startsWith('GET /api/catalog/products/')) {
           const id = url.pathname.split('/').at(-1)
           detailCalls.push(id)
           if (width === 390) return route.fulfill({ status: 403 })
-          if (id === 'new-simple' && created) return route.fulfill({ json: { id, status: 'draft', ...createCalls[0] } })
+          if (id === 'new-simple' && created) return route.fulfill({ json: { id, status: 'draft', ...createCalls[0], ...editorChanges, version: editorDraftVersion } })
           if (width === 768 && id === 'first') await pendingDetail
           return route.fulfill({ json: {
             id, status: 'draft', description: 'Описание ' + id, brand: 'Бренд стенда', manufacturer: null,
@@ -194,6 +211,38 @@ try {
           await expect(list).toContainText('Марка стенда')
           await expect(list).toContainText('Завод стенда')
           await expect(list).toContainText(/Строка 1\s+Строка 2/)
+          await list.getByRole('button', { name: 'Редактировать черновик' }).press('Enter')
+          const edit = page.getByRole('form', { name: 'Редактирование черновика' })
+          const editBrand = edit.getByLabel('Бренд (необязательно)', { exact: true })
+          const editSave = edit.getByRole('button', { name: 'Сохранить черновик' })
+          await expect(editBrand).toHaveValue('Марка стенда')
+          await expect(editSave).toBeDisabled()
+          await editBrand.fill('Моя новая марка')
+          page.once('dialog', d => d.dismiss())
+          await editSave.press('Enter')
+          assert.deepEqual(editCalls, [])
+          page.once('dialog', d => d.accept())
+          await editSave.press('Enter')
+          const compare = edit.getByRole('region', { name: 'Сравнение изменений' })
+          await expect(compare).toContainText('Бренд с сервера')
+          await expect(compare).toContainText('Моя новая марка')
+          await expect(editBrand).toHaveValue('Моя новая марка')
+          await expect(editSave).toBeDisabled()
+          assert.deepEqual(editCalls, [{ expected_version: 1, brand: 'Моя новая марка' }])
+          await compare.getByRole('button', { name: 'Продолжить с актуальной версией' }).press('Enter')
+          await expect(edit.getByLabel('Описание (необязательно)', { exact: true })).toHaveValue('Актуальное описание')
+          assert.equal(editCalls.length, 1)
+          page.once('dialog', d => d.accept())
+          await editSave.press('Enter')
+          await expect(edit).toHaveCount(0)
+          assert.deepEqual(editCalls, [
+            { expected_version: 1, brand: 'Моя новая марка' },
+            { expected_version: 2, brand: 'Моя новая марка' },
+          ])
+          await list.getByRole('button', { name: 'Сведения о черновике: Тестовый черновик' }).press('Enter')
+          await expect(list).toContainText('Моя новая марка')
+          await expect(list).toContainText('Актуальное описание')
+
         } else if (width === 390) {
           await expect(form.getByRole('alert')).toContainText('Проверьте поле «Бренд»')
           await expect(brand).toBeFocused()
@@ -213,6 +262,7 @@ try {
           assert.deepEqual(seen.slice(previousListCalls), [{ offset: '0', limit: '30', status: 'draft' }])
         }
         assert.deepEqual(createCalls, [payload])
+        if (width !== 360) assert.deepEqual(editCalls, [])
       } else {
         assert.deepEqual(createCalls, [])
       }
