@@ -56,11 +56,13 @@ const confirmation = ref('')
 const createSimpleAction = ref(null)
 const createGroupAction = ref(null)
 const createFixedBundleAction = ref(null)
-const basicDraftKinds = ['simple', 'variable', 'fixed_bundle']
+const createVariableBundleAction = ref(null)
+const basicDraftKinds = ['simple', 'variable', 'fixed_bundle', 'variable_bundle']
 const editLabels = {
   simple: 'Редактировать черновик',
   variable: 'Редактировать данные группы',
   fixed_bundle: 'Редактировать данные комплекта',
+  variable_bundle: 'Редактировать данные вариативного комплекта',
 }
 const canEditDraft = computed(() => {
   const draft = draftDetails.value
@@ -88,6 +90,7 @@ async function finishCreate(title, { refreshDrafts = false } = {}) {
     simple: createSimpleAction,
     variable: createGroupAction,
     fixed_bundle: createFixedBundleAction,
+    variable_bundle: createVariableBundleAction,
   }[editing.value?.kind ?? creating.value]
   creating.value = null
   editing.value = null
@@ -327,6 +330,7 @@ onBeforeUnmount(() => {
         <BaseButton ref="createSimpleAction" :disabled="loading" @click="startCreate('simple')">Создать простой товар</BaseButton>
         <BaseButton ref="createGroupAction" variant="outline" :disabled="loading" @click="startCreate('variable')">Создать группу ТП</BaseButton>
         <BaseButton ref="createFixedBundleAction" variant="outline" :disabled="loading" @click="startCreate('fixed_bundle')">Создать фиксированный комплект</BaseButton>
+        <BaseButton ref="createVariableBundleAction" variant="outline" :disabled="loading" @click="startCreate('variable_bundle')">Создать вариативный комплект</BaseButton>
       </div>
     </header>
 
