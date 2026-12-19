@@ -93,11 +93,15 @@ async function finishCreate(title, { refreshDrafts = false } = {}) {
   if (document.activeElement === document.body) createAction.value?.$el.focus()
 }
 
+function supportsDraftPreview(product, type) {
+  return product?.status === 'draft' && Number.isInteger(product.version) && product.version > 0
+    && (product.kind === 'simple' || (type === 'activation' && product.kind === 'variable'))
+}
+
 async function loadDraftPreview(type) {
   const product = draftDetails.value
   const signal = detailRequest?.signal
-  if (!canOpenDraft.value || product?.status !== 'draft' || product.kind !== 'simple' || !Number.isInteger(product.version)
-      || product.version < 1 || !signal || signal.aborted || previewLoading.value
+  if (!canOpenDraft.value || !supportsDraftPreview(product, type) || !signal || signal.aborted || previewLoading.value
       || lifecycleSaving.value || lifecycleNeedsReload.value) return
   previewType.value = type
   draftPreview.value = null
@@ -112,7 +116,7 @@ async function loadDraftPreview(type) {
       lifecycleStatus.value = 'Черновик изменился. Закройте и снова откройте сведения.'
       return
     }
-    if (activate && (data.kind !== 'simple' || data.marketplace_operation_performed !== false
+    if (activate && (data.kind !== product.kind || data.marketplace_operation_performed !== false
         || !Array.isArray(data.issues) || !data.issues.every(issue => typeof issue?.message === 'string')
         || data.ready_for_local_activation !== (data.issues.length === 0))) {
       throw new Error('Unexpected activation preview')
@@ -408,7 +412,7 @@ onBeforeUnmount(() => {
                     history
                   />
                   <section
-                    v-if="draftDetails?.status === 'draft' && draftDetails.kind === 'simple' && Number.isInteger(draftDetails.version) && draftDetails.version > 0"
+                    v-if="supportsDraftPreview(draftDetails, 'archive')"
                     aria-label="Предварительная проверка архива"
                   >
                     <BaseButton
@@ -436,7 +440,7 @@ onBeforeUnmount(() => {
                     </div>
                   </section>
                   <section
-                    v-if="draftDetails?.status === 'draft' && draftDetails.kind === 'simple' && Number.isInteger(draftDetails.version) && draftDetails.version > 0"
+                    v-if="supportsDraftPreview(draftDetails, 'activation')"
                     aria-label="Готовность к локальной активации"
                   >
                     <BaseButton

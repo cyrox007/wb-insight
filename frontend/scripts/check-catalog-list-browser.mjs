@@ -30,6 +30,7 @@ try {
       let editorDraftVersion = 1
       let editorChanges = {}
       const editCalls = []
+      const groupPreviewCalls = []
       const groupCreateCalls = []
       const groupEditCalls = []
       let createdGroup = null
@@ -189,6 +190,21 @@ try {
               { version: 34, action: 'future_action', snapshot: {} },
             ] : [{ version: 1, action: 'create', snapshot: { title: 'Первое название' } }],
             offset: Number(params.offset), limit: 30, has_more: first,
+          } })
+        }
+        if (width === 768 && endpoint === 'GET /api/catalog/products/second/activation-preview') {
+          groupPreviewCalls.push(endpoint)
+          const attempt = groupPreviewCalls.length
+          return route.fulfill({ json: {
+            product_id: 'second', product_version: attempt === 1 ? 2 : 1,
+            kind: attempt === 2 ? 'simple' : 'variable',
+            ready_for_local_activation: false, marketplace_operation_performed: false,
+            offers_by_status: { draft: 2, active: 0, archived: 0, deleted: 0 },
+            offers_snapshot: [{ id: 'group-preview-internal', version: 1 }],
+            issues: [
+              { code: 'DUPLICATE_VARIANT_COMBINATION', message: 'Повтор сочетания SKU-1 и SKU-2' },
+              { code: 'MISSING_AXIS_VALUE', message: 'Не выбрана ось для SKU-3' },
+            ],
           } })
         }
         if (width === 360 && endpoint === 'GET /api/catalog/products/first/activation-preview') {
@@ -464,6 +480,24 @@ try {
         assert.deepEqual(historyCalls, [{ limit: '30', offset: '0' }])
         assert.equal(offerCalls.length, 3)
         assert.equal(offerHistoryCalls.length, 1)
+        assert.deepEqual(groupPreviewCalls, [])
+        const groupPreview = page.getByRole('region', { name: 'Готовность к локальной активации' })
+        const checkGroup = groupPreview.getByRole('button', { name: 'Проверить готовность' })
+        await expect(page.getByRole('region', { name: 'Предварительная проверка архива' })).toHaveCount(0)
+        await checkGroup.press('Enter')
+        await expect(groupPreview.getByRole('status')).toContainText('Черновик изменился')
+        await expect(groupPreview.getByRole('list')).toHaveCount(0)
+        await checkGroup.press('Enter')
+        await expect(groupPreview.getByRole('status')).toContainText('Не удалось загрузить')
+        await expect(groupPreview.getByRole('list')).toHaveCount(0)
+        await checkGroup.press('Enter')
+        await expect(groupPreview.getByRole('status')).toContainText('Черновик пока не готов')
+        await expect(groupPreview.getByRole('listitem')).toHaveCount(2)
+        await expect(groupPreview).toContainText('Повтор сочетания SKU-1 и SKU-2')
+        await expect(groupPreview).toContainText('Не выбрана ось для SKU-3')
+        await expect(groupPreview).not.toContainText('group-preview-internal')
+        await expect(groupPreview.getByRole('button')).toBeFocused()
+        assert.equal(groupPreviewCalls.length, 3)
         await nextDraft.press('Enter')
         assert.equal(offerCalls.length, 3)
         await expect(results).not.toBeFocused()
@@ -692,7 +726,8 @@ try {
         const openGroup = name => list.getByRole('button', { name: 'Сведения о черновике: ' + name, exact: true })
         await openGroup('Синтетическая группа').press('Enter')
         await expect(list).toContainText('Бренд группы')
-        await expect(list.getByRole('button', { name: 'Проверить готовность' })).toHaveCount(0)
+        await expect(list.getByRole('button', { name: 'Проверить готовность' })).toBeVisible()
+        assert.equal(groupPreviewCalls.length, 3) // No preview fetch when opening another group.
         await list.getByRole('button', { name: 'Редактировать данные группы', exact: true }).press('Enter')
         const editGroup = page.getByRole('form', { name: 'Основные данные группы ТП' })
         const name = editGroup.getByLabel('Название товара')
