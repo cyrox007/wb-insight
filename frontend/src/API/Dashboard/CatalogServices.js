@@ -27,6 +27,10 @@ export default class CatalogServices {
         return $api.get(path, { params, signal })
     }
 
+    static activationPreview(id, signal) {
+        return $api.get('/catalog/products/' + encodeURIComponent(id) + '/activation-preview', { signal })
+    }
+
     static archivePreview(id, signal) {
         return $api.get('/catalog/products/' + encodeURIComponent(id) + '/archive-preview', { signal })
     }

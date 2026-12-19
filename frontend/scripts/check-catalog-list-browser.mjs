@@ -18,6 +18,7 @@ try {
       const offerCalls = []
       const offerHistoryCalls = []
       const historyCalls = []
+      const activationPreviewCalls = []
       const archivePreviewCalls = []
       const archiveWrites = []
       const restoreWrites = []
@@ -143,6 +144,18 @@ try {
             offset: Number(params.offset), limit: 30, has_more: first,
           } })
         }
+        if (width === 360 && endpoint === 'GET /api/catalog/products/first/activation-preview') {
+          activationPreviewCalls.push(endpoint)
+          const version = activationPreviewCalls.length === 1 ? 2 : 1
+          const ready = activationPreviewCalls.length === 3
+          return route.fulfill({ json: {
+            product_id: 'first', product_version: version, kind: 'simple',
+            ready_for_local_activation: ready, marketplace_operation_performed: false,
+            offers_by_status: { draft: ready ? 1 : 0, active: 0, archived: 0, deleted: 0 },
+            offers_snapshot: ready ? [{ id: 'hidden-offer-id', version: 3 }] : [],
+            issues: ready ? [] : [{ code: 'OFFER_COUNT_INVALID', message: 'Нужно ровно одно предложение-черновик' }],
+          } })
+        }
         if (endpoint === 'GET /api/catalog/products/first/archive-preview') {
           archivePreviewCalls.push(endpoint)
           if (width !== 360) return route.fulfill({ status: 403 })
@@ -233,10 +246,30 @@ try {
         if (width === 360) {
           await expect(page.getByText('Описание first', { exact: true })).toBeVisible()
           await expect(page.getByText('Бренд стенда', { exact: true })).toBeVisible()
+          const activation = page.getByRole('region', { name: 'Готовность к локальной активации' })
+          const check = activation.getByRole('button', { name: 'Проверить готовность' })
+          await expect(check).toBeVisible()
+          assert.deepEqual(activationPreviewCalls, [])
+          await check.press('Enter')
+          await expect(activation.getByRole('status')).toContainText('Черновик изменился')
+          await expect(activation.getByRole('list')).toHaveCount(0)
+          await check.press('Enter')
+          await expect(activation.getByRole('status')).toContainText('пока не готов')
+          await expect(activation.getByRole('list')).toContainText('Нужно ровно одно предложение-черновик')
+          const refreshActivation = activation.getByRole('button', { name: 'Обновить проверку готовности' })
+          await refreshActivation.press('Enter')
+          await expect(activation.getByRole('status')).toContainText('готов к локальной активации')
+          await expect(activation.getByRole('list')).toHaveCount(0)
+          await expect(activation.getByRole('button')).toHaveCount(1)
+          await expect(activation).not.toContainText('hidden-offer-id')
+          await expect(refreshActivation).toBeFocused()
+          assert.equal(activationPreviewCalls.length, 3)
+          assert.deepEqual(archiveWrites, [])
           const archive = page.getByRole('region', { name: 'Предварительная проверка архива' })
           const archiveButton = archive.getByRole('button', { name: 'Проверить перед архивированием' })
           assert.deepEqual(archivePreviewCalls, [])
           await archiveButton.press('Enter')
+          await expect(activation.getByRole('status')).toHaveCount(0) // The two preview results cannot mix.
           await expect(archive.getByRole('status')).toContainText('Попробуйте ещё раз')
           await archiveButton.press('Enter')
           await expect(archive.getByRole('status')).toContainText('Черновик изменился')
