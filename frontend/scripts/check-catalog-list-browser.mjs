@@ -14,6 +14,8 @@ try {
       const seen = []
       const unexpected = []
       const detailCalls = []
+      const createCalls = []
+      let created = false
       const canOpenDraft = [360, 390, 768].includes(width)
       let releaseDetail
       const pendingDetail = new Promise(resolve => { releaseDetail = resolve })
@@ -33,6 +35,14 @@ try {
           return route.fulfill({ json: { tokens: [], capabilities: { catalog_list: true, catalog_write: canOpenDraft } } })
         }
         if (endpoint.startsWith('GET /api/dashboard/')) return route.fulfill({ json: { stats: {} } })
+        if (endpoint === 'POST /api/catalog/products') {
+          const data = request.postDataJSON()
+          createCalls.push(data)
+          if (width === 768) return route.abort('failed')
+          if (width !== 360) { unexpected.push(endpoint); return route.fulfill({ status: 403 }) }
+          created = true
+          return route.fulfill({ status: 201, json: { ...data, id: 'new-simple', status: 'draft' } })
+        }
         if (endpoint === 'GET /api/catalog/products') {
           const params = Object.fromEntries(url.searchParams)
           seen.push(params)
@@ -40,7 +50,7 @@ try {
           const filtered = Boolean(params.q)
           const name = second ? 'Товар со второй страницы' : 'А'.repeat(255)
           return route.fulfill({ json: {
-            items: filtered ? [] : [{ id: second ? 'second' : 'first', title: name, kind: 'simple', status: 'draft' }],
+            items: filtered ? [] : [{ id: second ? 'second' : 'first', title: name, kind: 'simple', status: 'draft' }, ...(created && !second ? [{ id: 'new-simple', title: createCalls[0].title, kind: 'simple', status: 'draft' }] : [])],
             offset: Number(params.offset), limit: 30, has_more: !second && !filtered,
           } })
         }
@@ -132,6 +142,32 @@ try {
         { offset: '0', limit: '30', status: 'archived', kind: 'fixed_bundle', q: 'SKU-123' },
       ])
       assert.deepEqual(detailCalls, width === 768 ? ['first', 'second'] : canOpenDraft ? ['first'] : [])
+      const createButton = page.getByRole('button', { name: 'Создать простой товар' })
+      if (!canOpenDraft) await expect(createButton).toHaveCount(0)
+      if ([360, 768].includes(width)) {
+        await createButton.press('Enter')
+        const form = page.getByRole('form', { name: 'Новый простой товар' })
+        const title = form.getByLabel('Название товара')
+        await expect(title).toBeFocused()
+        const save = form.getByRole('button', { name: 'Сохранить черновик' })
+        await title.fill('  Тестовый черновик  ')
+        page.once('dialog', d => d.dismiss())
+        await save.press('Enter')
+        assert.deepEqual(createCalls, [])
+        page.once('dialog', d => d.accept())
+        await save.press('Enter')
+        if (width === 360) {
+          await expect(page.getByText('Черновик сохранён: Тестовый черновик', { exact: true })).toBeVisible()
+          await expect(list).toContainText('Тестовый черновик')
+          await expect(createButton).toBeFocused()
+        } else {
+          await expect(form.getByRole('alert')).toContainText('Не удалось подтвердить сохранение')
+          await expect(save).toBeDisabled()
+        }
+        assert.deepEqual(createCalls, [{ kind: 'simple', title: 'Тестовый черновик' }])
+      } else {
+        assert.deepEqual(createCalls, [])
+      }
       assert.deepEqual(unexpected, [])
     } finally {
       await context.close()
