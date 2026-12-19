@@ -55,15 +55,22 @@ const editing = ref(null)
 const confirmation = ref('')
 const createSimpleAction = ref(null)
 const createGroupAction = ref(null)
+const createFixedBundleAction = ref(null)
+const basicDraftKinds = ['simple', 'variable', 'fixed_bundle']
+const editLabels = {
+  simple: 'Редактировать черновик',
+  variable: 'Редактировать данные группы',
+  fixed_bundle: 'Редактировать данные комплекта',
+}
 const canEditDraft = computed(() => {
   const draft = draftDetails.value
-  return canOpenDraft.value && draft?.status === 'draft' && ['simple', 'variable'].includes(draft.kind)
+  return canOpenDraft.value && draft?.status === 'draft' && basicDraftKinds.includes(draft.kind)
     && Number.isInteger(draft.version) && draft.version > 0
 })
 
 function startCreate(draftKind) {
   if (lifecycleSaving.value || !canOpenDraft.value || loading.value || failure.value) return
-  if (draftKind !== 'simple' && draftKind !== 'variable') return
+  if (!basicDraftKinds.includes(draftKind)) return
   closeDraft()
   confirmation.value = ''
   creating.value = draftKind
@@ -77,7 +84,11 @@ function startEdit() {
 }
 
 async function finishCreate(title, { refreshDrafts = false } = {}) {
-  const createAction = (editing.value?.kind ?? creating.value) === 'variable' ? createGroupAction : createSimpleAction
+  const createAction = {
+    simple: createSimpleAction,
+    variable: createGroupAction,
+    fixed_bundle: createFixedBundleAction,
+  }[editing.value?.kind ?? creating.value]
   creating.value = null
   editing.value = null
   if (title !== undefined) {
@@ -90,7 +101,7 @@ async function finishCreate(title, { refreshDrafts = false } = {}) {
     await applyFilters()
   }
   await nextTick()
-  if (document.activeElement === document.body) createAction.value?.$el.focus()
+  if (document.activeElement === document.body) createAction?.value?.$el.focus()
 }
 
 function supportsDraftPreview(product, type) {
@@ -315,6 +326,7 @@ onBeforeUnmount(() => {
       <div v-if="canOpenDraft && !failure" v-show="!creating && !editing" class="catalog-create-actions">
         <BaseButton ref="createSimpleAction" :disabled="loading" @click="startCreate('simple')">Создать простой товар</BaseButton>
         <BaseButton ref="createGroupAction" variant="outline" :disabled="loading" @click="startCreate('variable')">Создать группу ТП</BaseButton>
+        <BaseButton ref="createFixedBundleAction" variant="outline" :disabled="loading" @click="startCreate('fixed_bundle')">Создать фиксированный комплект</BaseButton>
       </div>
     </header>
 
@@ -393,7 +405,7 @@ onBeforeUnmount(() => {
                     v-if="canEditDraft"
                     variant="outline"
                     @click="startEdit"
-                  >{{ draftDetails.kind === 'variable' ? 'Редактировать данные группы' : 'Редактировать черновик' }}</BaseButton>
+                  >{{ editLabels[draftDetails.kind] }}</BaseButton>
                   <DraftRecordList
                     v-if="draftDetails?.kind === 'simple' || (draftDetails?.kind === 'variable' && draftDetails.status === 'draft')"
                     :product-id="item.id"

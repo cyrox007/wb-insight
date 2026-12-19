@@ -7,12 +7,17 @@ import FormMessage from '@/components/UI/FormMessage.vue'
 
 const props = defineProps({
   draft: Object,
-  createKind: { type: String, default: 'simple', validator: kind => kind === 'simple' || kind === 'variable' },
+  createKind: { type: String, default: 'simple', validator: kind => ['simple', 'variable', 'fixed_bundle'].includes(kind) },
 })
 const emit = defineEmits(['cancel', 'created'])
 const baseline = ref(props.draft)
 const draftKind = props.draft?.kind ?? props.createKind
-const isGroup = draftKind === 'variable'
+const headings = {
+  simple: { create: 'Новый простой товар', edit: 'Редактирование черновика' },
+  variable: { create: 'Новая группа ТП', edit: 'Основные данные группы ТП' },
+  fixed_bundle: { create: 'Новый фиксированный комплект', edit: 'Основные данные комплекта' },
+}
+const heading = computed(() => headings[draftKind]?.[props.draft ? 'edit' : 'create'])
 const title = ref(props.draft?.title ?? '')
 const form = ref(null)
 const optionalFields = [
@@ -175,11 +180,9 @@ async function save() {
 
 <template>
   <form ref="form" class="simple-draft-form" aria-labelledby="simple-draft-title" @submit.prevent="save">
-    <h2 id="simple-draft-title">{{
-      isGroup ? (draft ? 'Основные данные группы ТП' : 'Новая группа ТП')
-        : (draft ? 'Редактирование черновика' : 'Новый простой товар')
-    }}</h2>
-    <p v-if="isGroup">Здесь сохраняются только общие данные черновика. Оси и комбинации не настраиваются в этой форме.</p>
+    <h2 id="simple-draft-title">{{ heading }}</h2>
+    <p v-if="draftKind === 'variable'">Здесь сохраняются только общие данные черновика. Оси и комбинации не настраиваются в этой форме.</p>
+    <p v-if="draftKind === 'fixed_bundle'">Здесь сохраняются только общие данные черновика. Состав комплекта не настраивается в этой форме.</p>
     <label for="simple-draft-name">Название товара</label>
     <input
       id="simple-draft-name"

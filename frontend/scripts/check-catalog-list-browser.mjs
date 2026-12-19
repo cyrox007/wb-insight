@@ -31,6 +31,9 @@ try {
       let editorChanges = {}
       const editCalls = []
       const groupPreviewCalls = []
+      const bundleCreateCalls = []
+      const bundleEditCalls = []
+      let createdBundle
       const groupCreateCalls = []
       const groupEditCalls = []
       let createdGroup = null
@@ -57,6 +60,11 @@ try {
         if (endpoint.startsWith('GET /api/dashboard/')) return route.fulfill({ json: { stats: {} } })
         if (endpoint === 'POST /api/catalog/products') {
           const data = request.postDataJSON()
+          if (width === 768 && data.kind === 'fixed_bundle') {
+            bundleCreateCalls.push(data)
+            createdBundle = { ...data, id: 'new-fixed-bundle', status: 'draft', version: 1 }
+            return route.fulfill({ status: 201, json: createdBundle })
+          }
           if (width === 768 && data.kind === 'variable') {
             groupCreateCalls.push(data)
             createdGroup = { ...data, id: 'new-group', status: 'draft', version: 1 }
@@ -92,9 +100,18 @@ try {
             } })
           }
           return route.fulfill({ json: {
-            items: filtered ? [] : [{ id: second ? 'second' : 'first', title: name, kind: width === 768 && second ? 'variable' : 'simple', status: 'draft' }, ...(created && !archived && !second ? [{ id: 'new-simple', title: createCalls[0].title, kind: 'simple', status: 'draft' }] : []), ...(createdGroup && !second ? [createdGroup] : [])],
+            items: filtered ? [] : [{ id: second ? 'second' : 'first', title: name, kind: width === 768 && second ? 'variable' : 'simple', status: 'draft' }, ...(created && !archived && !second ? [{ id: 'new-simple', title: createCalls[0].title, kind: 'simple', status: 'draft' }] : []), ...(createdGroup && !second ? [createdGroup] : []), ...(createdBundle && !second ? [createdBundle] : [])],
             offset: Number(params.offset), limit: 30, has_more: !second && !filtered,
           } })
+        }
+        if (width === 768 && endpoint === 'GET /api/catalog/products/new-fixed-bundle') {
+          return route.fulfill({ json: createdBundle })
+        }
+        if (width === 768 && endpoint === 'PATCH /api/catalog/products/new-fixed-bundle') {
+          const data = request.postDataJSON()
+          bundleEditCalls.push(data)
+          createdBundle = { ...createdBundle, title: data.title, version: 2 }
+          return route.fulfill({ json: createdBundle })
         }
         if (width === 768 && endpoint === 'PATCH /api/catalog/products/new-group') {
           const data = request.postDataJSON()
@@ -757,6 +774,34 @@ try {
         await expect(list).toContainText('Изготовитель с сервера')
         await expect(list).toContainText('Группа торговых предложений · Черновик')
         assert.equal(offerCalls.length, 3) // Only the earlier explicit group-offer scenario.
+        const createBundle = page.getByRole('button', { name: 'Создать фиксированный комплект', exact: true })
+        await createBundle.press('Enter')
+        const newBundle = page.getByRole('form', { name: 'Новый фиксированный комплект' })
+        await expect(newBundle).toContainText('Состав комплекта не настраивается')
+        let bundleTitle = newBundle.getByLabel('Название товара')
+        await expect(bundleTitle).toBeFocused()
+        await bundleTitle.fill('Комплект стенда')
+        page.once('dialog', d => d.dismiss())
+        await newBundle.getByRole('button', { name: 'Сохранить черновик' }).press('Enter')
+        assert.deepEqual(bundleCreateCalls, [])
+        page.once('dialog', d => d.accept())
+        await newBundle.getByRole('button', { name: 'Сохранить черновик' }).press('Enter')
+        await expect(createBundle).toBeFocused()
+        assert.deepEqual(bundleCreateCalls, [{ kind: 'fixed_bundle', title: 'Комплект стенда' }])
+
+        await openGroup('Комплект стенда').press('Enter')
+        await expect(page.getByRole('region', { name: 'Готовность к локальной активации' })).toHaveCount(0)
+        await expect(page.getByRole('region', { name: 'Торговые предложения черновика' })).toHaveCount(0)
+        await list.getByRole('button', { name: 'Редактировать данные комплекта', exact: true }).press('Enter')
+        const editBundle = page.getByRole('form', { name: 'Основные данные комплекта' })
+        bundleTitle = editBundle.getByLabel('Название товара')
+        await expect(bundleTitle).toHaveValue('Комплект стенда')
+        await bundleTitle.fill('Комплект после правки')
+        page.once('dialog', d => d.accept())
+        await editBundle.getByRole('button', { name: 'Сохранить черновик' }).press('Enter')
+        await expect(openGroup('Комплект после правки')).toBeVisible()
+        await expect(list).toContainText('Фиксированный комплект · Черновик')
+        assert.deepEqual(bundleEditCalls, [{ expected_version: 1, title: 'Комплект после правки' }])
         assert.equal(await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth)), 0)
       }
       assert.deepEqual(unexpected, [])
