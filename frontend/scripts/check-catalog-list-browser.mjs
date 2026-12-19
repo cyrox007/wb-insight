@@ -33,6 +33,7 @@ try {
       const groupPreviewCalls = []
       const bundleCreateCalls = []
       const bundleEditCalls = []
+      const bundleHistoryCalls = []
       const bundleDrafts = new Map()
       const groupCreateCalls = []
       const groupEditCalls = []
@@ -103,6 +104,18 @@ try {
           return route.fulfill({ json: {
             items: filtered ? [] : [{ id: second ? 'second' : 'first', title: name, kind: width === 768 && second ? 'variable' : 'simple', status: 'draft' }, ...(created && !archived && !second ? [{ id: 'new-simple', title: createCalls[0].title, kind: 'simple', status: 'draft' }] : []), ...(createdGroup && !second ? [createdGroup] : []), ...(!second ? bundleDrafts.values() : [])],
             offset: Number(params.offset), limit: 30, has_more: !second && !filtered,
+          } })
+        }
+        const bundleHistoryMatch = url.pathname.match(/^\/api\/catalog\/products\/([^/]+)\/revisions$/)
+        const bundleForHistory = bundleDrafts.get(bundleHistoryMatch?.[1])
+        if (width === 768 && bundleForHistory && request.method() === 'GET') {
+          bundleHistoryCalls.push([bundleForHistory.id, Object.fromEntries(url.searchParams)])
+          return route.fulfill({ json: {
+            items: [
+              { version: 2, action: 'edit', snapshot: { title: bundleForHistory.title } },
+              { version: 1, action: 'create', snapshot: { title: bundleForHistory.title.replace('после правки', 'стенда') } },
+            ],
+            offset: 0, limit: 30, has_more: false,
           } })
         }
         const bundle = bundleDrafts.get(url.pathname.split('/').at(-1))
@@ -816,6 +829,21 @@ try {
           await expect(list).toContainText(`${label} · Черновик`)
           assert.equal(bundleEditCalls.length, priorWrites + 1)
           assert.deepEqual(bundleEditCalls.at(-1), [`new-${kind}`, { expected_version: 1, title: changedTitle }])
+
+          await openGroup(changedTitle).press('Enter')
+          const bundleHistory = list.getByRole('region', { name: 'История черновика' })
+          const historyButton = bundleHistory.getByRole('button', { name: 'Показать историю', exact: true })
+          await expect(historyButton).toBeVisible()
+          assert.equal(bundleHistoryCalls.length, priorWrites)
+          await historyButton.press('Enter')
+          const versions = bundleHistory.getByRole('list', { name: 'Версии черновика' }).getByRole('listitem')
+          await expect(versions).toHaveCount(2)
+          await expect(versions.nth(0)).toContainText(changedTitle)
+          await expect(versions.nth(1)).toContainText(title)
+          await expect(bundleHistory).toBeFocused()
+          assert.equal(bundleHistoryCalls.length, priorWrites + 1)
+          assert.deepEqual(bundleHistoryCalls.at(-1), [`new-${kind}`, { limit: '30', offset: '0' }])
+
         }
         assert.equal(await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth)), 0)
       }

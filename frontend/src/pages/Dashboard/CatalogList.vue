@@ -423,7 +423,7 @@ onBeforeUnmount(() => {
                     </template>
                   </DraftRecordList>
                   <DraftRecordList
-                    v-if="draftDetails?.kind === 'simple' || (draftDetails?.kind === 'variable' && draftDetails.status === 'draft')"
+                    v-if="draftDetails && (draftDetails.kind === 'simple' || draftDetails.status === 'draft')"
                     :product-id="item.id"
                     history
                   />
