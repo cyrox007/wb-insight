@@ -21,6 +21,12 @@ export default class CatalogServices {
         return $api.get('/catalog/products/' + encodeURIComponent(id) + '/revisions', { params, signal })
     }
 
+    static listOfferRevisions(productId, offerId, params, signal) {
+        const path = '/catalog/products/' + encodeURIComponent(productId)
+            + '/offers/' + encodeURIComponent(offerId) + '/revisions'
+        return $api.get(path, { params, signal })
+    }
+
     static archivePreview(id, signal) {
         return $api.get('/catalog/products/' + encodeURIComponent(id) + '/archive-preview', { signal })
     }
