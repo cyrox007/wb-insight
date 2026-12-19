@@ -147,6 +147,16 @@ try {
             offset: Number(params.offset), limit: 30, has_more: first,
           } })
         }
+        if (width === 768 && endpoint === 'GET /api/catalog/products/second/revisions') {
+          historyCalls.push(Object.fromEntries(url.searchParams))
+          return route.fulfill({ json: {
+            items: [
+              { version: 2, action: 'edit', snapshot: { title: 'Группа после правки' }, request_id: 'GROUP-INTERNAL-ID' },
+              { version: 1, action: 'create', snapshot: { title: 'Группа до правки' } },
+            ],
+            offset: 0, limit: 30, has_more: false,
+          } })
+        }
         if (endpoint === 'GET /api/catalog/products/first/revisions') {
           const params = Object.fromEntries(url.searchParams)
           historyCalls.push(params)
@@ -385,7 +395,8 @@ try {
         const offers = page.getByRole('region', { name: 'Торговые предложения черновика' })
         assert.deepEqual(offerCalls, [])
         await expect(page.getByRole('button', { name: 'Редактировать черновик' })).toHaveCount(0)
-        await expect(page.getByRole('region', { name: 'История черновика' })).toHaveCount(0)
+        await expect(page.getByRole('region', { name: 'История черновика' })).toBeVisible()
+        assert.deepEqual(historyCalls, [])
         await offers.getByRole('button', { name: 'Показать SKU' }).press('Enter')
         await expect.poll(() => offerCalls.length).toBe(1)
         const aborted = page.waitForEvent('requestfailed', request => new URL(request.url()).pathname.endsWith('/second/offers'))
@@ -420,6 +431,17 @@ try {
         await expect(siblingHistory.getByRole('button', { name: 'Показать историю SKU' })).toBeVisible()
         assert.deepEqual(offerHistoryCalls, [{ limit: '30', offset: '0' }])
         assert.deepEqual(historyCalls, [])
+        const productHistory = page.getByRole('region', { name: 'История черновика', exact: true })
+        await productHistory.getByRole('button', { name: 'Показать историю', exact: true }).press('Enter')
+        const productRevisions = productHistory.getByRole('list', { name: 'Версии черновика' })
+        await expect(productRevisions.getByRole('listitem')).toHaveCount(2)
+        await expect(productRevisions.getByRole('listitem').nth(0)).toContainText('Группа после правки')
+        await expect(productRevisions.getByRole('listitem').nth(1)).toContainText('Группа до правки')
+        await expect(productRevisions).not.toContainText(/GROUP-INTERNAL-ID|GROUP-SKU-1/)
+        await expect(productHistory).toBeFocused()
+        assert.deepEqual(historyCalls, [{ limit: '30', offset: '0' }])
+        assert.equal(offerCalls.length, 3)
+        assert.equal(offerHistoryCalls.length, 1)
         await nextDraft.press('Enter')
         assert.equal(offerCalls.length, 3)
         await expect(results).not.toBeFocused()
