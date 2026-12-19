@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from models.catalog import (
-    CatalogOffer, CatalogOfferAttributeValue, CatalogOfferRevision, CatalogProduct,
+    CatalogAttributeDefinition, CatalogOffer, CatalogOfferAttributeValue, CatalogOfferRevision, CatalogProduct,
     CatalogProductRevision, CatalogProductVariantAxis,
 )
 from models.subscription_model import SubscriptionStatus
@@ -250,6 +250,38 @@ async def list_catalog_offer_drafts(
     if not rows:
         raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
     items = [item for _, item in rows if item is not None]
+    return items[:limit], len(items) > limit
+
+
+async def list_catalog_variant_axes(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, limit: int, offset: int,
+) -> tuple[list[dict], bool]:
+    """Только явные оси своей группы ТП, в заданном для карточки порядке."""
+    _validate_page(limit, offset)
+    await _require_active_seller(session, owner_id, lock=False)
+    axis, definition = CatalogProductVariantAxis, CatalogAttributeDefinition
+    page = (
+        select(axis.attribute_id, axis.position, definition.slug, definition.type,
+               definition.unit, definition.allow_custom)
+        .select_from(axis)
+        .join(definition, (definition.user_id == axis.user_id) & (definition.id == axis.attribute_id))
+        .where(axis.user_id == CatalogProduct.user_id, axis.product_id == CatalogProduct.id)
+        .correlate(CatalogProduct)
+        .order_by(axis.position)
+        .offset(offset).limit(limit + 1)
+        .lateral()
+    )
+    fields = tuple(page.c)
+    stmt = (
+        _own_products(owner_id).where(CatalogProduct.id == product_id, CatalogProduct.kind == "variable")
+        .with_only_columns(*fields, maintain_column_froms=True)
+        .outerjoin(page, true())
+        .order_by(page.c.position)
+    )
+    rows = (await session.execute(stmt)).mappings().all()
+    if not rows:
+        raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
+    items = [dict(row) for row in rows if row["attribute_id"] is not None]
     return items[:limit], len(items) > limit
 
 
