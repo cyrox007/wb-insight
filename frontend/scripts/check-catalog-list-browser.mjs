@@ -19,6 +19,10 @@ try {
       const historyCalls = []
       const archivePreviewCalls = []
       const archiveWrites = []
+      const restoreWrites = []
+      const restoreDetails = []
+      let restoreVersion = 5
+      let restored = false
       let archived = false
       let created = false
       let editorDraftVersion = 1
@@ -65,6 +69,17 @@ try {
           const second = params.offset === '30'
           const filtered = Boolean(params.q)
           const name = second ? 'Товар со второй страницы' : 'А'.repeat(255)
+          if (!filtered && params.status === 'archived') {
+            const fixtureId = width === 360 ? 'new-simple' : 'archived-simple'
+            const present = width === 360 ? archived : [390, 1280].includes(width) && !restored
+            return route.fulfill({ json: {
+              items: present ? [
+                { id: fixtureId, title: 'Архивный товар стенда', kind: 'simple', status: 'archived', version: restoreVersion },
+                { id: 'archived-group', title: 'Архивная группа', kind: 'variable', status: 'archived', version: 5 },
+              ] : [],
+              offset: Number(params.offset), limit: 30, has_more: false,
+            } })
+          }
           return route.fulfill({ json: {
             items: filtered ? [] : [{ id: second ? 'second' : 'first', title: name, kind: 'simple', status: 'draft' }, ...(created && !archived && !second ? [{ id: 'new-simple', title: createCalls[0].title, kind: 'simple', status: 'draft' }] : [])],
             offset: Number(params.offset), limit: 30, has_more: !second && !filtered,
@@ -144,6 +159,28 @@ try {
           archived = true
           return route.fulfill({ json: {
             id: 'new-simple', version: 5, status: 'archived', marketplace_operation_performed: false,
+          } })
+        }
+        if (endpoint === 'GET /api/catalog/products/archived-simple'
+            || (archived && endpoint === 'GET /api/catalog/products/new-simple')) {
+          const id = url.pathname.split('/').at(-1)
+          restoreDetails.push(id)
+          return route.fulfill({ json: {
+            id, title: 'Архивный товар стенда', kind: 'simple', status: 'archived', version: restoreVersion,
+            description: 'Локальный товар', brand: null, manufacturer: null,
+          } })
+        }
+        if (/^POST \/api\/catalog\/products\/(new-simple|archived-simple)\/restore$/.test(endpoint)) {
+          restoreWrites.push(request.postDataJSON())
+          if (width === 360 && restoreWrites.length === 1) {
+            restoreVersion += 1
+            return route.fulfill({ status: 409, json: { error: { code: 'VERSION_CONFLICT' } } })
+          }
+          restored = true
+          archived = false
+          if (width === 390) return route.abort('failed') // The API committed, but its response was lost.
+          if (width === 360) return route.fulfill({ json: {
+            id: 'new-simple', title: 'Архивный товар стенда', kind: 'simple', status: 'draft', version: restoreVersion + 1,
           } })
         }
         if (endpoint.startsWith('GET /api/catalog/products/')) {
@@ -436,6 +473,59 @@ try {
         if (width !== 360) assert.deepEqual(editCalls, [])
       } else {
         assert.deepEqual(createCalls, [])
+      }
+      if ([360, 390, 1280].includes(width)) {
+        if (width === 390) {
+          page.once('dialog', d => d.accept())
+          await page.getByRole('button', { name: 'Отмена', exact: true }).press('Enter')
+        }
+        await filters.getByLabel('Статус').selectOption('archived')
+        await filters.getByLabel('Название или SKU').fill('')
+        await filters.getByLabel('Вид товара').selectOption('')
+        await filters.getByLabel('Название или SKU').press('Enter')
+        const archivedDetails = list.getByRole('button', { name: 'Сведения о товаре в архиве: Архивный товар стенда' })
+        const restorePanel = list.getByRole('region', { name: 'Восстановление из архива' })
+        const restore = restorePanel.getByRole('button', { name: 'Восстановить в черновики' })
+        await expect(list).toContainText('Архивный товар стенда')
+        await expect(list.getByRole('button', { name: /Архивная группа/ })).toHaveCount(0)
+        await expect(restore).toHaveCount(0)
+        assert.deepEqual(restoreDetails, [])
+        assert.deepEqual(restoreWrites, [])
+        if (width !== 1280) {
+          await archivedDetails.press('Enter')
+          await expect(restore).toBeVisible()
+          await expect(list.getByRole('button', { name: 'Редактировать черновик' })).toHaveCount(0)
+          await expect(list.getByRole('button', { name: 'Проверить перед архивированием' })).toHaveCount(0)
+          assert.deepEqual(restoreDetails, [width === 360 ? 'new-simple' : 'archived-simple'])
+          page.once('dialog', d => d.dismiss())
+          await restore.press('Enter')
+          assert.deepEqual(restoreWrites, [])
+          page.once('dialog', d => d.accept())
+          await restore.press('Enter')
+          if (width === 360) {
+            await expect(restorePanel.getByRole('status')).toContainText('Черновик изменился')
+            await expect(restore).toHaveAttribute('aria-disabled', 'true')
+            await restore.press('Enter')
+            assert.deepEqual(restoreWrites, [{ expected_version: 5 }])
+            await filters.getByLabel('Название или SKU').press('Enter')
+            await archivedDetails.press('Enter')
+            page.once('dialog', d => d.accept())
+            await restore.press('Enter')
+            await expect(page.getByText('Черновик восстановлен: Архивный товар стенда')).toBeVisible()
+            await expect(page.getByRole('heading', { name: 'Товары не найдены' })).toBeVisible()
+            await expect(results).toBeFocused()
+            assert.deepEqual(restoreWrites, [{ expected_version: 5 }, { expected_version: 6 }])
+          } else {
+            await expect(restorePanel.getByRole('status')).toContainText('Не удалось подтвердить восстановление')
+            await expect(restore).toHaveAttribute('aria-disabled', 'true')
+            await restore.press('Enter')
+            assert.deepEqual(restoreWrites, [{ expected_version: 5 }])
+            await filters.getByLabel('Название или SKU').press('Enter')
+            await expect(page.getByRole('heading', { name: 'Товары не найдены' })).toBeVisible()
+          }
+        } else {
+          await expect(archivedDetails).toHaveCount(0)
+        }
       }
       assert.deepEqual(unexpected, [])
     } finally {
