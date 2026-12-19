@@ -16,6 +16,7 @@ try {
       const detailCalls = []
       const createCalls = []
       const offerCalls = []
+      const historyCalls = []
       let created = false
       let editorDraftVersion = 1
       let editorChanges = {}
@@ -98,6 +99,19 @@ try {
             offset: Number(params.offset), limit: 30, has_more: params.offset === '0',
           } })
         }
+        if (endpoint === 'GET /api/catalog/products/first/revisions') {
+          const params = Object.fromEntries(url.searchParams)
+          historyCalls.push(params)
+          if (width !== 360) return route.fulfill({ status: 403 })
+          const first = params.offset === '0'
+          return route.fulfill({ json: {
+            items: first ? [
+              { version: 35, action: 'edit', created_at: '2026-01-02T10:00:00Z', snapshot: { title: 'Я'.repeat(250) }, request_id: 'internal-id-123' },
+              { version: 34, action: 'future_action', snapshot: {} },
+            ] : [{ version: 1, action: 'create', snapshot: { title: 'Первое название' } }],
+            offset: Number(params.offset), limit: 30, has_more: first,
+          } })
+        }
         if (endpoint.startsWith('GET /api/catalog/products/')) {
           const id = url.pathname.split('/').at(-1)
           detailCalls.push(id)
@@ -151,6 +165,26 @@ try {
           await offerNav.getByRole('button', { name: 'Назад' }).press('Enter')
           await expect(offers.getByRole('list', { name: 'SKU предложений' })).toBeVisible()
           assert.deepEqual(offerCalls, ['0', '0', '30', '0'].map(offset => ({ limit: '30', offset })))
+          const history = page.getByRole('region', { name: 'История черновика' })
+          const versions = history.getByRole('list', { name: 'Версии черновика' })
+          const historyNav = history.getByRole('navigation', { name: 'Страницы истории' })
+          assert.deepEqual(historyCalls, [])
+          await history.getByRole('button', { name: 'Показать историю' }).press('Enter')
+          await expect(history).toBeFocused()
+          await expect(versions.getByRole('listitem').nth(0)).toContainText('Версия 35 · Изменение')
+          await expect(versions.getByRole('listitem').nth(1)).toHaveText('Версия 34 · Другое изменение')
+          await expect(versions.locator('time')).toHaveAttribute('datetime', '2026-01-02T10:00:00Z')
+          await expect(versions).toContainText('Я'.repeat(250))
+          await expect(versions).not.toContainText('internal-id-123')
+          await expect(offers.getByRole('list', { name: 'SKU предложений' })).toBeVisible()
+          assert.equal(await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth)), 0)
+          await historyNav.getByRole('button', { name: 'Далее' }).press('Enter')
+          await expect(versions).toContainText('Версия 1 · Создание')
+          await expect(versions).toContainText('Первое название')
+          await expect(historyNav.getByRole('button', { name: 'Далее' })).toBeDisabled()
+          await historyNav.getByRole('button', { name: 'Назад' }).press('Enter')
+          await expect(versions).toContainText('Версия 35 · Изменение')
+          assert.deepEqual(historyCalls, ['0', '30', '0'].map(offset => ({ limit: '30', offset })))
           assert.equal(await list.evaluate(element => element.scrollWidth - element.clientWidth), 0)
         } else if (width === 768) {
           await expect(page.getByText('Загрузка сведений…', { exact: true })).toBeVisible()
@@ -168,6 +202,8 @@ try {
         await expect(detailsButton).toHaveCount(0)
       }
       await expect(page.getByRole('region', { name: 'Торговые предложения черновика' })).toHaveCount(0)
+      await expect(page.getByRole('region', { name: 'История черновика' })).toHaveCount(0)
+      if (width !== 360) assert.deepEqual(historyCalls, [])
       if (width !== 360) assert.deepEqual(offerCalls, [])
       const results = page.getByRole('region', { name: 'Результаты каталога' })
       const nav = page.getByRole('navigation', { name: 'Страницы товаров' })

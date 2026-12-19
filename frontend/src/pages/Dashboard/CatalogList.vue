@@ -1,7 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import CatalogServices from '@/API/Dashboard/CatalogServices.js'
-import DraftOfferList from '@/components/catalog/DraftOfferList.vue'
+import DraftRecordList from '@/components/catalog/DraftRecordList.vue'
 import SimpleDraftForm from '@/components/catalog/SimpleDraftForm.vue'
 import FormMessage from '@/components/UI/FormMessage.vue'
 import DashboardState from '@/components/DashboardState.vue'
@@ -257,7 +257,8 @@ onBeforeUnmount(() => {
                     variant="outline"
                     @click="startEdit"
                   >Редактировать черновик</BaseButton>
-                  <DraftOfferList v-if="draftDetails?.kind === 'simple'" :key="item.id" :product-id="item.id" />
+                  <DraftRecordList v-if="draftDetails?.kind === 'simple'" :product-id="item.id" />
+                  <DraftRecordList v-if="draftDetails?.kind === 'simple'" :product-id="item.id" history />
                   <p v-if="draftError" role="status">{{ draftError }}</p>
                   <p v-else-if="!draftDetails" role="status">Загрузка сведений…</p>
                 </template>
