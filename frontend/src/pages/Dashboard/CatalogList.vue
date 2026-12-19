@@ -16,6 +16,13 @@ const kinds = {
 }
 const statuses = { draft: 'Черновики', active: 'Активные', archived: 'Архив' }
 const statusLabels = { draft: 'Черновик', active: 'Активный', archived: 'Архивный' }
+const dependencyLabels = {
+  marketplace_bindings: 'Привязки к площадкам',
+  bundles: 'Комплекты',
+  collections: 'Коллекции',
+  costs: 'Себестоимость',
+  facts: 'Операции и история продаж',
+}
 const { loadAccounts, catalogListAvailable, catalogWriteAvailable, accountsError } = useDashboardAccount()
 const pageSize = 30
 const maxOffset = 10000
@@ -37,6 +44,9 @@ const canOpenDraft = computed(() => catalogListAvailable.value && catalogWriteAv
 const openedDraftId = ref(null)
 const draftDetails = ref(null)
 const draftError = ref('')
+const archivePreview = ref(null)
+const archivePreviewStatus = ref('')
+const archivePreviewLoading = ref(false)
 const creating = ref(false)
 const editing = ref(null)
 const confirmation = ref('')
@@ -73,11 +83,41 @@ async function finishCreate(title, { refreshDrafts = false } = {}) {
   if (document.activeElement === document.body) createAction.value?.querySelector('button')?.focus()
 }
 
+async function loadArchivePreview() {
+  const product = draftDetails.value
+  const signal = detailRequest?.signal
+  if (!canOpenDraft.value || product?.kind !== 'simple' || !Number.isInteger(product.version)
+      || product.version < 1 || !signal || signal.aborted || archivePreviewLoading.value) return
+  archivePreview.value = null
+  archivePreviewStatus.value = 'Загрузка предварительной проверки…'
+  archivePreviewLoading.value = true
+  try {
+    const { data } = await CatalogServices.archivePreview(product.id, signal)
+    if (signal.aborted || !canOpenDraft.value) return
+    if (data.product_id !== product.id || data.product_version !== product.version) {
+      archivePreviewStatus.value = 'Черновик изменился. Закройте и снова откройте сведения.'
+      return
+    }
+    archivePreview.value = data
+    archivePreviewStatus.value = 'Предварительная проверка загружена.'
+  } catch (error) {
+    if (signal.aborted) return
+    archivePreviewStatus.value = [401, 403, 404].includes(error.response?.status)
+      ? 'Предварительная проверка недоступна. Обновите список.'
+      : 'Не удалось загрузить предварительную проверку. Попробуйте ещё раз.'
+  } finally {
+    if (!signal.aborted) archivePreviewLoading.value = false
+  }
+}
+
 function closeDraft() {
   detailRequest?.abort()
   openedDraftId.value = null
   draftDetails.value = null
   draftError.value = ''
+  archivePreview.value = null
+  archivePreviewStatus.value = ''
+  archivePreviewLoading.value = false
 }
 
 async function toggleDraft(item) {
@@ -259,6 +299,29 @@ onBeforeUnmount(() => {
                   >Редактировать черновик</BaseButton>
                   <DraftRecordList v-if="draftDetails?.kind === 'simple'" :product-id="item.id" />
                   <DraftRecordList v-if="draftDetails?.kind === 'simple'" :product-id="item.id" history />
+                  <section
+                    v-if="draftDetails?.kind === 'simple' && Number.isInteger(draftDetails.version) && draftDetails.version > 0"
+                    aria-label="Предварительная проверка архива"
+                  >
+                    <BaseButton
+                      variant="outline"
+                      :aria-disabled="archivePreviewLoading"
+                      @click="loadArchivePreview"
+                    >{{ archivePreview ? 'Обновить проверку архива' : 'Проверить перед архивированием' }}</BaseButton>
+                    <p v-if="archivePreviewStatus" role="status">{{ archivePreviewStatus }}</p>
+                    <div v-if="archivePreview">
+                      <p>Только предварительная проверка. Черновик не перенесён в архив.</p>
+                      <dl class="draft-details">
+                        <dt>Предложения (черновики / активные / архив / удалённые)</dt>
+                        <dd>{{ ['draft', 'active', 'archived', 'deleted'].map(key => archivePreview.offers_by_status[key]).join(' / ') }}</dd>
+                        <dt>Записей в истории товара</dt><dd>{{ archivePreview.product_revisions }}</dd>
+                        <dt>Записей в истории предложений</dt><dd>{{ archivePreview.offer_revisions }}</dd>
+                        <dt>Зависимости, которые эта проверка не охватывает</dt>
+                        <dd>{{ archivePreview.unchecked_dependencies.map(key => dependencyLabels[key] ?? 'Другая зависимость').join(', ') || 'Нет в ответе сервера' }}</dd>
+                      </dl>
+                      <p>Данные о продажах на площадках не проверены.</p>
+                    </div>
+                  </section>
                   <p v-if="draftError" role="status">{{ draftError }}</p>
                   <p v-else-if="!draftDetails" role="status">Загрузка сведений…</p>
                 </template>

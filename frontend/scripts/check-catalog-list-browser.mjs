@@ -17,6 +17,7 @@ try {
       const createCalls = []
       const offerCalls = []
       const historyCalls = []
+      const archivePreviewCalls = []
       let created = false
       let editorDraftVersion = 1
       let editorChanges = {}
@@ -112,6 +113,18 @@ try {
             offset: Number(params.offset), limit: 30, has_more: first,
           } })
         }
+        if (endpoint === 'GET /api/catalog/products/first/archive-preview') {
+          archivePreviewCalls.push(endpoint)
+          if (width !== 360) return route.fulfill({ status: 403 })
+          if (archivePreviewCalls.length === 1) return route.fulfill({ status: 503 })
+          return route.fulfill({ json: {
+            product_id: 'first', product_version: archivePreviewCalls.length === 2 ? 2 : 1,
+            offers_by_status: { draft: 1, active: 0, archived: 0, deleted: 2 },
+            product_revisions: 4, offer_revisions: 3,
+            unchecked_dependencies: ['marketplace_bindings', 'bundles'],
+            marketplace_sales_checked: false,
+          } })
+        }
         if (endpoint.startsWith('GET /api/catalog/products/')) {
           const id = url.pathname.split('/').at(-1)
           detailCalls.push(id)
@@ -119,7 +132,7 @@ try {
           if (id === 'new-simple' && created) return route.fulfill({ json: { id, status: 'draft', ...createCalls[0], ...editorChanges, version: editorDraftVersion } })
           if (width === 768 && id === 'first') await pendingDetail
           return route.fulfill({ json: {
-            id, kind: 'simple', status: 'draft', description: 'Описание ' + id, brand: 'Бренд стенда', manufacturer: null,
+            id, kind: 'simple', status: 'draft', version: 1, description: 'Описание ' + id, brand: 'Бренд стенда', manufacturer: null,
           } })
         }
         unexpected.push(endpoint)
@@ -149,6 +162,21 @@ try {
         if (width === 360) {
           await expect(page.getByText('Описание first', { exact: true })).toBeVisible()
           await expect(page.getByText('Бренд стенда', { exact: true })).toBeVisible()
+          const archive = page.getByRole('region', { name: 'Предварительная проверка архива' })
+          const archiveButton = archive.getByRole('button', { name: 'Проверить перед архивированием' })
+          assert.deepEqual(archivePreviewCalls, [])
+          await archiveButton.press('Enter')
+          await expect(archive.getByRole('status')).toContainText('Попробуйте ещё раз')
+          await archiveButton.press('Enter')
+          await expect(archive.getByRole('status')).toContainText('Черновик изменился')
+          await expect(archive.getByText('Данные о продажах на площадках не проверены.')).toHaveCount(0)
+          await archiveButton.press('Enter')
+          await expect(archive).toContainText('1 / 0 / 0 / 2')
+          await expect(archive).toContainText('Привязки к площадкам, Комплекты')
+          await expect(archive).toContainText('Данные о продажах на площадках не проверены.')
+          await expect(archive.getByRole('button', { name: 'Обновить проверку архива' })).toBeFocused()
+          assert.equal(await archive.evaluate(node => node.scrollWidth - node.clientWidth), 0)
+          assert.equal(archivePreviewCalls.length, 3)
           const offers = page.getByRole('region', { name: 'Торговые предложения черновика' })
           const offerNav = offers.getByRole('navigation', { name: 'Страницы предложений' })
           assert.deepEqual(offerCalls, []) // Expanding product metadata does not fetch offers.
@@ -203,7 +231,10 @@ try {
       }
       await expect(page.getByRole('region', { name: 'Торговые предложения черновика' })).toHaveCount(0)
       await expect(page.getByRole('region', { name: 'История черновика' })).toHaveCount(0)
-      if (width !== 360) assert.deepEqual(historyCalls, [])
+      if (width !== 360) {
+        assert.deepEqual(historyCalls, [])
+        assert.deepEqual(archivePreviewCalls, [])
+      }
       if (width !== 360) assert.deepEqual(offerCalls, [])
       const results = page.getByRole('region', { name: 'Результаты каталога' })
       const nav = page.getByRole('navigation', { name: 'Страницы товаров' })
