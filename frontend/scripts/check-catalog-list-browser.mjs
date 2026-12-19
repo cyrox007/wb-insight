@@ -38,7 +38,10 @@ try {
         if (endpoint === 'POST /api/catalog/products') {
           const data = request.postDataJSON()
           createCalls.push(data)
-          if (width === 768) return route.abort('failed')
+          if (width === 768) {
+            created = true // The API saved the draft, but the browser never received its response.
+            return route.abort('failed')
+          }
           if (width !== 360) { unexpected.push(endpoint); return route.fulfill({ status: 403 }) }
           created = true
           return route.fulfill({ status: 201, json: { ...data, id: 'new-simple', status: 'draft' } })
@@ -150,6 +153,13 @@ try {
         const title = form.getByLabel('Название товара')
         await expect(title).toBeFocused()
         const save = form.getByRole('button', { name: 'Сохранить черновик' })
+        if (width === 768) {
+          const previousListCalls = seen.length
+          await form.getByRole('button', { name: 'Отмена', exact: true }).press('Enter')
+          await expect(filters.getByLabel('Статус')).toHaveValue('archived')
+          assert.equal(seen.length, previousListCalls)
+          await createButton.press('Enter')
+        }
         await title.fill('  Тестовый черновик  ')
         page.once('dialog', d => d.dismiss())
         await save.press('Enter')
@@ -163,6 +173,12 @@ try {
         } else {
           await expect(form.getByRole('alert')).toContainText('Не удалось подтвердить сохранение')
           await expect(save).toBeDisabled()
+          const previousListCalls = seen.length
+          await form.getByRole('button', { name: 'Вернуться к списку', exact: true }).press('Enter')
+          await expect(list).toContainText('Тестовый черновик')
+          await expect(results).toBeFocused()
+          await expect(page.getByText('Черновик сохранён: Тестовый черновик', { exact: true })).toHaveCount(0)
+          assert.deepEqual(seen.slice(previousListCalls), [{ offset: '0', limit: '30', status: 'draft' }])
         }
         assert.deepEqual(createCalls, [{ kind: 'simple', title: 'Тестовый черновик' }])
       } else {

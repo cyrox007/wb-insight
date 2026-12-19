@@ -47,10 +47,12 @@ function startCreate() {
   creating.value = true
 }
 
-async function finishCreate(title) {
+async function finishCreate(title, { refreshDrafts = false } = {}) {
   creating.value = false
   if (title !== undefined) {
     confirmation.value = 'Черновик сохранён: ' + title
+  }
+  if (title !== undefined || refreshDrafts) {
     query.value = ''
     kind.value = ''
     status.value = 'draft'
@@ -174,7 +176,7 @@ onBeforeUnmount(() => {
     </header>
 
     <FormMessage v-if="confirmation" message-type="success" :message="confirmation" />
-    <SimpleDraftForm v-if="creating && canOpenDraft" @cancel="finishCreate()" @created="finishCreate" />
+    <SimpleDraftForm v-if="creating && canOpenDraft" @cancel="options => finishCreate(undefined, options)" @created="finishCreate" />
 
     <DashboardState v-else-if="failure === 'denied'" title="Нет доступа к списку товаров" />
     <DashboardState

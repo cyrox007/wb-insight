@@ -18,7 +18,7 @@ let current
 
 const discard = () => !dirty.value || uncertain.value || window.confirm('Уйти без сохранения черновика?')
 function cancel() {
-  if (!saving.value && discard()) emit('cancel')
+  if (!saving.value && discard()) emit('cancel', { refreshDrafts: uncertain.value })
 }
 
 onBeforeRouteLeave(() => !saving.value && discard())
