@@ -388,7 +388,11 @@ onBeforeUnmount(() => {
                       />
                     </template>
                   </DraftRecordList>
-                  <DraftRecordList v-if="draftDetails?.kind === 'simple'" :product-id="item.id" history />
+                  <DraftRecordList
+                    v-if="draftDetails?.kind === 'simple' || (draftDetails?.kind === 'variable' && draftDetails.status === 'draft')"
+                    :product-id="item.id"
+                    history
+                  />
                   <section
                     v-if="draftDetails?.status === 'draft' && draftDetails.kind === 'simple' && Number.isInteger(draftDetails.version) && draftDetails.version > 0"
                     aria-label="Предварительная проверка архива"
