@@ -16,6 +16,8 @@ try {
       const detailCalls = []
       const createCalls = []
       const offerCalls = []
+      const axisCalls = []
+      const emptyAxisCalls = []
       const offerHistoryCalls = []
       const historyCalls = []
       const activationPreviewCalls = []
@@ -155,6 +157,23 @@ try {
           return route.fulfill({
             json: { id: 'new-simple', status: 'draft', ...createCalls[0], ...editorChanges, version: editorDraftVersion },
           })
+        }
+        if (width === 768 && endpoint === 'GET /api/catalog/products/new-group/variant-axes') {
+          emptyAxisCalls.push(Object.fromEntries(url.searchParams))
+          return route.fulfill({ json: { items: [], offset: 0, limit: 30, has_more: false } })
+        }
+        if (width === 768 && endpoint === 'GET /api/catalog/products/second/variant-axes') {
+          const params = Object.fromEntries(url.searchParams)
+          axisCalls.push(params)
+          const offset = Number(params.offset)
+          const items = offset === 0
+            ? Array.from({ length: 30 }, (_, position) => ({
+                attribute_id: 'private-axis-id-' + position, position, slug: 'color-' + position,
+                type: 'enum', unit: null, allow_custom: false,
+              }))
+            : [{ attribute_id: 'private-axis-id-30', position: 30, slug: 'length-mm',
+                type: 'number', unit: 'мм', allow_custom: true }]
+          return route.fulfill({ json: { items, offset, limit: 30, has_more: offset === 0 } })
         }
         if (width === 768 && endpoint === 'GET /api/catalog/products/second/offers') {
           offerCalls.push(Object.fromEntries(url.searchParams))
@@ -514,6 +533,25 @@ try {
         assert.equal(offerCalls.length, 3)
         assert.equal(offerHistoryCalls.length, 1)
         assert.deepEqual(groupPreviewCalls, [])
+        const axes = page.getByRole('region', { name: 'Оси вариаций группы' })
+        assert.deepEqual(axisCalls, [])
+        await axes.getByRole('button', { name: 'Показать оси вариаций' }).press('Enter')
+        const axisItems = axes.getByRole('listitem')
+        await expect(axisItems).toHaveCount(30)
+        await expect(axisItems.first()).toContainText('color-0')
+        await expect(axisItems.last()).toContainText('color-29')
+        await expect(axes).toBeFocused()
+        assert.ok(await axes.evaluate(element => element.matches(':focus-visible')))
+        await axes.getByRole('button', { name: 'Далее' }).press('Enter')
+        await expect(axisItems).toHaveCount(1)
+        await expect(axisItems.first()).toContainText('length-mm')
+        await expect(axisItems.first()).toContainText('Число, мм')
+        await expect(axisItems.first()).toContainText('Своё значение разрешено')
+        await expect(axes).not.toContainText('private-axis-id')
+        await expect(axes).toBeFocused()
+        await axes.getByRole('button', { name: 'Назад' }).press('Enter')
+        await expect(axisItems).toHaveCount(30)
+        assert.deepEqual(axisCalls, ['0', '30', '0'].map(offset => ({ limit: '30', offset })))
         const groupPreview = page.getByRole('region', { name: 'Готовность к локальной активации' })
         const checkGroup = groupPreview.getByRole('button', { name: 'Проверить готовность' })
         await expect(page.getByRole('region', { name: 'Предварительная проверка архива' })).toHaveCount(0)
@@ -557,6 +595,8 @@ try {
       ])
       assert.deepEqual(detailCalls, width === 768 ? ['first', 'second', 'second', 'second'] : canOpenDraft ? ['first'] : [])
       const createButton = page.getByRole('button', { name: 'Создать простой товар' })
+      await expect(page.getByRole('region', { name: 'Оси вариаций группы' })).toHaveCount(0)
+      if (width !== 768) assert.deepEqual(axisCalls, [])
       if (!canOpenDraft) await expect(createButton).toHaveCount(0)
       if ([360, 390, 768].includes(width)) {
         await createButton.press('Enter')
@@ -808,6 +848,13 @@ try {
         await expect(list).toContainText('Изготовитель с сервера')
         await expect(list).toContainText('Группа торговых предложений · Черновик')
         assert.equal(offerCalls.length, 3) // Only the earlier explicit group-offer scenario.
+        assert.deepEqual(emptyAxisCalls, [])
+        const emptyAxes = page.getByRole('region', { name: 'Оси вариаций группы' })
+        await emptyAxes.getByRole('button', { name: 'Показать оси вариаций' }).press('Enter')
+        await expect(emptyAxes.getByRole('status')).toHaveText('Для группы явно не выбраны оси вариаций')
+        await expect(emptyAxes).toBeFocused()
+        assert.deepEqual(emptyAxisCalls, [{ limit: '30', offset: '0' }])
+
         for (const [kind, label, editor, note] of [
           ['fixed_bundle', 'Фиксированный комплект', 'Основные данные комплекта', 'Состав комплекта не настраивается'],
           ['variable_bundle', 'Вариативный комплект', 'Основные данные вариативного комплекта', 'Слоты, допустимые предложения и комбинации не настраиваются'],
@@ -977,7 +1024,7 @@ try {
       await context.close()
     }
   }
-  console.log('12 catalog browser scenarios passed (isolated API fixtures).')
+  console.log('12 catalog browser scenarios passed (isolated API fixtures; includes variant axis pagination, keyboard focus and empty state).')
 } finally {
   try { await browser?.close() } finally { await server.close() }
 }
