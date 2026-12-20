@@ -2731,3 +2731,189 @@ async def test_catalog_activation_preview_reports_explicit_variant_combination_i
             await outer.rollback()
     finally:
         await engine.dispose()
+
+
+async def test_catalog_http_replaces_one_explicit_product_attribute_with_current_version(monkeypatch):
+    from datetime import timedelta
+
+    from httpx import ASGITransport, AsyncClient
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app import create_app
+    from core.database import Database
+    from models.subscription_model import Subscription, SubscriptionStatus
+    from models.tariffs_model import TariffLimit, TariffPlan
+    from utils.jwt import create_access_token
+
+    engine = _draft_test_engine()
+    sessions = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
+    monkeypatch.setattr(Database, "_async_session_maker", sessions)
+    monkeypatch.setattr(config, "CATALOG_DRAFT_WRITE_ENABLED", True)
+    owner, other, reader = [_seller_fixture() for _ in range(3)]
+    def headers(user):
+        return {"Authorization": f"Bearer {create_access_token({'sub': str(user.id), 'sv': 1})}"}
+
+    try:
+        now = datetime.now(timezone.utc)
+        async with sessions() as db, db.begin():
+            db.add_all([owner, other, reader])
+            tariffs = [TariffPlan(id=uuid4(), code=f"test-{uuid4()}", name="Тест", description="Тест",
+                                  is_public=False) for _ in range(2)]
+            db.add_all(tariffs)
+            await db.flush()
+            db.add_all([
+                TariffLimit(tariff_id=tariffs[0].id, limit_type="catalog_write", limit_value=1),
+                TariffLimit(tariff_id=tariffs[1].id, limit_type="catalog_read", limit_value=1),
+                *(Subscription(user_id=u.id, tariff_id=tariffs[u is reader].id, status=SubscriptionStatus.ACTIVE,
+                               current_period_start=now - timedelta(days=1), current_period_end=now + timedelta(days=1))
+                  for u in (owner, other, reader))
+            ])
+            card = CatalogProduct(user_id=owner.id, kind="variable")
+            gone = CatalogProduct(user_id=owner.id, kind="simple", deleted_at=now)
+            active = CatalogProduct(user_id=owner.id, kind="simple", status="active")
+            definitions = {
+                kind: CatalogAttributeDefinition(user_id=owner.id, slug=kind, type=kind, multiple=kind=="string",
+                                                 allow_custom=kind=="color", required=kind=="enum")
+                for kind in ("string", "enum", "number", "boolean", "color", "date")
+            }
+            axis = CatalogAttributeDefinition(user_id=owner.id, slug="axis", type="enum", is_variant_axis=True)
+            foreign = CatalogAttributeDefinition(user_id=other.id, slug="foreign", type="enum")
+            db.add_all([card, gone, active, axis, foreign, *definitions.values()])
+            await db.flush()
+            own_option = CatalogAttributeOption(user_id=owner.id, attribute_id=definitions["enum"].id, code="s", label="S")
+            wrong_option = CatalogAttributeOption(user_id=owner.id, attribute_id=definitions["color"].id, code="r", label="R")
+            foreign_option = CatalogAttributeOption(user_id=other.id, attribute_id=foreign.id, code="f", label="F")
+            offer = CatalogOffer(user_id=owner.id, product_id=card.id, sku="EXISTING-SKU")
+            db.add_all([own_option, wrong_option, foreign_option, offer,
+                        CatalogProductVariantAxis(user_id=owner.id, product_id=card.id, attribute_id=axis.id, position=0)])
+            await db.flush()
+            db.add(CatalogOfferAttributeValue(user_id=owner.id, offer_id=offer.id,
+                                              attribute_id=definitions["boolean"].id, value_type="boolean", value_boolean=True))
+
+        base = f"/catalog/products/{card.id}"
+        def option(row):
+            return {"option_id": str(row.id)}
+
+        async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+            def save(kind, values, version, *, actor=owner, parent=card.id):
+                attr = definitions[kind].id if kind in definitions else kind
+                return client.put(f"/catalog/products/{parent}/attributes/{attr}",
+                                  json={"expected_version": version, "values": values}, headers=headers(actor))
+
+            put_url = f'{base}/attributes/{definitions["boolean"].id}'
+            assert (await client.put(put_url, json={"expected_version": 1, "values": [False]})).status_code == 401
+            assert (await save("boolean", [False], 1, actor=reader)).status_code == 403
+            foreign_card = await save("boolean", [False], 1, actor=other)
+            missing_card = await save("boolean", [False], 1, actor=other, parent=uuid4())
+            assert foreign_card.status_code == missing_card.status_code == 404
+            assert foreign_card.json()["error"] == missing_card.json()["error"]
+            gone_card = await save("boolean", [False], 99, parent=gone.id)
+            assert gone_card.status_code == 404 and gone_card.json()["error"] == missing_card.json()["error"]
+            active_card = await save("boolean", [False], 1, parent=active.id)
+            assert active_card.status_code == 409 and active_card.json()["error"]["code"] == "PRODUCT_NOT_DRAFT"
+            for attr_id in (foreign.id, uuid4()):
+                response = await save(attr_id, [False], 1)
+                assert response.status_code == 404 and response.json()["error"]["code"] == "ATTRIBUTE_NOT_FOUND"
+            for kind, values in (
+                ("boolean", ["false"]), ("boolean", [False, True]), ("string", ["A", " A "]),
+                ("number", [1.01]), ("number", ["1.000000001"]), ("date", ["2026-02-29"]),
+                ("enum", []), ("enum", [option(wrong_option)]), ("enum", [option(foreign_option)]),
+                ("color", ["#xx0000"]), (axis.id, [option(own_option)]),
+            ):
+                assert (await save(kind, values, 1)).status_code == 422, (kind, values)
+            assert (await save("boolean", [False], True)).status_code == 422
+
+            version = 1
+            cases = [
+                ("string", ["Хлопок", "Лён"]), ("boolean", [False]), ("enum", [option(own_option)]),
+                ("number", ["123456789012345678901234.12500001"]), ("date", ["2028-02-29"]),
+                ("color", ["#A1B2C3"]),
+            ]
+            for kind, values in cases:
+                response = await save(kind, values, version)
+                assert response.status_code == 200, response.text
+                assert response.headers["cache-control"] == "private, no-store"
+                version += 1
+                assert (response.json()["id"], response.json()["version"]) == (str(card.id), version)
+
+            async def explicit():
+                response = await client.get(f"{base}/attributes", headers=headers(owner))
+                assert response.status_code == 200, response.text
+                values = {}
+                for row in response.json()["items"]:
+                    values.setdefault(row["type"], []).append(row["value"])
+                return values
+
+            values = await explicit()
+            assert values == {"string": ["Хлопок", "Лён"], "boolean": [False],
+                              "enum": [{"id": str(own_option.id), "label": "S"}],
+                              "number": ["123456789012345678901234.12500001"], "date": ["2028-02-29"],
+                              "color": ["#A1B2C3"]}
+            assert (await save("color", ["#a1B2c3"], version)).json()["version"] == version
+            stale = await save("boolean", [True], version - 1)
+            assert stale.status_code == 409 and stale.json()["error"]["details"] == {"current_version": version}
+            assert (await save("string", ["Новый", "Новый"], version)).status_code == 422
+            assert await explicit() == values
+            outcomes = await asyncio.gather(save("string", ["Лён", "Хлопок"], version), save("color", [], version))
+            assert sorted(r.status_code for r in outcomes) == [200, 409]
+            if outcomes[0].status_code == 409:
+                assert (await save("string", ["Лён", "Хлопок"], version + 1)).status_code == 200
+            else:
+                assert (await save("color", [], version + 1)).status_code == 200
+            version += 2
+            assert await explicit() == {**{k: v for k, v in values.items() if k != "color"}, "string": ["Лён", "Хлопок"]}
+            history = (await client.get(f"{base}/revisions", headers=headers(owner))).json()["items"]
+            assert [r["version"] for r in history] == list(range(version, 1, -1))
+            changes = [r["snapshot"]["attribute_change"] for r in history]
+            assert {"attribute_id": str(definitions["boolean"].id), "before": [], "after": [False]} in changes
+            assert {"attribute_id": str(definitions["string"].id), "before": ["Хлопок", "Лён"],
+                    "after": ["Лён", "Хлопок"]} in changes
+            assert {"attribute_id": str(definitions["color"].id), "before": ["#A1B2C3"], "after": []} in changes
+            async with sessions() as db:
+                stored = await db.get(CatalogOffer, offer.id)
+                assert (stored.version, stored.status, stored.sku) == (1, "draft", "EXISTING-SKU")
+                flag = await db.get(CatalogOfferAttributeValue, (owner.id, offer.id, definitions["boolean"].id, 0))
+                assert flag.value_boolean is True
+                axis_value = await db.get(CatalogProductVariantAxis, (owner.id, card.id, axis.id))
+                assert axis_value.position == 0 and axis_value.axis_enabled is True
+    finally:
+        await engine.dispose()
+
+
+async def test_catalog_attribute_replacement_rolls_back_if_revision_cannot_be_saved():
+    from schemas.catalog import CatalogProductAttributeCommand
+
+    engine = _draft_test_engine()
+    try:
+        async with engine.connect() as connection:
+            outer = await connection.begin()
+            async with AsyncSession(bind=connection, join_transaction_mode="create_savepoint") as session:
+                owner = _seller_fixture()
+                session.add(owner)
+                await session.flush()
+                card = CatalogProduct(user_id=owner.id, kind="simple")
+                definition = CatalogAttributeDefinition(user_id=owner.id, slug="text", type="string")
+                session.add_all([card, definition])
+                await session.flush()
+                ids = owner.id, card.id, definition.id
+                session.add(CatalogProductAttributeValue(
+                    user_id=ids[0], product_id=ids[1], attribute_id=ids[2],
+                    value_type="string", value_text="Исходное значение",
+                ))
+                # Занимаем следующую версию в одноразовой БД, чтобы отказ возник после записи значения.
+                session.add(CatalogProductRevision(
+                    user_id=ids[0], product_id=ids[1], version=2, actor_id=ids[0],
+                    request_id=uuid4(), action="edit", snapshot={"title": "Стендовый конфликт"},
+                ))
+                await session.flush()
+                with pytest.raises(IntegrityError):
+                    await drafts.set_catalog_draft_product_attribute(
+                        session, owner_id=ids[0], product_id=ids[1], attribute_id=ids[2], request_id=uuid4(),
+                        payload=CatalogProductAttributeCommand(expected_version=1, values=["Новое значение"]),
+                    )
+                assert (await session.get(CatalogProduct, ids[1], populate_existing=True)).version == 1
+                row = await session.get(CatalogProductAttributeValue, (*ids, 0), populate_existing=True)
+                assert row.value_text == "Исходное значение"
+            await outer.rollback()
+    finally:
+        await engine.dispose()

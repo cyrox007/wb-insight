@@ -13,13 +13,13 @@ from schemas.catalog import (
     CatalogActivationCommand, CatalogActivationPreview, CatalogActivationResult, CatalogArchivePreview, CatalogArchiveResult, CatalogDeletePreview, CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch,
     CatalogAttributeDefinitionCreate, CatalogAttributeDefinitionCreated, CatalogAttributeDefinitionPage, CatalogAttributeOptionPage, CatalogDraftQuery, CatalogDraftResult,
     CatalogOfferDraftCreate, CatalogOfferDraftPage, CatalogOfferDraftPatch, CatalogOfferDraftResult, CatalogOfferRevisionPage,
-    CatalogPageQuery, CatalogProductAttributePage, CatalogProductResult, CatalogProductRevisionPage, CatalogProductVersionCommand, CatalogSoftDeleteResult, CatalogVariantAxisPage,
+    CatalogPageQuery, CatalogProductAttributeCommand, CatalogProductAttributePage, CatalogProductResult, CatalogProductRevisionPage, CatalogProductVersionCommand, CatalogSoftDeleteResult, CatalogVariantAxisPage,
 )
 from services.catalog_draft_service import (
     CatalogDraftError, activate_catalog_draft, catalog_list_limit_types, catalog_write_limit_types, has_catalog_tariff_access, archive_catalog_draft, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
     create_catalog_attribute_definition, list_catalog_attribute_definitions, list_catalog_attribute_options, list_catalog_offer_attributes, list_catalog_offer_drafts, list_catalog_offer_revisions, list_catalog_product_attributes, list_catalog_product_revisions, list_catalog_variant_axes,
     preview_catalog_draft_activation, preview_catalog_draft_archive, preview_catalog_draft_delete,
-    read_catalog_product, restore_catalog_draft, soft_delete_catalog_draft, update_catalog_draft, update_catalog_offer_draft,
+    read_catalog_product, restore_catalog_draft, set_catalog_draft_product_attribute, soft_delete_catalog_draft, update_catalog_draft, update_catalog_offer_draft,
 )
 from utils.responce_helps import response_error
 
@@ -170,6 +170,26 @@ async def read_product(
         result = await read_catalog_product(session, owner_id=owner_id, product_id=product_id)
         response.headers["Cache-Control"] = "private, no-store"
         return result
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@router.put("/{product_id}/attributes/{attribute_id}", response_model=CatalogDraftResult)
+async def set_product_attribute(
+    product_id: UUID,
+    attribute_id: UUID,
+    payload: CatalogProductAttributeCommand,
+    response: Response,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        product = await set_catalog_draft_product_attribute(
+            session, owner_id=owner_id, product_id=product_id, attribute_id=attribute_id,
+            request_id=uuid4(), payload=payload,
+        )
+        response.headers["Cache-Control"] = "private, no-store"
+        return product
     except CatalogDraftError as exc:
         return _draft_error(exc)
 
