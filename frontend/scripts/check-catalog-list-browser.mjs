@@ -18,6 +18,8 @@ try {
       const offerCalls = []
       const axisCalls = []
       const emptyAxisCalls = []
+      const attributeCalls = []
+      const emptyAttributeCalls = []
       const offerHistoryCalls = []
       const historyCalls = []
       const activationPreviewCalls = []
@@ -158,6 +160,29 @@ try {
           return route.fulfill({
             json: { id: 'new-simple', status: 'draft', ...createCalls[0], ...editorChanges, version: editorDraftVersion },
           })
+        }
+        if (width === 768 && endpoint === 'GET /api/catalog/products/new-group/attributes') {
+          emptyAttributeCalls.push(Object.fromEntries(url.searchParams))
+          return route.fulfill({ json: { items: [], offset: 0, limit: 30, has_more: false } })
+        }
+        if ((width === 768 && endpoint === 'GET /api/catalog/products/second/attributes')
+          || (width === 360 && endpoint === 'GET /api/catalog/products/first/attributes')) {
+          const params = Object.fromEntries(url.searchParams)
+          attributeCalls.push(params)
+          if (width === 768 && attributeCalls.length === 1) return route.fulfill({ status: 503 })
+          const offset = Number(params.offset)
+          const attribute = (slug, type, value, extra = {}) => ({
+            attribute_id: 'internal-attribute-' + slug, slug, type, value, position: 0, unit: null,
+            multiple: false, ...extra,
+          })
+          const items = offset === 0 ? [
+            attribute('material', 'enum', { id: 'internal-option-oak', label: 'Дуб' }, { multiple: true }),
+            attribute('material', 'enum', { id: 'internal-option-birch', label: 'Берёза' }, { multiple: true, position: 1 }),
+            attribute('weight', 'number', '123456789012345678901234.56789012', { unit: 'кг' }),
+            attribute('delicate', 'boolean', false),
+            ...Array.from({ length: 26 }, (_, i) => attribute('tag-' + i, 'string', 'Признак ' + i)),
+          ] : [attribute('first-stock', 'date', '2026-02-28'), attribute('paint', 'color', '#Aa1234')]
+          return route.fulfill({ json: { items, offset, limit: 30, has_more: offset === 0 } })
         }
         if (width === 768 && endpoint === 'GET /api/catalog/products/new-group/variant-axes') {
           emptyAxisCalls.push(Object.fromEntries(url.searchParams))
@@ -431,6 +456,13 @@ try {
           await expect(deletion.getByRole('button')).toHaveCount(1)
           assert.deepEqual(archiveWrites, [])
           assert.equal(deletePreviewCalls.length, 3)
+          const mobileAttrs = page.getByRole('region', { name: 'Характеристики карточки' })
+          assert.deepEqual(attributeCalls, [])
+          await mobileAttrs.getByRole('button', { name: 'Показать характеристики' }).press('Enter')
+          await expect(mobileAttrs.getByText('123456789012345678901234,56789012 кг', { exact: true })).toBeVisible()
+          await expect(mobileAttrs).toBeFocused()
+          assert.equal(await mobileAttrs.evaluate(node => node.scrollWidth - node.clientWidth), 0)
+          assert.deepEqual(attributeCalls, [{ limit: '30', offset: '0' }])
 
           const offers = page.getByRole('region', { name: 'Торговые предложения черновика' })
           const offerNav = offers.getByRole('navigation', { name: 'Страницы предложений' })
@@ -498,6 +530,7 @@ try {
       } else {
         await expect(detailsButton).toHaveCount(0)
       }
+      await expect(page.getByRole('region', { name: 'Характеристики карточки' })).toHaveCount(0)
       await expect(page.getByRole('region', { name: 'Предварительная проверка удаления' })).toHaveCount(0)
       if (width !== 360) assert.deepEqual(deletePreviewCalls, [])
       await expect(page.getByRole('region', { name: 'Торговые предложения черновика' })).toHaveCount(0)
@@ -590,6 +623,32 @@ try {
         await axes.getByRole('button', { name: 'Назад' }).press('Enter')
         await expect(axisItems).toHaveCount(30)
         assert.deepEqual(axisCalls, ['0', '30', '0'].map(offset => ({ limit: '30', offset })))
+        const attrs = page.getByRole('region', { name: 'Характеристики карточки' })
+        const attrsButton = attrs.getByRole('button', { name: 'Показать характеристики' })
+        assert.deepEqual(attributeCalls, [])
+        await expect(attrsButton).toBeVisible()
+        await attrsButton.press('Enter')
+        await expect(attrs.getByText('Не удалось загрузить характеристики')).toBeVisible()
+        await attrs.getByRole('button', { name: 'Повторить' }).press('Enter')
+        const attrsItems = attrs.getByRole('listitem')
+        await expect(attrsItems).toHaveCount(30)
+        await expect(attrsItems.nth(0)).toContainText('Дуб')
+        await expect(attrsItems.nth(1)).toContainText('Берёза')
+        await expect(attrsItems.nth(2)).toContainText('123456789012345678901234,56789012 кг')
+        await expect(attrsItems.nth(3).getByText('Нет', { exact: true })).toBeVisible()
+        await expect(attrs).not.toContainText(/internal-attribute-|internal-option-|GROUP-SKU-1/)
+        await expect(attrs).toBeFocused()
+        assert.ok(await attrs.evaluate(node => node.matches(':focus-visible')))
+        await attrs.getByRole('button', { name: 'Далее' }).press('Enter')
+        await expect(attrsItems).toHaveCount(2)
+        await expect(attrsItems.nth(0).locator('time')).toHaveAttribute('datetime', '2026-02-28')
+        await expect(attrsItems.nth(0)).toContainText('28.02.2026')
+        await expect(attrsItems.nth(1)).toContainText('#Aa1234')
+        await attrs.getByRole('button', { name: 'Назад' }).press('Enter')
+        await expect(attrsItems).toHaveCount(30)
+        await expect(attrs).toBeFocused()
+        assert.deepEqual(attributeCalls, ['0', '0', '30', '0'].map(offset => ({ limit: '30', offset })))
+        assert.equal(await attrs.evaluate(node => node.scrollWidth - node.clientWidth), 0)
         const groupPreview = page.getByRole('region', { name: 'Готовность к локальной активации' })
         const checkGroup = groupPreview.getByRole('button', { name: 'Проверить готовность' })
         await expect(page.getByRole('region', { name: 'Предварительная проверка архива' })).toHaveCount(0)
@@ -892,6 +951,13 @@ try {
         await expect(emptyAxes.getByRole('status')).toHaveText('Для группы явно не выбраны оси вариаций')
         await expect(emptyAxes).toBeFocused()
         assert.deepEqual(emptyAxisCalls, [{ limit: '30', offset: '0' }])
+        assert.deepEqual(emptyAttributeCalls, [])
+        const emptyAttrs = page.getByRole('region', { name: 'Характеристики карточки' })
+        await emptyAttrs.getByRole('button', { name: 'Показать характеристики' }).press('Enter')
+        await expect(emptyAttrs.getByRole('status')).toHaveText('У карточки пока нет сохранённых характеристик')
+        await expect(emptyAttrs).toBeFocused()
+        assert.deepEqual(emptyAttributeCalls, [{ limit: '30', offset: '0' }])
+
 
         for (const [kind, label, editor, note] of [
           ['fixed_bundle', 'Фиксированный комплект', 'Основные данные комплекта', 'Состав комплекта не настраивается'],
@@ -1062,7 +1128,7 @@ try {
       await context.close()
     }
   }
-  console.log('12 catalog browser scenarios passed (isolated API fixtures; includes variant axis pagination, keyboard focus and empty state).')
+  console.log('12 catalog browser scenarios passed (isolated API fixtures; includes attribute pagination, exact numeric display, keyboard focus and empty state).')
 } finally {
   try { await browser?.close() } finally { await server.close() }
 }
