@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import CatalogServices from '@/API/Dashboard/CatalogServices.js'
 import DraftRecordList from '@/components/catalog/DraftRecordList.vue'
+import DraftAttributeForm from '@/components/catalog/DraftAttributeForm.vue'
 import DraftBasicsForm from '@/components/catalog/DraftBasicsForm.vue'
 import FormMessage from '@/components/UI/FormMessage.vue'
 import DashboardState from '@/components/DashboardState.vue'
@@ -69,6 +70,8 @@ const previewType = ref('')
 const lifecycleStatus = ref('')
 const previewLoading = ref(false)
 const lifecycleSaving = ref(false)
+const attributeSaving = ref(false)
+const draftBusy = computed(() => lifecycleSaving.value || attributeSaving.value)
 const lifecycleNeedsReload = ref(false)
 const creating = ref(null)
 const editing = ref(null)
@@ -91,7 +94,7 @@ const canEditDraft = computed(() => {
 })
 
 function startCreate(draftKind) {
-  if (lifecycleSaving.value || !canOpenDraft.value || loading.value || failure.value) return
+  if (draftBusy.value || !canOpenDraft.value || loading.value || failure.value) return
   if (!basicDraftKinds.includes(draftKind)) return
   closeDraft()
   confirmation.value = ''
@@ -99,7 +102,7 @@ function startCreate(draftKind) {
 }
 
 function startEdit() {
-  if (lifecycleSaving.value || !canEditDraft.value) return
+  if (draftBusy.value || lifecycleNeedsReload.value || !canEditDraft.value) return
   editing.value = draftDetails.value
   confirmation.value = ''
   closeDraft()
@@ -147,7 +150,7 @@ async function loadDraftPreview(type) {
   const product = draftDetails.value
   const signal = detailRequest?.signal
   if (!canOpenDraft.value || !supportsDraftPreview(product, type) || !signal || signal.aborted || previewLoading.value
-      || lifecycleSaving.value || lifecycleNeedsReload.value) return
+      || draftBusy.value || lifecycleNeedsReload.value) return
   previewType.value = type
   draftPreview.value = null
   lifecycleStatus.value = 'Загрузка предварительной проверки…'
@@ -207,7 +210,7 @@ async function changeDraftLifecycle(operation) {
   const product = draftDetails.value
   const preview = previewType.value === 'archive' ? draftPreview.value : null
   const signal = detailRequest?.signal
-  if (lifecycleSaving.value || previewLoading.value || lifecycleNeedsReload.value
+  if (draftBusy.value || previewLoading.value || lifecycleNeedsReload.value
       || !canOpenDraft.value || product?.kind !== 'simple' || product.status !== originalStatus
       || !Number.isInteger(product.version) || product.version < 1 || !signal || signal.aborted
       || (!restoring && (!preview || preview.product_id !== product.id || preview.product_version !== product.version))) return
@@ -258,10 +261,26 @@ function closeDraft() {
   lifecycleStatus.value = ''
   previewLoading.value = false
   lifecycleNeedsReload.value = false
+  attributeSaving.value = false
+}
+
+function attributeSaved(product) {
+  if (openedDraftId.value !== product.id || !draftDetails.value) return
+  draftDetails.value = product
+  items.value = items.value.map(item => item.id === product.id ? { ...item, version: product.version } : item)
+  draftPreview.value = null
+  previewType.value = ''
+  lifecycleStatus.value = ''
+}
+
+function attributeNeedsReload() {
+  draftPreview.value = null
+  previewType.value = ''
+  lifecycleNeedsReload.value = true
 }
 
 async function toggleDraft(item) {
-  if (lifecycleSaving.value) return
+  if (draftBusy.value) return
   const alreadyOpened = openedDraftId.value === item.id
   closeDraft()
   const archived = item.status === 'archived' && item.kind === 'simple'
@@ -298,7 +317,7 @@ watch(canOpenDraft, (allowed) => {
 }, { flush: 'sync' })
 
 async function load(nextOffset, { refreshProfile = false, restoreFocus = false } = {}) {
-  if (lifecycleSaving.value) return
+  if (draftBusy.value) return
   const hadFocus = restoreFocus && pageRoot.value?.contains(document.activeElement)
   request?.abort()
   closeDraft()
@@ -346,7 +365,7 @@ async function load(nextOffset, { refreshProfile = false, restoreFocus = false }
 }
 
 function applyFilters() {
-  if (lifecycleSaving.value) return
+  if (draftBusy.value) return
   appliedFilters = {
     status: status.value,
     ...(kind.value ? { kind: kind.value } : {}),
@@ -449,9 +468,18 @@ onBeforeUnmount(() => {
                   <BaseButton
                     v-if="canEditDraft"
                     variant="outline"
+                    :disabled="draftBusy || lifecycleNeedsReload"
                     @click="startEdit"
                   >{{ editLabels[draftDetails.kind] }}</BaseButton>
-                  <DraftRecordList v-if="canEditDraft" :product-id="item.id" attributes />
+                  <DraftRecordList v-if="canEditDraft" :key="'attributes-' + draftDetails.version" :product-id="item.id" attributes />
+                  <DraftAttributeForm
+                    v-if="canEditDraft"
+                    :product="draftDetails"
+                    :blocked="lifecycleSaving || previewLoading || lifecycleNeedsReload"
+                    @saving="attributeSaving = $event"
+                    @saved="attributeSaved"
+                    @needs-reload="attributeNeedsReload"
+                  />
                   <DraftRecordList
                     v-if="draftDetails?.kind === 'variable' && draftDetails.status === 'draft'"
                     :product-id="item.id"
@@ -478,6 +506,7 @@ onBeforeUnmount(() => {
                   </DraftRecordList>
                   <DraftRecordList
                     v-if="draftDetails && (draftDetails.kind === 'simple' || draftDetails.status === 'draft')"
+                    :key="'history-' + draftDetails.version"
                     :product-id="item.id"
                     history
                   />
@@ -485,7 +514,7 @@ onBeforeUnmount(() => {
                     <section v-if="supportsDraftPreview(draftDetails, type)" :aria-label="labels.region">
                       <BaseButton
                         variant="outline"
-                        :aria-disabled="previewLoading || lifecycleSaving || lifecycleNeedsReload"
+                        :aria-disabled="previewLoading || draftBusy || lifecycleNeedsReload"
                         @click="loadDraftPreview(type)"
                       >{{ previewType === type && draftPreview ? labels.refresh : labels.check }}</BaseButton>
                       <p v-if="previewType === type && lifecycleStatus" role="status">{{ lifecycleStatus }}</p>
@@ -508,7 +537,7 @@ onBeforeUnmount(() => {
                         <BaseButton
                           v-if="type === 'archive'"
                           variant="outline"
-                          :aria-disabled="lifecycleSaving"
+                          :aria-disabled="draftBusy"
                           @click="archiveDraft"
                         >В локальный архив</BaseButton>
                       </div>
@@ -520,7 +549,7 @@ onBeforeUnmount(() => {
                   >
                     <BaseButton
                       variant="outline"
-                      :aria-disabled="previewLoading || lifecycleSaving || lifecycleNeedsReload"
+                      :aria-disabled="previewLoading || draftBusy || lifecycleNeedsReload"
                       @click="loadDraftPreview('activation')"
                     >{{ previewType === 'activation' && draftPreview ? 'Обновить проверку готовности' : 'Проверить готовность' }}</BaseButton>
                     <p v-if="previewType === 'activation' && lifecycleStatus" role="status">{{ lifecycleStatus }}</p>
@@ -538,7 +567,7 @@ onBeforeUnmount(() => {
                     <p>Товар вернётся в локальные черновики без публикации.</p>
                     <BaseButton
                       variant="outline"
-                      :aria-disabled="lifecycleSaving || lifecycleNeedsReload"
+                      :aria-disabled="draftBusy || lifecycleNeedsReload"
                       @click="restoreDraft"
                     >Восстановить в черновики</BaseButton>
                     <p v-if="lifecycleStatus" role="status">{{ lifecycleStatus }}</p>
