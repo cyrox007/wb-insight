@@ -11,13 +11,13 @@ from core.dependencies import get_db_session
 from core.middleware import auth_middle
 from schemas.catalog import (
     CatalogActivationCommand, CatalogActivationPreview, CatalogActivationResult, CatalogArchivePreview, CatalogArchiveResult, CatalogDeletePreview, CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch,
-    CatalogDraftQuery, CatalogDraftResult,
+    CatalogAttributeDefinitionCreate, CatalogAttributeDefinitionCreated, CatalogDraftQuery, CatalogDraftResult,
     CatalogOfferDraftCreate, CatalogOfferDraftPage, CatalogOfferDraftPatch, CatalogOfferDraftResult, CatalogOfferRevisionPage,
     CatalogPageQuery, CatalogProductAttributePage, CatalogProductResult, CatalogProductRevisionPage, CatalogProductVersionCommand, CatalogSoftDeleteResult, CatalogVariantAxisPage,
 )
 from services.catalog_draft_service import (
     CatalogDraftError, activate_catalog_draft, catalog_list_limit_types, catalog_write_limit_types, has_catalog_tariff_access, archive_catalog_draft, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
-    list_catalog_offer_attributes, list_catalog_offer_drafts, list_catalog_offer_revisions, list_catalog_product_attributes, list_catalog_product_revisions, list_catalog_variant_axes,
+    create_catalog_attribute_definition, list_catalog_offer_attributes, list_catalog_offer_drafts, list_catalog_offer_revisions, list_catalog_product_attributes, list_catalog_product_revisions, list_catalog_variant_axes,
     preview_catalog_draft_activation, preview_catalog_draft_archive, preview_catalog_draft_delete,
     read_catalog_product, restore_catalog_draft, soft_delete_catalog_draft, update_catalog_draft, update_catalog_offer_draft,
 )
@@ -25,6 +25,7 @@ from utils.responce_helps import response_error
 
 
 router = APIRouter(prefix="/catalog/products", tags=["Catalog"])
+attribute_router = APIRouter(prefix="/catalog/attributes", tags=["Catalog"])
 _STATUS_BY_CODE = {
     "CATALOG_FORBIDDEN": status.HTTP_403_FORBIDDEN,
     "OFFER_NOT_FOUND": status.HTTP_404_NOT_FOUND,
@@ -37,6 +38,7 @@ _STATUS_BY_CODE = {
     "PRODUCT_NOT_READY": status.HTTP_409_CONFLICT,
     "PRODUCT_NOT_RESTORABLE": status.HTTP_409_CONFLICT,
     "SKU_CONFLICT": status.HTTP_409_CONFLICT,
+    "ATTRIBUTE_SLUG_CONFLICT": status.HTTP_409_CONFLICT,
 }
 
 
@@ -84,6 +86,23 @@ def _draft_error(exc: CatalogDraftError) -> JSONResponse:
         status_code=_STATUS_BY_CODE.get(exc.code, status.HTTP_422_UNPROCESSABLE_CONTENT),
         content=response_error(code=exc.code, message=str(exc), details=details),
     )
+
+
+@attribute_router.post(
+    "", response_model=CatalogAttributeDefinitionCreated, status_code=status.HTTP_201_CREATED,
+)
+async def create_attribute_definition(
+    payload: CatalogAttributeDefinitionCreate,
+    response: Response,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        result = await create_catalog_attribute_definition(session, owner_id=owner_id, payload=payload)
+        response.headers["Cache-Control"] = "private, no-store"
+        return result
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
 
 
 @router.get("", response_model=CatalogDraftPage)
