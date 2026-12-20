@@ -15,8 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from models.catalog import (
-    CatalogAttributeDefinition, CatalogOffer, CatalogOfferAttributeValue, CatalogOfferRevision, CatalogProduct,
-    CatalogProductRevision, CatalogProductVariantAxis,
+    CatalogAttributeDefinition, CatalogAttributeOption, CatalogOffer, CatalogOfferAttributeValue,
+    CatalogOfferRevision, CatalogProduct, CatalogProductAttributeValue, CatalogProductRevision, CatalogProductVariantAxis,
 )
 from models.subscription_model import SubscriptionStatus
 from models.users_model import User
@@ -283,6 +283,57 @@ async def list_catalog_variant_axes(
         raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
     items = [dict(row) for row in rows if row["attribute_id"] is not None]
     return items[:limit], len(items) > limit
+
+
+async def list_catalog_product_attributes(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, limit: int, offset: int,
+) -> tuple[list[dict], bool]:
+    """Только явные значения карточки, без наследования или подстановки значений ТП."""
+    _validate_page(limit, offset)
+    await _require_active_seller(session, owner_id, lock=False)
+    value, definition, option = CatalogProductAttributeValue, CatalogAttributeDefinition, CatalogAttributeOption
+    page = (
+        select(value.attribute_id, definition.slug, definition.type, definition.unit, value.multiple, value.position,
+               definition.sort_order, value.option_id, option.label, value.value_text, value.value_number,
+               value.value_boolean, value.value_date)
+        .select_from(value)
+        .join(definition, (definition.user_id == value.user_id) & (definition.id == value.attribute_id))
+        .outerjoin(option, (option.user_id == value.user_id) & (option.attribute_id == value.attribute_id)
+                   & (option.id == value.option_id))
+        .where(value.user_id == CatalogProduct.user_id, value.product_id == CatalogProduct.id)
+        .correlate(CatalogProduct)
+        .order_by(definition.sort_order, value.attribute_id, value.position)
+        .offset(offset).limit(limit + 1)
+        .lateral()
+    )
+    stmt = (
+        _own_products(owner_id).where(CatalogProduct.id == product_id)
+        .with_only_columns(*page.c, maintain_column_froms=True)
+        .outerjoin(page, true())
+        .order_by(page.c.sort_order, page.c.attribute_id, page.c.position)
+    )
+    rows = (await session.execute(stmt)).mappings().all()
+    if not rows:
+        raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
+    items = []
+    for row in rows[:limit]:
+        if row["attribute_id"] is None:
+            continue
+        if row["option_id"] is not None:
+            stored = {"id": row["option_id"], "label": row["label"]}
+        elif row["value_number"] is not None:
+            stored = format(row["value_number"], "f")
+        elif row["value_date"] is not None:
+            stored = row["value_date"].isoformat()
+        elif row["value_boolean"] is not None:
+            stored = row["value_boolean"]
+        else:
+            stored = row["value_text"]
+        items.append({
+            **{key: row[key] for key in ("attribute_id", "slug", "type", "unit", "multiple", "position")},
+            "value": stored,
+        })
+    return items, len(rows) > limit
 
 
 async def list_catalog_product_revisions(

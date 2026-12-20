@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 ProductKind = Literal["simple", "variable", "fixed_bundle", "variable_bundle"]
 ProductStatus = Literal["draft", "active", "archived"]
+AttributeType = Literal["string", "enum", "number", "boolean", "color", "date"]
 
 
 class CatalogDraftFields(BaseModel):
@@ -68,13 +69,36 @@ class CatalogVariantAxis(BaseModel):
     attribute_id: UUID
     position: int
     slug: str
-    type: Literal["string", "enum", "number", "boolean", "color", "date"]
+    type: AttributeType
     unit: str | None
     allow_custom: bool
 
 
 class CatalogVariantAxisPage(BaseModel):
     items: list[CatalogVariantAxis]
+    limit: int
+    offset: int
+    has_more: bool
+
+
+class CatalogProductAttributeOptionResult(BaseModel):
+    id: UUID
+    label: str
+
+
+class CatalogProductAttribute(BaseModel):
+    attribute_id: UUID
+    slug: str
+    type: AttributeType
+    unit: str | None
+    multiple: bool
+    position: int
+    # Десятичные числа передаются строкой, чтобы не терять точность.
+    value: str | bool | CatalogProductAttributeOptionResult
+
+
+class CatalogProductAttributePage(BaseModel):
+    items: list[CatalogProductAttribute]
     limit: int
     offset: int
     has_more: bool
