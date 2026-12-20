@@ -9,6 +9,7 @@ const props = defineProps({
   productId: { type: String, required: true },
   history: Boolean,
   variantAxes: Boolean,
+  productAttributes: Boolean,
   offerId: { type: String, default: '' },
   offerSku: { type: String, default: '' },
 })
@@ -17,7 +18,12 @@ const axisTypes = new Map([
   ['string', 'Текст'], ['enum', 'Список'], ['number', 'Число'],
   ['boolean', 'Да/нет'], ['color', 'Цвет'], ['date', 'Дата'],
 ])
-const labels = props.variantAxes ? {
+const labels = props.productAttributes ? {
+  region: 'Характеристики карточки', heading: 'Характеристики карточки', open: 'Показать характеристики',
+  loading: 'Загрузка характеристик', denied: 'Характеристики недоступны', error: 'Не удалось загрузить характеристики',
+  empty: 'У карточки пока нет сохранённых характеристик', emptyPage: 'На этой странице нет характеристик',
+  list: 'Сохранённые характеристики карточки', pages: 'Страницы характеристик',
+} : props.variantAxes ? {
   region: 'Оси вариаций группы', heading: 'Оси вариаций', open: 'Показать оси вариаций',
   loading: 'Загрузка осей вариаций', denied: 'Оси вариаций недоступны', error: 'Не удалось загрузить оси вариаций',
   empty: 'Для группы явно не выбраны оси вариаций', emptyPage: 'На этой странице нет осей',
@@ -43,7 +49,36 @@ const actions = new Map([
   ['archive', 'Архивирование'], ['restore', 'Возврат из архива'],
   ['soft_delete', 'Удаление черновика'], ['restore_soft_delete', 'Восстановление черновика'],
 ])
+function validAttribute(item) {
+  if (typeof item?.attribute_id !== 'string' || item.attribute_id === ''
+    || typeof item.slug !== 'string' || item.slug === '' || !axisTypes.has(item.type)
+    || (item.unit !== null && typeof item.unit !== 'string')
+    || typeof item.multiple !== 'boolean' || !Number.isInteger(item.position) || item.position < 0
+    || (!item.multiple && item.position !== 0)) return false
+  const { type, value } = item
+  if (type === 'boolean') return typeof value === 'boolean'
+  if (type === 'number') return typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value)
+  if (type === 'date') return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
+  if (type === 'string') return typeof value === 'string' && value.trim() !== ''
+  if (type === 'color' && typeof value === 'string') return /^#[\da-f]{6}$/i.test(value)
+  return (type === 'enum' || type === 'color') && typeof value?.id === 'string' && value.id !== ''
+    && typeof value.label === 'string' && value.label.trim() !== ''
+}
+
+function formatAttribute({ type, value }) {
+  if (type === 'boolean') return value ? 'Да' : 'Нет'
+  if (type === 'number') return value.replace('.', ',') // Строка из API сохраняет точность Decimal.
+  if (type === 'date') return value.split('-').reverse().join('.')
+  return typeof value === 'string' ? value : value.label
+}
+
+function recordKey(item) {
+  if (props.productAttributes) return item.attribute_id + ':' + item.position
+  return props.variantAxes ? item.attribute_id : showHistory ? item.version : item.id
+}
+
 function validItem(item) {
+  if (props.productAttributes) return validAttribute(item)
   if (props.variantAxes) {
     return typeof item?.attribute_id === 'string' && item.attribute_id !== ''
       && typeof item.slug === 'string' && item.slug !== '' && axisTypes.has(item.type)
@@ -74,7 +109,8 @@ async function load(nextOffset) {
   error.value = ''
   items.value = null
   try {
-    const read = props.variantAxes ? CatalogServices.listVariantAxes
+    const read = props.productAttributes ? CatalogServices.listProductAttributes
+      : props.variantAxes ? CatalogServices.listVariantAxes
       : props.history ? CatalogServices.listRevisions : CatalogServices.listOffers
     const params = { limit, offset: nextOffset }
     const { data } = props.offerId
@@ -118,8 +154,13 @@ onBeforeUnmount(() => current?.abort())
     <template v-else>
       <p v-if="!items.length" role="status">{{ offset ? labels.emptyPage : labels.empty }}</p>
       <ul v-else :aria-label="labels.list">
-        <li v-for="item in items" :key="variantAxes ? item.attribute_id : showHistory ? item.version : item.id">
-          <template v-if="variantAxes">
+        <li v-for="item in items" :key="recordKey(item)">
+          <template v-if="productAttributes">
+            <strong>{{ item.slug }}</strong>
+            <time v-if="item.type === 'date'" :datetime="item.value">{{ formatAttribute(item) }}</time>
+            <span v-else>{{ formatAttribute(item) }}{{ item.unit ? ' ' + item.unit : '' }}</span>
+          </template>
+          <template v-else-if="variantAxes">
             <strong>{{ item.slug }}</strong>
             <span>{{ axisTypes.get(item.type) }}{{ item.unit ? ', ' + item.unit : '' }}</span>
             <span v-if="item.allow_custom">Своё значение разрешено</span>
