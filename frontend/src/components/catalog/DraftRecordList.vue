@@ -9,20 +9,27 @@ const props = defineProps({
   productId: { type: String, required: true },
   history: Boolean,
   variantAxes: Boolean,
-  productAttributes: Boolean,
+  attributes: Boolean,
   offerId: { type: String, default: '' },
   offerSku: { type: String, default: '' },
 })
-const showHistory = props.history || Boolean(props.offerId)
+const offerAttributes = props.attributes && Boolean(props.offerId)
+const showHistory = !props.attributes && (props.history || Boolean(props.offerId))
 const axisTypes = new Map([
   ['string', 'Текст'], ['enum', 'Список'], ['number', 'Число'],
   ['boolean', 'Да/нет'], ['color', 'Цвет'], ['date', 'Дата'],
 ])
-const labels = props.productAttributes ? {
-  region: 'Характеристики карточки', heading: 'Характеристики карточки', open: 'Показать характеристики',
-  loading: 'Загрузка характеристик', denied: 'Характеристики недоступны', error: 'Не удалось загрузить характеристики',
-  empty: 'У карточки пока нет сохранённых характеристик', emptyPage: 'На этой странице нет характеристик',
-  list: 'Сохранённые характеристики карточки', pages: 'Страницы характеристик',
+const labels = props.attributes ? {
+  region: offerAttributes ? 'Характеристики ТП: ' + props.offerSku : 'Характеристики карточки',
+  heading: offerAttributes ? 'Характеристики ТП' : 'Характеристики карточки',
+  open: offerAttributes ? 'Показать характеристики ТП' : 'Показать характеристики',
+  loading: 'Загрузка характеристик',
+  denied: offerAttributes ? 'Характеристики ТП недоступны' : 'Характеристики недоступны',
+  error: offerAttributes ? 'Не удалось загрузить характеристики ТП' : 'Не удалось загрузить характеристики',
+  empty: offerAttributes ? 'У предложения пока нет сохранённых характеристик' : 'У карточки пока нет сохранённых характеристик',
+  emptyPage: 'На этой странице нет характеристик',
+  list: offerAttributes ? 'Сохранённые характеристики ТП' : 'Сохранённые характеристики карточки',
+  pages: 'Страницы характеристик',
 } : props.variantAxes ? {
   region: 'Оси вариаций группы', heading: 'Оси вариаций', open: 'Показать оси вариаций',
   loading: 'Загрузка осей вариаций', denied: 'Оси вариаций недоступны', error: 'Не удалось загрузить оси вариаций',
@@ -73,12 +80,12 @@ function formatAttribute({ type, value }) {
 }
 
 function recordKey(item) {
-  if (props.productAttributes) return item.attribute_id + ':' + item.position
+  if (props.attributes) return item.attribute_id + ':' + item.position
   return props.variantAxes ? item.attribute_id : showHistory ? item.version : item.id
 }
 
 function validItem(item) {
-  if (props.productAttributes) return validAttribute(item)
+  if (props.attributes) return validAttribute(item)
   if (props.variantAxes) {
     return typeof item?.attribute_id === 'string' && item.attribute_id !== ''
       && typeof item.slug === 'string' && item.slug !== '' && axisTypes.has(item.type)
@@ -109,12 +116,13 @@ async function load(nextOffset) {
   error.value = ''
   items.value = null
   try {
-    const read = props.productAttributes ? CatalogServices.listProductAttributes
+    const read = props.attributes ? CatalogServices.listProductAttributes
       : props.variantAxes ? CatalogServices.listVariantAxes
       : props.history ? CatalogServices.listRevisions : CatalogServices.listOffers
     const params = { limit, offset: nextOffset }
+    const readOffer = offerAttributes ? CatalogServices.listOfferAttributes : CatalogServices.listOfferRevisions
     const { data } = props.offerId
-      ? await CatalogServices.listOfferRevisions(props.productId, props.offerId, params, request.signal)
+      ? await readOffer(props.productId, props.offerId, params, request.signal)
       : await read(props.productId, params, request.signal)
     if (request.signal.aborted) return
     if (!Array.isArray(data?.items) || !data.items.every(validItem)) throw new Error('Unexpected draft records')
@@ -155,7 +163,7 @@ onBeforeUnmount(() => current?.abort())
       <p v-if="!items.length" role="status">{{ offset ? labels.emptyPage : labels.empty }}</p>
       <ul v-else :aria-label="labels.list">
         <li v-for="item in items" :key="recordKey(item)">
-          <template v-if="productAttributes">
+          <template v-if="attributes">
             <strong>{{ item.slug }}</strong>
             <time v-if="item.type === 'date'" :datetime="item.value">{{ formatAttribute(item) }}</time>
             <span v-else>{{ formatAttribute(item) }}{{ item.unit ? ' ' + item.unit : '' }}</span>

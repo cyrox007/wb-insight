@@ -451,7 +451,7 @@ onBeforeUnmount(() => {
                     variant="outline"
                     @click="startEdit"
                   >{{ editLabels[draftDetails.kind] }}</BaseButton>
-                  <DraftRecordList v-if="canEditDraft" :product-id="item.id" product-attributes />
+                  <DraftRecordList v-if="canEditDraft" :product-id="item.id" attributes />
                   <DraftRecordList
                     v-if="draftDetails?.kind === 'variable' && draftDetails.status === 'draft'"
                     :product-id="item.id"
@@ -462,6 +462,13 @@ onBeforeUnmount(() => {
                     :product-id="item.id"
                   >
                     <template #offer-actions="{ offer }">
+                      <DraftRecordList
+                        v-if="canEditDraft"
+                        :product-id="item.id"
+                        :offer-id="offer.id"
+                        :offer-sku="offer.sku"
+                        attributes
+                      />
                       <DraftRecordList
                         :product-id="item.id"
                         :offer-id="offer.id"
