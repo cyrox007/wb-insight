@@ -17,6 +17,19 @@ export default class CatalogServices {
         return $api.get('/catalog/products/' + encodeURIComponent(id) + '/attributes', { params, signal })
     }
 
+    static listAttributeDefinitions(params, signal) {
+        return $api.get('/catalog/attributes', { params, signal })
+    }
+
+    static listAttributeOptions(attributeId, params, signal) {
+        return $api.get('/catalog/attributes/' + encodeURIComponent(attributeId) + '/options', { params, signal })
+    }
+
+    static setProductAttribute(productId, attributeId, data, signal) {
+        const path = '/catalog/products/' + encodeURIComponent(productId) + '/attributes/' + encodeURIComponent(attributeId)
+        return $api.put(path, data, { signal, timeout: 15000 })
+    }
+
     static listOfferAttributes(productId, offerId, params, signal) {
         const path = '/catalog/products/' + encodeURIComponent(productId)
             + '/offers/' + encodeURIComponent(offerId) + '/attributes'

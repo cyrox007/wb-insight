@@ -1195,7 +1195,153 @@ try {
       await context.close()
     }
   }
-  console.log('12 catalog browser scenarios passed (isolated API fixtures; includes attribute pagination, exact numeric display, keyboard focus and empty state).')
+  for (const width of [360, 768]) {
+    const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: 'reduce' })
+    try {
+      const fixture = { id: 'editor-card', kind: 'variable', status: 'draft', version: 3,
+        title: 'Черновик для характеристик', description: null, brand: null, manufacturer: null }
+      const definitions = [
+        { id: 'measure', slug: 'Высота', type: 'number', unit: 'см' },
+        { id: 'available', slug: 'Разборный', type: 'boolean' },
+        { id: 'finish', slug: 'Отделка', type: 'enum', multiple: true },
+        { id: 'shade', slug: 'Цвет', type: 'color', allow_custom: true },
+        { id: 'date', slug: 'Дата', type: 'date' },
+        { id: 'label', slug: 'Метка', type: 'string' },
+      ].map(item => ({ unit: null, multiple: false, required: false, allow_custom: false, ...item }))
+      const options = [{ id: 'oak', code: 'oak', label: 'Дуб' }, { id: 'ash', code: 'ash', label: 'Ясень' }]
+      const values = { measure: ['2.125'], available: [true], finish: [{ option_id: 'oak' }], shade: [], date: [], label: [] }
+      const writes = []
+      const unexpected = []
+      let definitionCalls = 0
+      let optionCalls = 0
+      let forceConflict = false
+      await context.route('**/*', async route => {
+        const request = route.request()
+        const url = new URL(request.url())
+        if (url.origin !== origin) return route.abort()
+        if (!url.pathname.startsWith('/api/')) return route.continue()
+        const endpoint = request.method() + ' ' + url.pathname
+        const offset = Number(url.searchParams.get('offset')) || 0
+        const limit = Number(url.searchParams.get('limit')) || 30
+        const page = (items, has_more = false) => route.fulfill({ json: { items, offset, limit, has_more } })
+        if (endpoint === 'POST /api/auth/refresh') {
+          return route.fulfill({ json: { access_token: 'local-fixture', user: { id: 'seller', roles: ['user'] } } })
+        }
+        if (endpoint === 'GET /api/dashboard/profile/') {
+          return route.fulfill({ json: { tokens: [], capabilities: { catalog_list: true, catalog_write: true } } })
+        }
+        if (endpoint.startsWith('GET /api/dashboard/')) return route.fulfill({ json: { stats: {} } })
+        if (endpoint === 'GET /api/catalog/products') return page([fixture])
+        if (endpoint === 'GET /api/catalog/products/editor-card') return route.fulfill({ json: fixture })
+        if (endpoint === 'GET /api/catalog/attributes') {
+          definitionCalls++
+          return page(offset === 0 ? definitions.slice(0, 2) : definitions.slice(2), offset === 0)
+        }
+        if (endpoint === 'GET /api/catalog/attributes/finish/options') {
+          optionCalls++
+          return page(offset === 0 ? options.slice(0, 1) : options.slice(1), offset === 0)
+        }
+        if (endpoint === 'GET /api/catalog/attributes/shade/options') return page([])
+        if (endpoint === 'GET /api/catalog/products/editor-card/attributes') {
+          return page(definitions.flatMap(definition => values[definition.id].map((value, position) => ({
+            attribute_id: definition.id, slug: definition.slug, type: definition.type,
+            unit: definition.unit, multiple: definition.multiple, position,
+            value: definition.type === 'enum' ? options.find(o => o.id === value.option_id) : value,
+          }))))
+        }
+        if (endpoint.startsWith('PUT /api/catalog/products/editor-card/attributes/')) {
+          const key = url.pathname.split('/').at(-1)
+          const data = request.postDataJSON()
+          writes.push([key, data])
+          if (forceConflict || fixture.version !== data.expected_version) {
+            forceConflict = false
+            fixture.version += 1
+            return route.fulfill({ status: 409, json: { error: { code: 'VERSION_CONFLICT' } } })
+          }
+          values[key] = data.values
+          fixture.version++
+          return route.fulfill({ json: fixture })
+        }
+        unexpected.push(endpoint)
+        return route.fulfill({ status: 500 })
+      })
+      const page = await context.newPage()
+      await page.goto(origin + path)
+      const details = page.getByRole('button', { name: 'Сведения о черновике: Черновик для характеристик' })
+      await details.press('Enter')
+      const editor = page.getByRole('region', { name: 'Редактирование характеристик карточки' })
+      const choose = editor.getByLabel('Характеристика', { exact: true })
+      const save = editor.getByRole('button', { name: 'Сохранить характеристику' })
+      const row = index => editor.getByLabel('Значение ' + index, { exact: true })
+      const addValue = editor.getByRole('button', { name: 'Добавить значение' })
+      async function pressEnabled(button) {
+        await expect(button).toBeEnabled()
+        await button.press('Enter')
+      }
+      assert.equal(definitionCalls, 0)
+      await editor.getByRole('button', { name: 'Изменить характеристику' }).press('Enter')
+      await choose.selectOption('measure')
+      await expect(row(1)).toHaveValue('2.125')
+      await row(1).fill('9007199254740993,12345678')
+      await save.press('Enter')
+      await expect(editor.getByRole('status')).toContainText('Характеристика сохранена.')
+      assert.deepEqual(writes[0], ['measure', { expected_version: 3, values: ['9007199254740993.12345678'] }])
+      await save.press('Enter')
+      await expect(editor.getByRole('status')).toContainText('Значения не изменились.')
+      assert.equal(writes.length, 1)
+      await choose.selectOption('available')
+      await row(1).selectOption({ label: 'Нет' })
+      await save.press('Enter')
+      await expect(editor.getByRole('status')).toContainText('Характеристика сохранена.')
+      assert.deepEqual(writes[1], ['available', { expected_version: 4, values: [false] }])
+      await pressEnabled(editor.getByRole('button', { name: 'Ещё характеристики' }))
+      await choose.selectOption('finish')
+      await expect(row(1)).toHaveValue('option:oak')
+      await pressEnabled(editor.getByRole('button', { name: 'Ещё варианты' }))
+      await pressEnabled(addValue)
+      await row(2).selectOption({ label: 'Ясень' })
+      await save.press('Enter')
+      await expect(editor.getByRole('status')).toContainText('Характеристика сохранена.')
+      assert.deepEqual(writes[2], ['finish', { expected_version: 5, values: [{ option_id: 'oak' }, { option_id: 'ash' }] }])
+      assert.equal(definitionCalls, 2)
+      assert.equal(optionCalls, 2)
+      forceConflict = true
+      await editor.getByRole('button', { name: 'Удалить значение 1', exact: true }).press('Enter')
+      await save.press('Enter')
+      await expect(editor.getByRole('alert')).toContainText('Черновик изменился')
+      await expect(save).toBeDisabled()
+      await expect(row(1)).toHaveValue('option:ash')
+      assert.equal(writes.length, 4)
+      await details.press('Enter')
+      await details.press('Enter')
+      await editor.getByRole('button', { name: 'Изменить характеристику' }).press('Enter')
+      await pressEnabled(editor.getByRole('button', { name: 'Ещё характеристики' }))
+      await choose.selectOption('finish')
+      // The persisted variant on a later page is not silently discarded.
+      await expect(row(2)).toHaveValue('option:ash')
+      await editor.getByRole('button', { name: 'Удалить значение 2', exact: true }).press('Enter')
+      await editor.getByRole('button', { name: 'Удалить значение 1', exact: true }).press('Enter')
+      await save.press('Enter')
+      await expect(editor.getByRole('status')).toContainText('Характеристика сохранена.')
+      assert.deepEqual(writes[4], ['finish', { expected_version: 7, values: [] }])
+      for (const [index, attribute, typed, stored] of [
+        [5, 'shade', '#a1B2c3', '#A1B2C3'], [6, 'date', '2028-02-29', '2028-02-29'], [7, 'label', 'Хлопок', 'Хлопок'],
+      ]) {
+        await choose.selectOption(attribute)
+        await pressEnabled(addValue)
+        await row(1).fill(typed)
+        await save.press('Enter')
+        await expect(editor.getByRole('status')).toContainText('Характеристика сохранена.')
+        assert.deepEqual(writes[index], [attribute, { expected_version: index + 3, values: [stored] }])
+      }
+      assert.equal(writes.length, 8)
+      assert.deepEqual(unexpected, [])
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
+    } finally {
+      await context.close()
+    }
+  }
+  console.log('14 catalog browser scenarios passed (isolated API fixtures; includes versioned product attribute editing).')
 } finally {
   try { await browser?.close() } finally { await server.close() }
 }
