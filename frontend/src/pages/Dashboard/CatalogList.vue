@@ -23,6 +23,26 @@ const dependencyLabels = {
   costs: 'Себестоимость',
   facts: 'Операции и история продаж',
 }
+const dependencyPreviewLabels = {
+  archive: {
+    region: 'Предварительная проверка архива',
+    check: 'Проверить перед архивированием',
+    refresh: 'Обновить проверку архива',
+    summary: 'Только предварительная проверка. Черновик не перенесён в архив.',
+  },
+  delete: {
+    region: 'Предварительная проверка удаления',
+    check: 'Проверить перед удалением',
+    refresh: 'Обновить проверку удаления',
+    summary: 'Только предварительная проверка. Черновик не удалён. Физическое удаление недоступно.',
+  },
+}
+const offerStates = ['draft', 'active', 'archived', 'deleted']
+const deletionBlockerLabels = new Map([
+  ['PRIOR_LOCAL_ACTIVATION', 'Черновик ранее активировался'],
+  ['LOCAL_OFFER_DEPENDENCIES', 'Есть локальные предложения или их история'],
+  ['DEPENDENCIES_UNVERIFIED', 'Не все зависимости проверены'],
+])
 const { loadAccounts, catalogListAvailable, catalogWriteAvailable, accountsError } = useDashboardAccount()
 const pageSize = 30
 const maxOffset = 10000
@@ -119,7 +139,8 @@ async function finishCreate(title, { refreshDrafts = false } = {}) {
 
 function supportsDraftPreview(product, type) {
   return product?.status === 'draft' && Number.isInteger(product.version) && product.version > 0
-    && (product.kind === 'simple' || (type === 'activation' && product.kind === 'variable'))
+    && (product.kind === 'simple' || (type === 'activation' && product.kind === 'variable')
+      || (type === 'delete' && basicDraftKinds.includes(product.kind)))
 }
 
 async function loadDraftPreview(type) {
@@ -133,7 +154,8 @@ async function loadDraftPreview(type) {
   previewLoading.value = true
   try {
     const activate = type === 'activation'
-    const read = activate ? CatalogServices.activationPreview : CatalogServices.archivePreview
+    const read = activate ? CatalogServices.activationPreview
+      : type === 'delete' ? CatalogServices.deletePreview : CatalogServices.archivePreview
     const { data } = await read(product.id, signal)
     if (signal.aborted || !canOpenDraft.value) return
     if (data.product_id !== product.id || data.product_version !== product.version) {
@@ -144,6 +166,15 @@ async function loadDraftPreview(type) {
         || !Array.isArray(data.issues) || !data.issues.every(issue => typeof issue?.message === 'string')
         || data.ready_for_local_activation !== (data.issues.length === 0))) {
       throw new Error('Unexpected activation preview')
+    }
+    if (type === 'delete' && (data.hard_delete_allowed !== false || data.soft_delete_effect !== 'LOCAL_ONLY'
+        || data.marketplace_sales_checked !== false || !Array.isArray(data.blockers)
+        || data.blockers.length === 0 || !data.blockers.every(code => typeof code === 'string')
+        || !Array.isArray(data.unchecked_dependencies)
+        || !data.unchecked_dependencies.every(key => typeof key === 'string')
+        || [...offerStates.map(key => data.offers_by_status?.[key]), data.product_revisions, data.offer_revisions]
+          .some(count => !Number.isInteger(count) || count < 0))) {
+      throw new Error('Unexpected deletion preview')
     }
     draftPreview.value = data
     lifecycleStatus.value = activate
@@ -442,34 +473,39 @@ onBeforeUnmount(() => {
                     :product-id="item.id"
                     history
                   />
-                  <section
-                    v-if="supportsDraftPreview(draftDetails, 'archive')"
-                    aria-label="Предварительная проверка архива"
-                  >
-                    <BaseButton
-                      variant="outline"
-                      :aria-disabled="previewLoading || lifecycleSaving || lifecycleNeedsReload"
-                      @click="loadDraftPreview('archive')"
-                    >{{ previewType === 'archive' && draftPreview ? 'Обновить проверку архива' : 'Проверить перед архивированием' }}</BaseButton>
-                    <p v-if="previewType === 'archive' && lifecycleStatus" role="status">{{ lifecycleStatus }}</p>
-                    <div v-if="previewType === 'archive' && draftPreview">
-                      <p>Только предварительная проверка. Черновик не перенесён в архив.</p>
-                      <dl class="draft-details">
-                        <dt>Предложения (черновики / активные / архив / удалённые)</dt>
-                        <dd>{{ ['draft', 'active', 'archived', 'deleted'].map(key => draftPreview.offers_by_status[key]).join(' / ') }}</dd>
-                        <dt>Записей в истории товара</dt><dd>{{ draftPreview.product_revisions }}</dd>
-                        <dt>Записей в истории предложений</dt><dd>{{ draftPreview.offer_revisions }}</dd>
-                        <dt>Зависимости, которые эта проверка не охватывает</dt>
-                        <dd>{{ draftPreview.unchecked_dependencies.map(key => dependencyLabels[key] ?? 'Другая зависимость').join(', ') || 'Нет в ответе сервера' }}</dd>
-                      </dl>
-                      <p>Данные о продажах на площадках не проверены.</p>
+                  <template v-for="(labels, type) in dependencyPreviewLabels" :key="type">
+                    <section v-if="supportsDraftPreview(draftDetails, type)" :aria-label="labels.region">
                       <BaseButton
                         variant="outline"
-                        :aria-disabled="lifecycleSaving"
-                        @click="archiveDraft"
-                      >В локальный архив</BaseButton>
-                    </div>
-                  </section>
+                        :aria-disabled="previewLoading || lifecycleSaving || lifecycleNeedsReload"
+                        @click="loadDraftPreview(type)"
+                      >{{ previewType === type && draftPreview ? labels.refresh : labels.check }}</BaseButton>
+                      <p v-if="previewType === type && lifecycleStatus" role="status">{{ lifecycleStatus }}</p>
+                      <div v-if="previewType === type && draftPreview">
+                        <p>{{ labels.summary }}</p>
+                        <dl class="draft-details">
+                          <dt>Предложения (черновики / активные / архив / удалённые)</dt>
+                          <dd>{{ offerStates.map(key => draftPreview.offers_by_status[key]).join(' / ') }}</dd>
+                          <dt>Записей в истории товара</dt><dd>{{ draftPreview.product_revisions }}</dd>
+                          <dt>Записей в истории предложений</dt><dd>{{ draftPreview.offer_revisions }}</dd>
+                          <dt>Зависимости, которые эта проверка не охватывает</dt>
+                          <dd>{{ draftPreview.unchecked_dependencies.map(key => dependencyLabels[key] ?? 'Другая зависимость').join(', ') || 'Нет в ответе сервера' }}</dd>
+                        </dl>
+                        <ul v-if="type === 'delete'" aria-label="Что мешает физическому удалению">
+                          <li v-for="(code, index) in draftPreview.blockers" :key="index">
+                            {{ deletionBlockerLabels.get(code) ?? 'Другое ограничение сервера' }}
+                          </li>
+                        </ul>
+                        <p>Данные о продажах на площадках не проверены.</p>
+                        <BaseButton
+                          v-if="type === 'archive'"
+                          variant="outline"
+                          :aria-disabled="lifecycleSaving"
+                          @click="archiveDraft"
+                        >В локальный архив</BaseButton>
+                      </div>
+                    </section>
+                  </template>
                   <section
                     v-if="supportsDraftPreview(draftDetails, 'activation')"
                     aria-label="Готовность к локальной активации"
