@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 
 ProductKind = Literal["simple", "variable", "fixed_bundle", "variable_bundle"]
@@ -79,6 +79,62 @@ class CatalogVariantAxisPage(BaseModel):
     limit: int
     offset: int
     has_more: bool
+
+
+def _attribute_text(value: str) -> str:
+    if "\0" in value or any(0xD800 <= ord(char) <= 0xDFFF for char in value):
+        raise ValueError("Недопустимый символ в характеристике")
+    return value
+
+
+AttributeKey = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128),
+                         AfterValidator(_attribute_text)]
+
+
+class CatalogAttributeOptionFields(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    code: AttributeKey
+    label: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255),
+                     AfterValidator(_attribute_text)]
+    color_hex: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+
+
+class CatalogAttributeDefinitionFields(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    slug: AttributeKey
+    type: AttributeType
+    unit: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32),
+                    AfterValidator(_attribute_text)] | None = None
+    required: bool = False
+    multiple: bool = False
+    allow_custom: bool = False
+    is_variant_axis: bool = False
+    sort_order: int = Field(default=0, ge=-2_147_483_648, le=2_147_483_647)
+
+
+class CatalogAttributeDefinitionCreate(CatalogAttributeDefinitionFields):
+    options: list[CatalogAttributeOptionFields] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def check_options_and_axis(self):
+        if self.is_variant_axis and self.multiple:
+            raise ValueError("Ось вариации допускает только одно значение")
+        if self.options and self.type not in ("enum", "color"):
+            raise ValueError("Варианты справочника доступны только для списка или цвета")
+        if len({option.code for option in self.options}) != len(self.options):
+            raise ValueError("Коды вариантов справочника должны быть уникальны")
+        return self
+
+
+class CatalogAttributeOptionCreated(CatalogAttributeOptionFields):
+    id: UUID
+
+
+class CatalogAttributeDefinitionCreated(CatalogAttributeDefinitionFields):
+    id: UUID
+    options: list[CatalogAttributeOptionCreated]
 
 
 class CatalogProductAttributeOptionResult(BaseModel):

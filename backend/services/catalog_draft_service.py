@@ -20,6 +20,7 @@ from models.catalog import (
 )
 from models.subscription_model import SubscriptionStatus
 from models.users_model import User
+from schemas.catalog import CatalogAttributeDefinitionCreate
 from services.subscription_service import get_active_subscription
 from services.tariff_service import get_limit, get_tariff_by_id, is_system_tariff
 from settings import config
@@ -292,6 +293,37 @@ async def list_catalog_variant_axes(
         raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
     items = [dict(row) for row in rows if row["attribute_id"] is not None]
     return items[:limit], len(items) > limit
+
+
+async def create_catalog_attribute_definition(
+    session: AsyncSession, *, owner_id: UUID, payload: CatalogAttributeDefinitionCreate,
+) -> dict:
+    """Создаёт характеристику и её варианты одной локальной транзакцией."""
+    fields = payload.model_dump(exclude={"options"})
+    try:
+        async with session.begin_nested():
+            await _require_active_seller(session, owner_id)
+            definition = CatalogAttributeDefinition(user_id=owner_id, **fields)
+            session.add(definition)
+            await session.flush()
+            options = [
+                CatalogAttributeOption(user_id=owner_id, attribute_id=definition.id, **option.model_dump())
+                for option in payload.options
+            ]
+            session.add_all(options)
+            await session.flush()
+    except IntegrityError as exc:
+        if _catalog_constraint_name(exc) == "uq_catalog_attribute_definitions_owner_slug":
+            raise CatalogDraftError("ATTRIBUTE_SLUG_CONFLICT", "Такая характеристика уже есть в справочнике") from None
+        raise
+
+    return {
+        "id": definition.id, **fields,
+        "options": [
+            {"id": option.id, "code": option.code, "label": option.label, "color_hex": option.color_hex}
+            for option in options
+        ],
+    }
 
 
 async def list_catalog_product_attributes(
@@ -913,10 +945,13 @@ async def _save_offer_revision(
     return offer
 
 
-def _raise_if_duplicate_sku(exc: IntegrityError) -> None:
+def _catalog_constraint_name(exc: IntegrityError) -> str | None:
     # asyncpg stores PostgreSQL's structured constraint name on the original error.
-    original = getattr(exc.orig, "__cause__", None)
-    if getattr(original, "constraint_name", None) == "uq_catalog_offers_owner_sku":
+    return getattr(getattr(exc.orig, "__cause__", None), "constraint_name", None)
+
+
+def _raise_if_duplicate_sku(exc: IntegrityError) -> None:
+    if _catalog_constraint_name(exc) == "uq_catalog_offers_owner_sku":
         raise CatalogDraftError("SKU_CONFLICT", "Такой SKU уже есть в вашем каталоге") from None
 
 

@@ -465,6 +465,76 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                 assert (await create({"kind": "simple", forbidden: str(ids["other"])})).status_code == 422
             assert (await create({"kind": "invalid"})).status_code == 422
 
+            dictionary_url = "/catalog/attributes"
+            spec = {
+                "slug": "  finish  ", "type": "color", "is_variant_axis": True,
+                "options": [
+                    {"code": "  oak  ", "label": "  Дуб  ", "color_hex": "#aABbcc"},
+                    {"code": "birch", "label": "Берёза"},
+                ],
+            }
+
+            def create_attribute(payload=None, role="owner"):
+                return client.post(dictionary_url, json=spec if payload is None else payload, headers=headers(role))
+
+            assert (await client.post(dictionary_url, json=spec)).status_code == 401
+            assert (await client.post(dictionary_url, json=spec, headers={
+                "Authorization": f"Bearer {demo_token}",
+            })).status_code in {401, 403}
+            assert (await create_attribute(role="reader")).status_code == 403
+            assert (await create_attribute(role="expired")).status_code == 403
+            monkeypatch.setattr(config, "CATALOG_DRAFT_WRITE_ENABLED", False)
+            assert (await create_attribute()).status_code == 404
+            monkeypatch.setattr(config, "CATALOG_DRAFT_WRITE_ENABLED", True)
+            for invalid in (
+                {**spec, "slug": "   "},
+                {**spec, "multiple": True},
+                {**spec, "required": "true"},
+                {**spec, "type": "boolean"},
+                {**spec, "options": [{"code": "x", "label": "X", "color_hex": "#abc"}]},
+                {**spec, "options": [{"code": "x", "label": "X"}, {"code": " x ", "label": "Y"}]},
+                {**spec, "options": [{"code": "x", "label": "  "}]},
+                {**spec, "user_id": str(ids["other"])},
+                {**spec, "options": [{"code": "x", "label": "X", "id": str(uuid4())}]},
+            ):
+                assert (await create_attribute(invalid)).status_code == 422, invalid
+            outcomes = await asyncio.gather(create_attribute(), create_attribute())
+            assert sorted(reply.status_code for reply in outcomes) == [201, 409]
+            duplicate = next(reply for reply in outcomes if reply.status_code == 409)
+            assert duplicate.json()["error"]["code"] == "ATTRIBUTE_SLUG_CONFLICT"
+            own = next(reply for reply in outcomes if reply.status_code == 201)
+            assert own.headers["cache-control"] == "private, no-store"
+            definition = own.json()
+            assert definition == {
+                "id": definition["id"], "slug": "finish", "type": "color", "unit": None,
+                "required": False, "multiple": False, "allow_custom": False,
+                "is_variant_axis": True, "sort_order": 0,
+                "options": [
+                    {"id": definition["options"][0]["id"], "code": "oak", "label": "Дуб", "color_hex": "#aABbcc"},
+                    {"id": definition["options"][1]["id"], "code": "birch", "label": "Берёза", "color_hex": None},
+                ],
+            }
+            other = await create_attribute(role="other")
+            assert other.status_code == 201
+            assert other.json()["id"] != definition["id"]
+            amount = await create_attribute({"slug": "weight-rule", "type": "number", "unit": "кг", "sort_order": -5})
+            assert amount.status_code == 201 and amount.json()["options"] == []
+            async with sessions() as db:
+                definitions = (await db.scalars(select(CatalogAttributeDefinition).where(
+                    CatalogAttributeDefinition.user_id.in_(ids.values()),
+                ))).all()
+                assert {(row.user_id, row.slug) for row in definitions} == {
+                    (ids["owner"], "finish"), (ids["other"], "finish"), (ids["owner"], "weight-rule"),
+                }
+                options = (await db.scalars(select(CatalogAttributeOption).where(
+                    CatalogAttributeOption.user_id.in_(ids.values()),
+                ))).all()
+                assert {(row.user_id, str(row.attribute_id), row.code) for row in options} == {
+                    (ids[role], parent, code)
+                    for role, parent in (("owner", definition["id"]), ("other", other.json()["id"]))
+                    for code in ("oak", "birch")
+                }
+
             created = []
             for kind in ("simple", "variable", "fixed_bundle", "variable_bundle"):
                 response = await create({"kind": kind, "title": "  Новый товар  ", "brand": "Марка"})
@@ -2086,7 +2156,49 @@ async def test_catalog_attribute_dictionary_scopes_values_to_sellers_and_definit
                     option(owner.id, color.id, code="bad", color_hex="#0G1234"),
                     "ck_catalog_attribute_options_color_hex",
                 )
-                assert set(await session.scalars(select(CatalogAttributeOption.id))) == {item.id for item in entries}
+                option_ids = await session.scalars(select(CatalogAttributeOption.id).where(
+                    CatalogAttributeOption.user_id.in_((owner.id, other.id, showcase.id)),
+                ))
+                assert set(option_ids) == {item.id for item in entries}
+            await outer.rollback()
+    finally:
+        await engine.dispose()
+
+
+async def test_catalog_attribute_creation_rolls_back_definition_if_option_insert_fails():
+    from schemas.catalog import CatalogAttributeDefinitionCreate, CatalogAttributeOptionFields
+
+    engine = _draft_test_engine()
+    try:
+        async with engine.connect() as connection:
+            outer = await connection.begin()
+            async with AsyncSession(bind=connection, join_transaction_mode="create_savepoint") as session:
+                owner = _seller_fixture()
+                session.add(owner)
+                await session.flush()
+
+                # Имитируем отказ БД после вставки определения, минуя проверку тела HTTP.
+                invalid = CatalogAttributeDefinitionCreate.model_construct(
+                    slug="fixture-rollback", type="color",
+                    options=[
+                        CatalogAttributeOptionFields(code="ok", label="Дуб"),
+                        CatalogAttributeOptionFields.model_construct(code="bad", label="Ошибка", color_hex="#00GG00"),
+                    ],
+                )
+                with pytest.raises(IntegrityError, match="ck_catalog_attribute_options_color_hex"):
+                    await drafts.create_catalog_attribute_definition(session, owner_id=owner.id, payload=invalid)
+                assert await session.scalar(select(func.count()).select_from(CatalogAttributeDefinition).where(
+                    CatalogAttributeDefinition.user_id == owner.id,
+                )) == 0
+                assert await session.scalar(select(func.count()).select_from(CatalogAttributeOption).where(
+                    CatalogAttributeOption.user_id == owner.id,
+                )) == 0
+
+                result = await drafts.create_catalog_attribute_definition(
+                    session, owner_id=owner.id,
+                    payload=CatalogAttributeDefinitionCreate(slug="fixture-rollback", type="color"),
+                )
+                assert result["slug"] == "fixture-rollback" and result["options"] == []
             await outer.rollback()
     finally:
         await engine.dispose()
