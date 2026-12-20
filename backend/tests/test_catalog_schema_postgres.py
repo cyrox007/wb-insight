@@ -456,6 +456,9 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             for role in ("none", "expired", "future"):
                 assert (await create(role=role)).status_code == 403
                 await assert_catalog_capabilities(role)
+            assert (await client.get(
+                f"{endpoint}/{uuid4()}/attributes",
+            )).status_code == 401
             await assert_catalog_capabilities("owner", can_list=True, can_write=True)
             await assert_catalog_capabilities("reader")
             for forbidden in ("user_id", "status", "version", "marketplace_account_id"):
@@ -479,6 +482,71 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (first["limit"], first["offset"], second["offset"]) == (2, 0, 2)
             variable_id = UUID(created[1]["id"])
             axis_url = f"{endpoint}/{variable_id}/variant-axes"
+            attrs_url = f"{endpoint}/{variable_id}/attributes"
+            sibling_id = UUID(created[0]["id"])
+            async with sessions() as db, db.begin():
+                material = CatalogAttributeDefinition(user_id=ids["owner"], slug="material-list", type="enum",
+                                                      multiple=True, sort_order=0)
+                amount = CatalogAttributeDefinition(user_id=ids["owner"], slug="weight", type="number",
+                                                    unit="кг", sort_order=5)
+                flag = CatalogAttributeDefinition(user_id=ids["owner"], slug="delicate", type="boolean",
+                                                  sort_order=6)
+                db.add_all([material, amount, flag])
+                await db.flush()
+                oak = CatalogAttributeOption(user_id=ids["owner"], attribute_id=material.id,
+                                             code="oak", label="Дуб")
+                birch = CatalogAttributeOption(user_id=ids["owner"], attribute_id=material.id,
+                                               code="birch", label="Берёза")
+                offer = CatalogOffer(user_id=ids["owner"], product_id=variable_id, sku="LOCAL-ATTRIBUTES")
+                db.add_all([oak, birch, offer])
+                await db.flush()
+                def saved(attr, **fields):
+                    return CatalogProductAttributeValue(user_id=ids["owner"], product_id=variable_id,
+                                                        attribute_id=attr.id, value_type=attr.type,
+                                                        multiple=attr.multiple, **fields)
+                db.add_all([
+                    saved(material, position=1, option_id=birch.id),
+                    saved(material, position=0, option_id=oak.id),
+                    saved(amount, value_number=Decimal("2.50")),
+                    saved(flag, value_boolean=False),
+                    CatalogOfferAttributeValue(user_id=ids["owner"], offer_id=offer.id, attribute_id=amount.id,
+                                               value_type="number", value_number=Decimal("99")),
+                ])
+                material_id, oak_id, birch_id = str(material.id), str(oak.id), str(birch.id)
+                offer_fixture_id = offer.id
+                definitions_fixture_ids = [material.id, amount.id, flag.id]
+            assert (await client.get(attrs_url, headers=headers("none"))).status_code == 403
+            assert (await client.get(attrs_url, headers=headers("reader"))).status_code == 403
+            foreign_attrs = await client.get(attrs_url, headers=headers("other"))
+            missing_attrs = await client.get(f"{endpoint}/{uuid4()}/attributes", headers=headers("other"))
+            assert foreign_attrs.status_code == missing_attrs.status_code == 404
+            assert foreign_attrs.json()["error"] == missing_attrs.json()["error"]
+            assert (await client.get(attrs_url, headers=headers("owner"), params={"limit": 101})).status_code == 422
+            attrs = await client.get(attrs_url, headers=headers("owner"), params={"limit": 2})
+            assert attrs.status_code == 200 and attrs.headers["cache-control"] == "private, no-store"
+            assert attrs.json() == {
+                "items": [
+                    {"attribute_id": material_id, "slug": "material-list", "type": "enum", "unit": None,
+                     "multiple": True, "position": position, "value": {"id": opt, "label": label}}
+                    for position, opt, label in [(0, oak_id, "Дуб"), (1, birch_id, "Берёза")]
+                ],
+                "limit": 2, "offset": 0, "has_more": True,
+            }
+            attrs_next = (await client.get(attrs_url, headers=headers("owner"), params={"offset": 2})).json()
+            assert [(item["slug"], item["value"], item["unit"]) for item in attrs_next["items"]] == [
+                ("weight", "2.50", "кг"), ("delicate", False, None),
+            ]
+            assert attrs_next["has_more"] is False
+            for path, params in [(attrs_url, {"offset": 4}), (f"{endpoint}/{sibling_id}/attributes", {})]:
+                empty = await client.get(path, headers=headers("owner"), params=params)
+                assert empty.status_code == 200 and empty.json()["items"] == []
+            unchanged = await client.get(f"{endpoint}/{variable_id}", headers=headers("owner"))
+            assert unchanged.json()["version"] == 1
+            async with sessions() as db, db.begin():
+                await db.execute(delete(CatalogOfferAttributeValue).where(
+                    CatalogOfferAttributeValue.offer_id == offer_fixture_id,
+                ))
+                await db.execute(delete(CatalogOffer).where(CatalogOffer.id == offer_fixture_id))
             async with sessions() as db, db.begin():
                 color = CatalogAttributeDefinition(user_id=ids["owner"], slug="color", type="color",
                                                    allow_custom=True, is_variant_axis=True, sort_order=0)
@@ -1006,6 +1074,17 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             soft_deleted = await soft_delete(1)
             assert soft_deleted.status_code == 200, soft_deleted.text
             assert (await client.get(axis_url, headers=headers("owner"))).status_code == 404
+            assert (await client.get(attrs_url, headers=headers("owner"))).status_code == 404
+            async with sessions() as db, db.begin():
+                await db.execute(delete(CatalogProductAttributeValue).where(
+                    CatalogProductAttributeValue.product_id == variable_id,
+                ))
+                await db.execute(delete(CatalogAttributeOption).where(
+                    CatalogAttributeOption.attribute_id.in_(definitions_fixture_ids),
+                ))
+                await db.execute(delete(CatalogAttributeDefinition).where(
+                    CatalogAttributeDefinition.id.in_(definitions_fixture_ids),
+                ))
             assert soft_deleted.json() == {
                 "id": soft_delete_product_id,
                 "status": "draft",
