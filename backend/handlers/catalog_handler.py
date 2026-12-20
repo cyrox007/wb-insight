@@ -11,13 +11,13 @@ from core.dependencies import get_db_session
 from core.middleware import auth_middle
 from schemas.catalog import (
     CatalogActivationCommand, CatalogActivationPreview, CatalogActivationResult, CatalogArchivePreview, CatalogArchiveResult, CatalogDeletePreview, CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch,
-    CatalogAttributeDefinitionCreate, CatalogAttributeDefinitionCreated, CatalogDraftQuery, CatalogDraftResult,
+    CatalogAttributeDefinitionCreate, CatalogAttributeDefinitionCreated, CatalogAttributeDefinitionPage, CatalogAttributeOptionPage, CatalogDraftQuery, CatalogDraftResult,
     CatalogOfferDraftCreate, CatalogOfferDraftPage, CatalogOfferDraftPatch, CatalogOfferDraftResult, CatalogOfferRevisionPage,
     CatalogPageQuery, CatalogProductAttributePage, CatalogProductResult, CatalogProductRevisionPage, CatalogProductVersionCommand, CatalogSoftDeleteResult, CatalogVariantAxisPage,
 )
 from services.catalog_draft_service import (
     CatalogDraftError, activate_catalog_draft, catalog_list_limit_types, catalog_write_limit_types, has_catalog_tariff_access, archive_catalog_draft, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
-    create_catalog_attribute_definition, list_catalog_offer_attributes, list_catalog_offer_drafts, list_catalog_offer_revisions, list_catalog_product_attributes, list_catalog_product_revisions, list_catalog_variant_axes,
+    create_catalog_attribute_definition, list_catalog_attribute_definitions, list_catalog_attribute_options, list_catalog_offer_attributes, list_catalog_offer_drafts, list_catalog_offer_revisions, list_catalog_product_attributes, list_catalog_product_revisions, list_catalog_variant_axes,
     preview_catalog_draft_activation, preview_catalog_draft_archive, preview_catalog_draft_delete,
     read_catalog_product, restore_catalog_draft, soft_delete_catalog_draft, update_catalog_draft, update_catalog_offer_draft,
 )
@@ -28,6 +28,7 @@ router = APIRouter(prefix="/catalog/products", tags=["Catalog"])
 attribute_router = APIRouter(prefix="/catalog/attributes", tags=["Catalog"])
 _STATUS_BY_CODE = {
     "CATALOG_FORBIDDEN": status.HTTP_403_FORBIDDEN,
+    "ATTRIBUTE_NOT_FOUND": status.HTTP_404_NOT_FOUND,
     "OFFER_NOT_FOUND": status.HTTP_404_NOT_FOUND,
     "PRODUCT_NOT_FOUND": status.HTTP_404_NOT_FOUND,
     "VERSION_CONFLICT": status.HTTP_409_CONFLICT,
@@ -101,6 +102,41 @@ async def create_attribute_definition(
         result = await create_catalog_attribute_definition(session, owner_id=owner_id, payload=payload)
         response.headers["Cache-Control"] = "private, no-store"
         return result
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@attribute_router.get("", response_model=CatalogAttributeDefinitionPage)
+async def list_attribute_definitions(
+    query: Annotated[CatalogPageQuery, Query()],
+    response: Response,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        items, has_more = await list_catalog_attribute_definitions(
+            session, owner_id=owner_id, limit=query.limit, offset=query.offset,
+        )
+        response.headers["Cache-Control"] = "private, no-store"
+        return {"items": items, "limit": query.limit, "offset": query.offset, "has_more": has_more}
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@attribute_router.get("/{attribute_id}/options", response_model=CatalogAttributeOptionPage)
+async def list_attribute_options(
+    attribute_id: UUID,
+    query: Annotated[CatalogPageQuery, Query()],
+    response: Response,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        items, has_more = await list_catalog_attribute_options(
+            session, owner_id=owner_id, attribute_id=attribute_id, limit=query.limit, offset=query.offset,
+        )
+        response.headers["Cache-Control"] = "private, no-store"
+        return {"items": items, "limit": query.limit, "offset": query.offset, "has_more": has_more}
     except CatalogDraftError as exc:
         return _draft_error(exc)
 

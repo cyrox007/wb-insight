@@ -519,6 +519,45 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert other.json()["id"] != definition["id"]
             amount = await create_attribute({"slug": "weight-rule", "type": "number", "unit": "кг", "sort_order": -5})
             assert amount.status_code == 201 and amount.json()["options"] == []
+            def read_dictionary(path="", role="owner", **params):
+                return client.get(dictionary_url + path, headers=headers(role), params=params)
+
+            option_path = f"/{definition['id']}/options"
+            assert (await client.get(dictionary_url)).status_code == 401
+            assert (await client.get(dictionary_url + option_path)).status_code == 401
+            for role in ("reader", "expired"):
+                assert (await read_dictionary(role=role)).status_code == 403
+                assert (await read_dictionary(option_path, role=role)).status_code == 403
+            monkeypatch.setattr(config, "CATALOG_DRAFT_WRITE_ENABLED", False)
+            assert (await read_dictionary()).status_code == 404
+            assert (await read_dictionary(option_path)).status_code == 404
+            monkeypatch.setattr(config, "CATALOG_DRAFT_WRITE_ENABLED", True)
+            assert (await read_dictionary(limit=101)).status_code == 422
+            assert (await read_dictionary(option_path, offset=-1)).status_code == 422
+            assert (await read_dictionary(user_id=str(ids["other"]))).status_code == 422
+            first = await read_dictionary(limit=1)
+            assert first.status_code == 200 and first.headers["cache-control"] == "private, no-store"
+            assert first.json() == {
+                "items": [{k: v for k, v in amount.json().items() if k != "options"}],
+                "limit": 1, "offset": 0, "has_more": True,
+            }
+            second = (await read_dictionary(limit=1, offset=1)).json()
+            assert second == {"items": [{k: v for k, v in definition.items() if k != "options"}],
+                              "limit": 1, "offset": 1, "has_more": False}
+            assert (await read_dictionary(role="other")).json()["items"][0]["id"] == other.json()["id"]
+            assert (await read_dictionary(limit=1, offset=2)).json()["items"] == []
+            ordered = sorted(definition["options"], key=lambda row: row["code"])
+            for index in (0, 1, 2):
+                response = await read_dictionary(option_path, limit=1, offset=index)
+                assert response.status_code == 200 and response.headers["cache-control"] == "private, no-store"
+                assert response.json() == {"items": ordered[index:index+1], "limit": 1,
+                                           "offset": index, "has_more": index == 0}
+            assert (await read_dictionary(f"/{amount.json()['id']}/options")).json()["items"] == []
+            foreign = await read_dictionary(f"/{other.json()['id']}/options")
+            absent = await read_dictionary(f"/{uuid4()}/options")
+            assert foreign.status_code == absent.status_code == 404
+            assert foreign.json()["error"] == absent.json()["error"]
+
             async with sessions() as db:
                 definitions = (await db.scalars(select(CatalogAttributeDefinition).where(
                     CatalogAttributeDefinition.user_id.in_(ids.values()),
@@ -534,6 +573,28 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                     for role, parent in (("owner", definition["id"]), ("other", other.json()["id"]))
                     for code in ("oak", "birch")
                 }
+
+            many = await create_attribute({
+                "slug": "dictionary-pagination-fixture", "type": "enum",
+                "options": [{"code": f"code-{n:03}", "label": f"Материал {n}"} for n in range(99, -1, -1)],
+            })
+            assert many.status_code == 201
+            many_id = many.json()["id"]
+            many_path = f"/{many_id}/options"
+            codes = []
+            for offset, length in ((0, 30), (30, 30), (60, 30), (90, 10), (120, 0)):
+                response = await read_dictionary(many_path, offset=offset)
+                assert response.status_code == 200
+                page = response.json()
+                assert len(page["items"]) == length and page["has_more"] == (offset < 90)
+                codes.extend(item["code"] for item in page["items"])
+            assert codes == [f"code-{n:03}" for n in range(100)]
+            async with sessions() as db:
+                rows = (await db.scalars(select(CatalogAttributeOption).where(
+                    CatalogAttributeOption.user_id == ids["owner"],
+                    CatalogAttributeOption.attribute_id == UUID(many_id),
+                ))).all()
+                assert {str(row.id) for row in rows} == {item["id"] for item in many.json()["options"]}
 
             created = []
             for kind in ("simple", "variable", "fixed_bundle", "variable_bundle"):

@@ -326,6 +326,51 @@ async def create_catalog_attribute_definition(
     }
 
 
+async def list_catalog_attribute_definitions(
+    session: AsyncSession, *, owner_id: UUID, limit: int, offset: int,
+) -> tuple[list[dict], bool]:
+    """Справочник продавца; варианты читаются отдельно, только по выбранному определению."""
+    _validate_page(limit, offset)
+    await _require_active_seller(session, owner_id, lock=False)
+    definition = CatalogAttributeDefinition
+    stmt = (
+        select(definition.id, definition.slug, definition.type, definition.unit, definition.required,
+               definition.multiple, definition.allow_custom, definition.is_variant_axis, definition.sort_order)
+        .where(definition.user_id == owner_id)
+        .order_by(definition.sort_order, definition.id)
+        .offset(offset).limit(limit + 1)
+    )
+    rows = (await session.execute(stmt)).mappings().all()
+    return [dict(row) for row in rows[:limit]], len(rows) > limit
+
+
+async def list_catalog_attribute_options(
+    session: AsyncSession, *, owner_id: UUID, attribute_id: UUID, limit: int, offset: int,
+) -> tuple[list[dict], bool]:
+    """Пустая страница своего определения отличается от отсутствующего определения."""
+    _validate_page(limit, offset)
+    await _require_active_seller(session, owner_id, lock=False)
+    definition, option = CatalogAttributeDefinition, CatalogAttributeOption
+    page = (
+        select(option.id, option.code, option.label, option.color_hex)
+        .where(option.user_id == definition.user_id, option.attribute_id == definition.id)
+        .correlate(definition)
+        .order_by(option.code, option.id)
+        .offset(offset).limit(limit + 1)
+        .lateral()
+    )
+    stmt = (
+        select(*page.c).select_from(definition).outerjoin(page, true())
+        .where(definition.user_id == owner_id, definition.id == attribute_id)
+        .order_by(page.c.code, page.c.id)
+    )
+    rows = (await session.execute(stmt)).mappings().all()
+    if not rows:
+        raise CatalogDraftError("ATTRIBUTE_NOT_FOUND", "Характеристика не найдена")
+    items = [dict(row) for row in rows if row["id"] is not None]
+    return items[:limit], len(items) > limit
+
+
 async def list_catalog_product_attributes(
     session: AsyncSession, *, owner_id: UUID, product_id: UUID, limit: int, offset: int,
 ) -> tuple[list[dict], bool]:
