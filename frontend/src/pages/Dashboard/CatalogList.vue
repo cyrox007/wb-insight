@@ -421,6 +421,11 @@ onBeforeUnmount(() => {
                     @click="startEdit"
                   >{{ editLabels[draftDetails.kind] }}</BaseButton>
                   <DraftRecordList
+                    v-if="draftDetails?.kind === 'variable' && draftDetails.status === 'draft'"
+                    :product-id="item.id"
+                    variant-axes
+                  />
+                  <DraftRecordList
                     v-if="draftDetails?.kind === 'simple' || (draftDetails?.kind === 'variable' && draftDetails.status === 'draft')"
                     :product-id="item.id"
                   >

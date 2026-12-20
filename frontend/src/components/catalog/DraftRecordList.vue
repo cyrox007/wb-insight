@@ -8,11 +8,21 @@ import BaseButton from '@/components/UI/Buttons/BaseButton.vue'
 const props = defineProps({
   productId: { type: String, required: true },
   history: Boolean,
+  variantAxes: Boolean,
   offerId: { type: String, default: '' },
   offerSku: { type: String, default: '' },
 })
 const showHistory = props.history || Boolean(props.offerId)
-const labels = props.offerId ? {
+const axisTypes = new Map([
+  ['string', 'Текст'], ['enum', 'Список'], ['number', 'Число'],
+  ['boolean', 'Да/нет'], ['color', 'Цвет'], ['date', 'Дата'],
+])
+const labels = props.variantAxes ? {
+  region: 'Оси вариаций группы', heading: 'Оси вариаций', open: 'Показать оси вариаций',
+  loading: 'Загрузка осей вариаций', denied: 'Оси вариаций недоступны', error: 'Не удалось загрузить оси вариаций',
+  empty: 'Для группы явно не выбраны оси вариаций', emptyPage: 'На этой странице нет осей',
+  list: 'Выбранные оси вариаций', pages: 'Страницы осей вариаций',
+} : props.offerId ? {
   region: 'История SKU: ' + props.offerSku, heading: 'История SKU', open: 'Показать историю SKU',
   loading: 'Загрузка истории SKU', denied: 'История SKU недоступна', error: 'Не удалось загрузить историю SKU',
   empty: 'У предложения пока нет истории', emptyPage: 'На этой странице нет версий SKU',
@@ -34,6 +44,11 @@ const actions = new Map([
   ['soft_delete', 'Удаление черновика'], ['restore_soft_delete', 'Восстановление черновика'],
 ])
 function validItem(item) {
+  if (props.variantAxes) {
+    return typeof item?.attribute_id === 'string' && item.attribute_id !== ''
+      && typeof item.slug === 'string' && item.slug !== '' && axisTypes.has(item.type)
+      && (item.unit === null || typeof item.unit === 'string') && typeof item.allow_custom === 'boolean'
+  }
   return showHistory
     ? Number.isInteger(item?.version) && item.version > 0 && typeof item.action === 'string'
     : item?.product_id === props.productId && typeof item.id === 'string' && item.id !== '' && item.status === 'draft' && typeof item.sku === 'string'
@@ -59,7 +74,8 @@ async function load(nextOffset) {
   error.value = ''
   items.value = null
   try {
-    const read = props.history ? CatalogServices.listRevisions : CatalogServices.listOffers
+    const read = props.variantAxes ? CatalogServices.listVariantAxes
+      : props.history ? CatalogServices.listRevisions : CatalogServices.listOffers
     const params = { limit, offset: nextOffset }
     const { data } = props.offerId
       ? await CatalogServices.listOfferRevisions(props.productId, props.offerId, params, request.signal)
@@ -102,8 +118,13 @@ onBeforeUnmount(() => current?.abort())
     <template v-else>
       <p v-if="!items.length" role="status">{{ offset ? labels.emptyPage : labels.empty }}</p>
       <ul v-else :aria-label="labels.list">
-        <li v-for="item in items" :key="showHistory ? item.version : item.id">
-          <template v-if="showHistory">
+        <li v-for="item in items" :key="variantAxes ? item.attribute_id : showHistory ? item.version : item.id">
+          <template v-if="variantAxes">
+            <strong>{{ item.slug }}</strong>
+            <span>{{ axisTypes.get(item.type) }}{{ item.unit ? ', ' + item.unit : '' }}</span>
+            <span v-if="item.allow_custom">Своё значение разрешено</span>
+          </template>
+          <template v-else-if="showHistory">
             <strong>Версия {{ item.version }} · {{ actions.get(item.action) ?? 'Другое изменение' }}</strong>
             <time v-if="item.created_at" :datetime="item.created_at">{{ DateTransform.formatDate(item.created_at) }}</time>
             <span v-if="offerId && item.snapshot?.sku">SKU: {{ item.snapshot.sku }}</span>

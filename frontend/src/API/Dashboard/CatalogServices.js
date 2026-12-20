@@ -13,6 +13,10 @@ export default class CatalogServices {
         return $api.patch('/catalog/products/' + encodeURIComponent(id), data, { signal, timeout: 15000 })
     }
 
+    static listVariantAxes(id, params, signal) {
+        return $api.get('/catalog/products/' + encodeURIComponent(id) + '/variant-axes', { params, signal })
+    }
+
     static listOffers(id, params, signal) {
         return $api.get('/catalog/products/' + encodeURIComponent(id) + '/offers', { params, signal })
     }
