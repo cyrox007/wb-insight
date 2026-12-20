@@ -39,6 +39,10 @@ export default class CatalogServices {
         return $api.get('/catalog/products/' + encodeURIComponent(id) + '/archive-preview', { signal })
     }
 
+    static deletePreview(id, signal) {
+        return $api.get('/catalog/products/' + encodeURIComponent(id) + '/preview-delete', { signal })
+    }
+
     static archiveDraft(id, data, signal) {
         return $api.post('/catalog/products/' + encodeURIComponent(id) + '/archive', data, { signal, timeout: 15000 })
     }

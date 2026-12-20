@@ -22,6 +22,7 @@ try {
       const historyCalls = []
       const activationPreviewCalls = []
       const archivePreviewCalls = []
+      const deletePreviewCalls = []
       const archiveWrites = []
       const restoreWrites = []
       const restoreDetails = []
@@ -271,6 +272,18 @@ try {
             issues: ready ? [] : [{ code: 'OFFER_COUNT_INVALID', message: 'Нужно ровно одно предложение-черновик' }],
           } })
         }
+        if (width === 360 && endpoint === 'GET /api/catalog/products/first/preview-delete') {
+          deletePreviewCalls.push(endpoint)
+          const attempt = deletePreviewCalls.length
+          if (attempt === 1) return route.fulfill({ status: 503 })
+          return route.fulfill({ json: {
+            product_id: 'first', product_version: attempt === 2 ? 2 : 1,
+            offers_by_status: { draft: 1, active: 0, archived: 0, deleted: 2 },
+            product_revisions: 4, offer_revisions: 3, unchecked_dependencies: ['marketplace_bindings', 'bundles'],
+            marketplace_sales_checked: false, blockers: ['PRIOR_LOCAL_ACTIVATION', 'LOCAL_OFFER_DEPENDENCIES', 'DEPENDENCIES_UNVERIFIED'],
+            soft_delete_allowed: true, soft_delete_effect: 'LOCAL_ONLY', hard_delete_allowed: false,
+          } })
+        }
         if (endpoint === 'GET /api/catalog/products/first/archive-preview') {
           archivePreviewCalls.push(endpoint)
           if (width !== 360) return route.fulfill({ status: 403 })
@@ -396,6 +409,29 @@ try {
           await expect(archive.getByRole('button', { name: 'Обновить проверку архива' })).toBeFocused()
           assert.equal(await archive.evaluate(node => node.scrollWidth - node.clientWidth), 0)
           assert.equal(archivePreviewCalls.length, 3)
+          assert.deepEqual(deletePreviewCalls, [])
+          const deletion = page.getByRole('region', { name: 'Предварительная проверка удаления' })
+          const checkDelete = deletion.getByRole('button', { name: 'Проверить перед удалением' })
+          await expect(checkDelete).toBeVisible()
+          await checkDelete.press('Enter')
+          await expect(deletion.getByRole('status')).toContainText('Попробуйте ещё раз')
+          await expect(archive.getByText('Данные о продажах на площадках не проверены.')).toHaveCount(0)
+          await checkDelete.press('Enter')
+          await expect(deletion.getByRole('status')).toContainText('Черновик изменился')
+          await expect(deletion.getByRole('list')).toHaveCount(0)
+          await checkDelete.press('Enter')
+          await expect(deletion).toContainText('Черновик не удалён')
+          await expect(deletion).toContainText('1 / 0 / 0 / 2')
+          await expect(deletion.getByRole('list')).toContainText('Черновик ранее активировался')
+          await expect(deletion.getByRole('list')).toContainText('Есть локальные предложения или их история')
+          await expect(deletion.getByRole('list')).toContainText('Не все зависимости проверены')
+          await expect(deletion).toContainText('Привязки к площадкам, Комплекты')
+          await expect(deletion).toContainText('Данные о продажах на площадках не проверены.')
+          await expect(deletion.getByRole('button', { name: 'Обновить проверку удаления' })).toBeFocused()
+          await expect(deletion.getByRole('button')).toHaveCount(1)
+          assert.deepEqual(archiveWrites, [])
+          assert.equal(deletePreviewCalls.length, 3)
+
           const offers = page.getByRole('region', { name: 'Торговые предложения черновика' })
           const offerNav = offers.getByRole('navigation', { name: 'Страницы предложений' })
           assert.deepEqual(offerCalls, []) // Expanding product metadata does not fetch offers.
@@ -462,6 +498,8 @@ try {
       } else {
         await expect(detailsButton).toHaveCount(0)
       }
+      await expect(page.getByRole('region', { name: 'Предварительная проверка удаления' })).toHaveCount(0)
+      if (width !== 360) assert.deepEqual(deletePreviewCalls, [])
       await expect(page.getByRole('region', { name: 'Торговые предложения черновика' })).toHaveCount(0)
       await expect(page.getByRole('region', { name: 'История черновика' })).toHaveCount(0)
       if (width !== 360) {
