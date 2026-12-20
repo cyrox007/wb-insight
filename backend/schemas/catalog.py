@@ -132,9 +132,26 @@ class CatalogAttributeOptionCreated(CatalogAttributeOptionFields):
     id: UUID
 
 
-class CatalogAttributeDefinitionCreated(CatalogAttributeDefinitionFields):
+class CatalogAttributeDefinitionResult(CatalogAttributeDefinitionFields):
     id: UUID
+
+
+class CatalogAttributeDefinitionCreated(CatalogAttributeDefinitionResult):
     options: list[CatalogAttributeOptionCreated]
+
+
+class CatalogAttributeDefinitionPage(BaseModel):
+    items: list[CatalogAttributeDefinitionResult]
+    limit: int
+    offset: int
+    has_more: bool
+
+
+class CatalogAttributeOptionPage(BaseModel):
+    items: list[CatalogAttributeOptionCreated]
+    limit: int
+    offset: int
+    has_more: bool
 
 
 class CatalogProductAttributeOptionResult(BaseModel):
