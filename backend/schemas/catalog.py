@@ -220,6 +220,29 @@ class CatalogProductVersionCommand(BaseModel):
     expected_version: Annotated[int, Field(ge=1, le=2_147_483_647)]
 
 
+class CatalogAttributeOptionReference(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    option_id: UUID = Field(strict=False)
+
+
+CatalogAttributeInput = (
+    Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512),
+              AfterValidator(_attribute_text)]
+    | bool | CatalogAttributeOptionReference
+)
+
+
+class CatalogProductAttributeCommand(CatalogProductVersionCommand):
+    values: list[CatalogAttributeInput] = Field(max_length=100)
+
+
+class CatalogProductAttributeChange(BaseModel):
+    attribute_id: UUID
+    before: list[CatalogAttributeInput]
+    after: list[CatalogAttributeInput]
+
+
 class CatalogActivationOfferSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -312,6 +335,7 @@ class CatalogProductRevisionSnapshot(BaseModel):
     brand: str | None = None
     manufacturer: str | None = None
     deleted_at: datetime | None = None
+    attribute_change: CatalogProductAttributeChange | None = None
 
 
 class CatalogRevisionResult(BaseModel):

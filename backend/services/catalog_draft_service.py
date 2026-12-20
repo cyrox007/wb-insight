@@ -8,7 +8,7 @@ import json
 import re
 from uuid import UUID
 
-from sqlalchemy import cast, func, or_, select, true
+from sqlalchemy import cast, delete, func, or_, select, true
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,7 +20,9 @@ from models.catalog import (
 )
 from models.subscription_model import SubscriptionStatus
 from models.users_model import User
-from schemas.catalog import CatalogAttributeDefinitionCreate
+from schemas.catalog import (
+    CatalogAttributeDefinitionCreate, CatalogAttributeOptionReference, CatalogProductAttributeCommand,
+)
 from services.subscription_service import get_active_subscription
 from services.tariff_service import get_limit, get_tariff_by_id, is_system_tariff
 from settings import config
@@ -714,11 +716,14 @@ async def preview_catalog_draft_activation(
 
 async def _append_revision(
     session: AsyncSession, product: CatalogProduct, request_id: UUID, action: str,
+    *, attribute_change: dict | None = None,
 ) -> None:
     snapshot = {
         "kind": product.kind, "status": product.status,
         **{name: getattr(product, name) for name in _TEXT_LIMITS},
     }
+    if attribute_change is not None:
+        snapshot["attribute_change"] = attribute_change
     if product.deleted_at is not None:
         snapshot["deleted_at"] = product.deleted_at.isoformat()
     session.add(CatalogProductRevision(
@@ -761,6 +766,7 @@ def _require_expected_version(expected_version: int) -> None:
 
 async def _lock_owned_product(
     session: AsyncSession, owner_id: UUID, product_id: UUID, expected_version: int,
+    *, include_deleted: bool = True,
 ) -> CatalogProduct:
     await _require_active_seller(session, owner_id)
     product = await session.scalar(
@@ -768,7 +774,7 @@ async def _lock_owned_product(
             CatalogProduct.user_id == owner_id, CatalogProduct.id == product_id,
         ).with_for_update().execution_options(populate_existing=True)
     )
-    if product is None:
+    if product is None or (not include_deleted and product.deleted_at is not None):
         raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
     if product.version != expected_version:
         raise CatalogDraftError("VERSION_CONFLICT", "Товар уже изменён", product.version)
@@ -803,6 +809,105 @@ async def update_catalog_draft(
             setattr(product, name, value)
         product.version += 1
         return await _save_revision(session, product, request_id, "edit")
+
+
+_ATTRIBUTE_VALUE_COLUMNS = ("option_id", "value_text", "value_number", "value_boolean", "value_date")
+
+
+def _parse_product_attribute_value(definition: CatalogAttributeDefinition, raw) -> tuple:
+    kind = definition.type
+    if isinstance(raw, CatalogAttributeOptionReference) and kind in ("enum", "color"):
+        return (raw.option_id, None, None, None, None)
+    if type(raw) is bool and kind == "boolean":
+        return (None, None, None, raw, None)
+    if isinstance(raw, str):
+        if kind == "string":
+            return (None, raw, None, None, None)
+        if kind == "color" and definition.allow_custom and re.fullmatch(r"#[0-9A-Fa-f]{6}", raw):
+            return (None, raw.upper(), None, None, None)
+        if kind == "number" and re.fullmatch(r"-?[0-9]{1,24}(?:\.[0-9]{1,8})?", raw):
+            return (None, None, Decimal(raw), None, None)
+        if kind == "date" and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", raw):
+            try:
+                return (None, None, None, None, date.fromisoformat(raw))
+            except ValueError:
+                pass
+    raise CatalogDraftError("INVALID_ATTRIBUTE_VALUE", "Значение не соответствует типу характеристики")
+
+
+def _attribute_revision_value(row: tuple):
+    option_id, text_value, number, boolean, day = row
+    if option_id is not None:
+        return {"option_id": str(option_id)}
+    if number is not None:
+        return format(number, "f")
+    if day is not None:
+        return day.isoformat()
+    return boolean if boolean is not None else text_value
+
+
+async def set_catalog_draft_product_attribute(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, attribute_id: UUID,
+    request_id: UUID, payload: CatalogProductAttributeCommand,
+) -> CatalogProduct:
+    """Заменяет явные значения одной характеристики, не меняя ТП или набор осей."""
+    _require_request_id(request_id)
+    _require_expected_version(payload.expected_version)
+    async with session.begin_nested():
+        product = await _lock_owned_product(
+            session, owner_id, product_id, payload.expected_version, include_deleted=False,
+        )
+        if product.status != "draft":
+            raise CatalogDraftError("PRODUCT_NOT_DRAFT", "Можно изменить только черновик")
+        definition = await session.scalar(select(CatalogAttributeDefinition).where(
+            CatalogAttributeDefinition.user_id == owner_id, CatalogAttributeDefinition.id == attribute_id,
+        ))
+        if definition is None:
+            raise CatalogDraftError("ATTRIBUTE_NOT_FOUND", "Характеристика не найдена")
+        axis = await session.scalar(select(CatalogProductVariantAxis.attribute_id).where(
+            CatalogProductVariantAxis.user_id == owner_id,
+            CatalogProductVariantAxis.product_id == product_id,
+            CatalogProductVariantAxis.attribute_id == attribute_id,
+        ))
+        if axis is not None:
+            raise CatalogDraftError("INVALID_ATTRIBUTE_VALUE", "Значение оси задаётся отдельно для предложения")
+        if (definition.required and not payload.values) or (not definition.multiple and len(payload.values) > 1):
+            raise CatalogDraftError("INVALID_ATTRIBUTE_VALUE", "Неверное количество значений характеристики")
+
+        after = [_parse_product_attribute_value(definition, raw) for raw in payload.values]
+        if len(set(after)) != len(after):
+            raise CatalogDraftError("INVALID_ATTRIBUTE_VALUE", "Значения не должны повторяться")
+        option_ids = {row[0] for row in after if row[0] is not None}
+        if option_ids:
+            options = set(await session.scalars(select(CatalogAttributeOption.id).where(
+                CatalogAttributeOption.user_id == owner_id, CatalogAttributeOption.attribute_id == attribute_id,
+                CatalogAttributeOption.id.in_(option_ids),
+            )))
+            if options != option_ids:
+                raise CatalogDraftError("INVALID_ATTRIBUTE_VALUE", "Вариант не принадлежит характеристике")
+
+        value = CatalogProductAttributeValue
+        scope = (value.user_id == owner_id, value.product_id == product_id, value.attribute_id == attribute_id)
+        rows = (await session.execute(select(*(getattr(value, key) for key in _ATTRIBUTE_VALUE_COLUMNS))
+                                      .where(*scope).order_by(value.position))).all()
+        before = [tuple(row) for row in rows]
+        if before == after:
+            return product
+        await session.execute(delete(value).where(*scope))
+        session.add_all([
+            value(user_id=owner_id, product_id=product_id, attribute_id=attribute_id,
+                  value_type=definition.type, multiple=definition.multiple, position=position,
+                  **dict(zip(_ATTRIBUTE_VALUE_COLUMNS, row, strict=True)))
+            for position, row in enumerate(after)
+        ])
+        product.version += 1
+        await session.flush()
+        await _append_revision(session, product, request_id, "edit", attribute_change={
+            "attribute_id": str(attribute_id),
+            "before": [_attribute_revision_value(row) for row in before],
+            "after": [_attribute_revision_value(row) for row in after],
+        })
+        return product
 
 
 async def archive_catalog_draft(
