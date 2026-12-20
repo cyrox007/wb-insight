@@ -17,7 +17,7 @@ from schemas.catalog import (
 )
 from services.catalog_draft_service import (
     CatalogDraftError, activate_catalog_draft, catalog_list_limit_types, catalog_write_limit_types, has_catalog_tariff_access, archive_catalog_draft, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
-    list_catalog_offer_drafts, list_catalog_offer_revisions, list_catalog_product_attributes, list_catalog_product_revisions, list_catalog_variant_axes,
+    list_catalog_offer_attributes, list_catalog_offer_drafts, list_catalog_offer_revisions, list_catalog_product_attributes, list_catalog_product_revisions, list_catalog_variant_axes,
     preview_catalog_draft_activation, preview_catalog_draft_archive, preview_catalog_draft_delete,
     read_catalog_product, restore_catalog_draft, soft_delete_catalog_draft, update_catalog_draft, update_catalog_offer_draft,
 )
@@ -362,6 +362,26 @@ async def create_offer(
     except CatalogDraftError as exc:
         return _draft_error(exc)
 
+
+
+@router.get("/{product_id}/offers/{offer_id}/attributes", response_model=CatalogProductAttributePage)
+async def read_offer_attributes(
+    product_id: UUID,
+    offer_id: UUID,
+    query: Annotated[CatalogPageQuery, Query()],
+    response: Response,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        items, has_more = await list_catalog_offer_attributes(
+            session, owner_id=owner_id, product_id=product_id, offer_id=offer_id,
+            limit=query.limit, offset=query.offset,
+        )
+        response.headers["Cache-Control"] = "private, no-store"
+        return {"items": items, "limit": query.limit, "offset": query.offset, "has_more": has_more}
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
 
 
 @router.get("/{product_id}/offers/{offer_id}/revisions", response_model=CatalogOfferRevisionPage)
