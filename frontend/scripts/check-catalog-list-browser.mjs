@@ -1215,6 +1215,10 @@ try {
       let definitionCalls = 0
       let optionCalls = 0
       let forceConflict = false
+      let failComparison = false
+      let changeDuringComparison = false
+      let detailReads = 0
+      let valueReads = 0
       await context.route('**/*', async route => {
         const request = route.request()
         const url = new URL(request.url())
@@ -1232,7 +1236,14 @@ try {
         }
         if (endpoint.startsWith('GET /api/dashboard/')) return route.fulfill({ json: { stats: {} } })
         if (endpoint === 'GET /api/catalog/products') return page([fixture])
-        if (endpoint === 'GET /api/catalog/products/editor-card') return route.fulfill({ json: fixture })
+        if (endpoint === 'GET /api/catalog/products/editor-card') {
+          detailReads++
+          if (failComparison) {
+            failComparison = false
+            return route.fulfill({ status: 503 })
+          }
+          return route.fulfill({ json: fixture })
+        }
         if (endpoint === 'GET /api/catalog/attributes') {
           definitionCalls++
           return page(offset === 0 ? definitions.slice(0, 2) : definitions.slice(2), offset === 0)
@@ -1243,6 +1254,11 @@ try {
         }
         if (endpoint === 'GET /api/catalog/attributes/shade/options') return page([])
         if (endpoint === 'GET /api/catalog/products/editor-card/attributes') {
+          valueReads++
+          if (changeDuringComparison) {
+            changeDuringComparison = false
+            fixture.version++
+          }
           return page(definitions.flatMap(definition => values[definition.id].map((value, position) => ({
             attribute_id: definition.id, slug: definition.slug, type: definition.type,
             unit: definition.unit, multiple: definition.multiple, position,
@@ -1312,6 +1328,29 @@ try {
       await expect(save).toBeDisabled()
       await expect(row(1)).toHaveValue('option:ash')
       assert.equal(writes.length, 4)
+      const compare = editor.getByRole('button', { name: 'Сверить с сервером' })
+      const comparison = editor.getByRole('group', { name: 'Сверка значений' })
+      const readsBeforeComparison = [detailReads, valueReads]
+      if (width === 360) failComparison = true
+      else changeDuringComparison = true
+      await compare.press('Enter', { timeout: 5000 })
+      await expect(editor.getByRole('alert')).toContainText('Не удалось сверить')
+      await expect(comparison).toHaveCount(0)
+      await expect(row(1)).toHaveValue('option:ash')
+      await expect(save).toBeDisabled()
+      assert.equal(writes.length, 4)
+      await compare.press('Enter', { timeout: 5000 })
+      await expect(comparison.getByText('Ваши значения')).toBeVisible()
+      await expect(comparison.getByText('Сохранено на сервере')).toBeVisible()
+      await expect(comparison.getByText('Дуб', { exact: true })).toHaveCount(1)
+      await expect(comparison.getByText('Ясень', { exact: true })).toHaveCount(2)
+      await expect(row(1)).toHaveValue('option:ash')
+      await expect(save).toBeDisabled()
+      assert.deepEqual([detailReads, valueReads], [
+        readsBeforeComparison[0] + (width === 360 ? 3 : 4),
+        readsBeforeComparison[1] + (width === 360 ? 1 : 2),
+      ])
+      assert.equal(writes.length, 4)
       await details.press('Enter')
       await details.press('Enter')
       await editor.getByRole('button', { name: 'Изменить характеристику' }).press('Enter')
@@ -1323,7 +1362,8 @@ try {
       await editor.getByRole('button', { name: 'Удалить значение 1', exact: true }).press('Enter')
       await save.press('Enter')
       await expect(editor.getByRole('status')).toContainText('Характеристика сохранена.')
-      assert.deepEqual(writes[4], ['finish', { expected_version: 7, values: [] }])
+      const reopenedVersion = width === 360 ? 7 : 8
+      assert.deepEqual(writes[4], ['finish', { expected_version: reopenedVersion, values: [] }])
       for (const [index, attribute, typed, stored] of [
         [5, 'shade', '#a1B2c3', '#A1B2C3'], [6, 'date', '2028-02-29', '2028-02-29'], [7, 'label', 'Хлопок', 'Хлопок'],
       ]) {
@@ -1332,7 +1372,7 @@ try {
         await row(1).fill(typed)
         await save.press('Enter')
         await expect(editor.getByRole('status')).toContainText('Характеристика сохранена.')
-        assert.deepEqual(writes[index], [attribute, { expected_version: index + 3, values: [stored] }])
+        assert.deepEqual(writes[index], [attribute, { expected_version: reopenedVersion + index - 4, values: [stored] }])
       }
       assert.equal(writes.length, 8)
       assert.deepEqual(unexpected, [])
@@ -1341,7 +1381,7 @@ try {
       await context.close()
     }
   }
-  console.log('14 catalog browser scenarios passed (isolated API fixtures; includes versioned product attribute editing).')
+  console.log('14 catalog browser scenarios passed (isolated API fixtures; includes versioned product attribute editing and read-only conflict comparison).')
 } finally {
   try { await browser?.close() } finally { await server.close() }
 }
