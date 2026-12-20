@@ -168,6 +168,15 @@ def _own_products(owner_id: UUID):
     )
 
 
+def _own_offer(owner_id: UUID, product_id: UUID, offer_id: UUID):
+    return (
+        _own_products(owner_id).where(CatalogProduct.id == product_id)
+        .join(CatalogOffer, (CatalogOffer.user_id == CatalogProduct.user_id)
+              & (CatalogOffer.product_id == CatalogProduct.id))
+        .where(CatalogOffer.id == offer_id, CatalogOffer.deleted_at.is_(None))
+    )
+
+
 def _own_drafts(owner_id: UUID):
     return _own_products(owner_id).where(CatalogProduct.status == "draft")
 
@@ -291,7 +300,33 @@ async def list_catalog_product_attributes(
     """Только явные значения карточки, без наследования или подстановки значений ТП."""
     _validate_page(limit, offset)
     await _require_active_seller(session, owner_id, lock=False)
-    value, definition, option = CatalogProductAttributeValue, CatalogAttributeDefinition, CatalogAttributeOption
+    return await _list_saved_catalog_attributes(
+        session, _own_products(owner_id).where(CatalogProduct.id == product_id),
+        CatalogProductAttributeValue, CatalogProduct, CatalogProductAttributeValue.product_id,
+        limit=limit, offset=offset,
+        not_found=("PRODUCT_NOT_FOUND", "Товар не найден"),
+    )
+
+
+async def list_catalog_offer_attributes(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, offer_id: UUID, limit: int, offset: int,
+) -> tuple[list[dict], bool]:
+    """Только явные значения собственного ТП внутри указанной карточки."""
+    _validate_page(limit, offset)
+    await _require_active_seller(session, owner_id, lock=False)
+    return await _list_saved_catalog_attributes(
+        session, _own_offer(owner_id, product_id, offer_id),
+        CatalogOfferAttributeValue, CatalogOffer, CatalogOfferAttributeValue.offer_id,
+        limit=limit, offset=offset,
+        not_found=("OFFER_NOT_FOUND", "Предложение не найдено"),
+    )
+
+
+async def _list_saved_catalog_attributes(
+    session: AsyncSession, scope, value, target, target_fk, *,
+    limit: int, offset: int, not_found: tuple[str, str],
+) -> tuple[list[dict], bool]:
+    definition, option = CatalogAttributeDefinition, CatalogAttributeOption
     page = (
         select(value.attribute_id, definition.slug, definition.type, definition.unit, value.multiple, value.position,
                definition.sort_order, value.option_id, option.label, value.value_text, value.value_number,
@@ -300,21 +335,20 @@ async def list_catalog_product_attributes(
         .join(definition, (definition.user_id == value.user_id) & (definition.id == value.attribute_id))
         .outerjoin(option, (option.user_id == value.user_id) & (option.attribute_id == value.attribute_id)
                    & (option.id == value.option_id))
-        .where(value.user_id == CatalogProduct.user_id, value.product_id == CatalogProduct.id)
-        .correlate(CatalogProduct)
+        .where(value.user_id == target.user_id, target_fk == target.id)
+        .correlate(target)
         .order_by(definition.sort_order, value.attribute_id, value.position)
         .offset(offset).limit(limit + 1)
         .lateral()
     )
     stmt = (
-        _own_products(owner_id).where(CatalogProduct.id == product_id)
-        .with_only_columns(*page.c, maintain_column_froms=True)
+        scope.with_only_columns(*page.c, maintain_column_froms=True)
         .outerjoin(page, true())
         .order_by(page.c.sort_order, page.c.attribute_id, page.c.position)
     )
     rows = (await session.execute(stmt)).mappings().all()
     if not rows:
-        raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
+        raise CatalogDraftError(*not_found)
     items = []
     for row in rows[:limit]:
         if row["attribute_id"] is None:
@@ -386,10 +420,7 @@ async def list_catalog_offer_revisions(
     )
     revision = aliased(CatalogOfferRevision, page)
     stmt = (
-        _own_products(owner_id).where(CatalogProduct.id == product_id)
-        .join(CatalogOffer, (CatalogOffer.user_id == CatalogProduct.user_id)
-              & (CatalogOffer.product_id == CatalogProduct.id))
-        .where(CatalogOffer.id == offer_id, CatalogOffer.deleted_at.is_(None))
+        _own_offer(owner_id, product_id, offer_id)
         .with_only_columns(CatalogOffer.id, revision, maintain_column_froms=True)
         .outerjoin(revision, true())
         .order_by(revision.version.desc())

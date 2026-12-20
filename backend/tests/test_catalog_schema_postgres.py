@@ -498,7 +498,8 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                 birch = CatalogAttributeOption(user_id=ids["owner"], attribute_id=material.id,
                                                code="birch", label="Берёза")
                 offer = CatalogOffer(user_id=ids["owner"], product_id=variable_id, sku="LOCAL-ATTRIBUTES")
-                db.add_all([oak, birch, offer])
+                empty_offer = CatalogOffer(user_id=ids["owner"], product_id=variable_id, sku="LOCAL-ATTRIBUTES-EMPTY")
+                db.add_all([oak, birch, offer, empty_offer])
                 await db.flush()
                 def saved(attr, **fields):
                     return CatalogProductAttributeValue(user_id=ids["owner"], product_id=variable_id,
@@ -511,9 +512,14 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
                     saved(flag, value_boolean=False),
                     CatalogOfferAttributeValue(user_id=ids["owner"], offer_id=offer.id, attribute_id=amount.id,
                                                value_type="number", value_number=Decimal("99")),
+                    CatalogOfferAttributeValue(user_id=ids["owner"], offer_id=offer.id, attribute_id=material.id,
+                                               value_type="enum", multiple=True, option_id=birch.id),
+                    CatalogOfferAttributeValue(user_id=ids["owner"], offer_id=offer.id, attribute_id=flag.id,
+                                               value_type="boolean", value_boolean=False),
                 ])
                 material_id, oak_id, birch_id = str(material.id), str(oak.id), str(birch.id)
                 offer_fixture_id = offer.id
+                other_fixture_id = empty_offer.id
                 definitions_fixture_ids = [material.id, amount.id, flag.id]
             assert (await client.get(attrs_url, headers=headers("none"))).status_code == 403
             assert (await client.get(attrs_url, headers=headers("reader"))).status_code == 403
@@ -540,13 +546,50 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             for path, params in [(attrs_url, {"offset": 4}), (f"{endpoint}/{sibling_id}/attributes", {})]:
                 empty = await client.get(path, headers=headers("owner"), params=params)
                 assert empty.status_code == 200 and empty.json()["items"] == []
+            def offer_attrs_path(product, offer):
+                return f"{endpoint}/{product}/offers/{offer}/attributes"
+
+            offer_attrs_url = offer_attrs_path(variable_id, offer_fixture_id)
+            own_offer_attrs = await client.get(offer_attrs_url, headers=headers("owner"), params={"limit": 1})
+            assert own_offer_attrs.status_code == 200 and own_offer_attrs.headers["cache-control"] == "private, no-store"
+            assert own_offer_attrs.json() == {
+                "items": [{"attribute_id": material_id, "slug": "material-list", "type": "enum",
+                           "unit": None, "multiple": True, "position": 0,
+                           "value": {"id": birch_id, "label": "Берёза"}}],
+                "limit": 1, "offset": 0, "has_more": True,
+            }
+            next_offer_attrs = await client.get(offer_attrs_url, headers=headers("owner"), params={"offset": 1})
+            assert next_offer_attrs.status_code == 200
+            assert [(item["slug"], item["value"], item["unit"])
+                    for item in next_offer_attrs.json()["items"]] == [
+                ("weight", "99", "кг"), ("delicate", False, None),
+            ]
+            assert next_offer_attrs.json()["has_more"] is False
+            for path, params in [(offer_attrs_url, {"offset": 3}), (offer_attrs_path(variable_id, other_fixture_id), {})]:
+                empty = await client.get(path, headers=headers("owner"), params=params)
+                assert empty.status_code == 200 and empty.json()["items"] == [] and not empty.json()["has_more"]
+            assert (await client.get(offer_attrs_url)).status_code == 401
+            for role in ("none", "reader"):
+                assert (await client.get(offer_attrs_url, headers=headers(role))).status_code == 403
+            assert (await client.get(offer_attrs_url, headers=headers("owner"), params={"limit": 101})).status_code == 422
+            missing_offer = await client.get(offer_attrs_path(variable_id, uuid4()), headers=headers("owner"))
+            assert missing_offer.status_code == 404 and missing_offer.json()["error"]["code"] == "OFFER_NOT_FOUND"
+            for role, path in [("other", offer_attrs_url), ("owner", offer_attrs_path(sibling_id, offer_fixture_id))]:
+                response = await client.get(path, headers=headers(role))
+                assert response.status_code == 404 and response.json()["error"] == missing_offer.json()["error"]
+            async with sessions() as db, db.begin():
+                stored_offer = await db.get(CatalogOffer, offer_fixture_id)
+                assert stored_offer.version == 1
+                stored_offer.deleted_at = datetime.now(timezone.utc)
+            deleted_offer_attrs = await client.get(offer_attrs_url, headers=headers("owner"))
+            assert deleted_offer_attrs.status_code == 404 and deleted_offer_attrs.json()["error"] == missing_offer.json()["error"]
             unchanged = await client.get(f"{endpoint}/{variable_id}", headers=headers("owner"))
             assert unchanged.json()["version"] == 1
             async with sessions() as db, db.begin():
                 await db.execute(delete(CatalogOfferAttributeValue).where(
                     CatalogOfferAttributeValue.offer_id == offer_fixture_id,
                 ))
-                await db.execute(delete(CatalogOffer).where(CatalogOffer.id == offer_fixture_id))
+                await db.execute(delete(CatalogOffer).where(CatalogOffer.id.in_([offer_fixture_id, other_fixture_id])))
             async with sessions() as db, db.begin():
                 color = CatalogAttributeDefinition(user_id=ids["owner"], slug="color", type="color",
                                                    allow_custom=True, is_variant_axis=True, sort_order=0)
