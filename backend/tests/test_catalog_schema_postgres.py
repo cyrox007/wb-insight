@@ -428,6 +428,9 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             assert (await client.post(off_offer, json={"sku": "NOT-ENABLED"}, headers=headers("owner"))).status_code == 404
             assert (await client.get(off_offer, headers=headers("owner"))).status_code == 404
             assert (await client.get(
+                f"{endpoint}/{uuid4()}/variant-axes", headers=headers("owner"),
+            )).status_code == 404
+            assert (await client.get(
                 f"{endpoint}/{uuid4()}/archive-preview", headers=headers("owner"),
             )).status_code == 404
             assert (await client.get(
@@ -474,6 +477,60 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
             second = (await client.get(endpoint, headers=headers("owner"), params={"limit": 2, "offset": 2})).json()
             assert first["has_more"] and not second["has_more"]
             assert (first["limit"], first["offset"], second["offset"]) == (2, 0, 2)
+            variable_id = UUID(created[1]["id"])
+            axis_url = f"{endpoint}/{variable_id}/variant-axes"
+            async with sessions() as db, db.begin():
+                color = CatalogAttributeDefinition(user_id=ids["owner"], slug="color", type="color",
+                                                   allow_custom=True, is_variant_axis=True, sort_order=0)
+                size = CatalogAttributeDefinition(user_id=ids["owner"], slug="size", type="enum",
+                                                  is_variant_axis=True, sort_order=10)
+                unused = CatalogAttributeDefinition(user_id=ids["owner"], slug="material", type="enum",
+                                                    is_variant_axis=True)
+                db.add_all([color, size, unused])
+                await db.flush()
+                db.add_all([
+                    CatalogProductVariantAxis(user_id=ids["owner"], product_id=variable_id,
+                                              attribute_id=color.id, position=1),
+                    CatalogProductVariantAxis(user_id=ids["owner"], product_id=variable_id,
+                                              attribute_id=size.id, position=0),
+                ])
+                size_id, color_id = str(size.id), str(color.id)
+            assert (await client.get(axis_url)).status_code == 401
+            assert (await client.get(axis_url, headers=headers("none"))).status_code == 403
+            assert (await client.get(axis_url, headers=headers("reader"))).status_code == 403
+            foreign_axes = await client.get(axis_url, headers=headers("other"))
+            missing_axes = await client.get(f"{endpoint}/{uuid4()}/variant-axes", headers=headers("other"))
+            assert foreign_axes.status_code == missing_axes.status_code == 404
+            assert foreign_axes.json()["error"] == missing_axes.json()["error"]
+            assert (await client.get(f"{endpoint}/{created[0]['id']}/variant-axes", headers=headers("owner"))).status_code == 404
+            assert (await client.get(axis_url, headers=headers("owner"), params={"limit": 101})).status_code == 422
+            axis_first = await client.get(axis_url, headers=headers("owner"), params={"limit": 1})
+            assert axis_first.status_code == 200 and axis_first.headers["cache-control"] == "private, no-store"
+            assert axis_first.json() == {
+                "items": [{"attribute_id": size_id, "position": 0, "slug": "size", "type": "enum",
+                           "unit": None, "allow_custom": False}], "limit": 1, "offset": 0, "has_more": True,
+            }
+            axis_next = await client.get(axis_url, headers=headers("owner"), params={"limit": 2, "offset": 1})
+            assert axis_next.json() == {
+                "items": [{"attribute_id": color_id, "position": 1, "slug": "color", "type": "color",
+                           "unit": None, "allow_custom": True}], "limit": 2, "offset": 1, "has_more": False,
+            }
+            assert (await client.get(axis_url, headers=headers("owner"), params={"offset": 2})).json() == {
+                "items": [], "limit": 30, "offset": 2, "has_more": False,
+            }
+            async with sessions() as db, db.begin():
+                selected = (await db.scalars(select(CatalogProductVariantAxis.attribute_id).where(
+                    CatalogProductVariantAxis.user_id == ids["owner"],
+                    CatalogProductVariantAxis.product_id == variable_id,
+                ).order_by(CatalogProductVariantAxis.position))).all()
+                assert [str(attribute_id) for attribute_id in selected] == [size_id, color_id]
+                assert (await db.get(CatalogProduct, variable_id)).version == 1
+                # Остальные сценарии используют эту группу как пример без выбранных осей.
+                await db.execute(delete(CatalogProductVariantAxis).where(
+                    CatalogProductVariantAxis.user_id == ids["owner"],
+                    CatalogProductVariantAxis.product_id == variable_id,
+                ))
+
             summaries = first["items"] + second["items"]
             assert {row["id"] for row in summaries} == {row["id"] for row in created}
             assert all(set(row) == {"id", "kind", "status", "version", "title"} for row in summaries)
@@ -948,6 +1005,7 @@ async def test_catalog_http_reads_and_writes_only_own_drafts_with_current_entitl
 
             soft_deleted = await soft_delete(1)
             assert soft_deleted.status_code == 200, soft_deleted.text
+            assert (await client.get(axis_url, headers=headers("owner"))).status_code == 404
             assert soft_deleted.json() == {
                 "id": soft_delete_product_id,
                 "status": "draft",

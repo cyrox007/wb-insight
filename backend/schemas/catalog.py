@@ -64,6 +64,22 @@ class CatalogPageQuery(BaseModel):
     offset: int = Field(default=0, ge=0, le=10_000)
 
 
+class CatalogVariantAxis(BaseModel):
+    attribute_id: UUID
+    position: int
+    slug: str
+    type: Literal["string", "enum", "number", "boolean", "color", "date"]
+    unit: str | None
+    allow_custom: bool
+
+
+class CatalogVariantAxisPage(BaseModel):
+    items: list[CatalogVariantAxis]
+    limit: int
+    offset: int
+    has_more: bool
+
+
 class CatalogDraftQuery(CatalogPageQuery):
     kind: ProductKind | None = None
     q: str | None = Field(default=None, max_length=128)
