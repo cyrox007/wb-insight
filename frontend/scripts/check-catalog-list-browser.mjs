@@ -20,6 +20,7 @@ try {
       const emptyAxisCalls = []
       const attributeCalls = []
       const emptyAttributeCalls = []
+      const offerAttributeCalls = []
       const offerHistoryCalls = []
       const historyCalls = []
       const activationPreviewCalls = []
@@ -224,6 +225,27 @@ try {
             items: params.offset === '0' ? [{ id: 'offer-1', product_id: 'first', sku: 'SKU-' + 'Я'.repeat(124), status: 'draft' }] : [],
             offset: Number(params.offset), limit: 30, has_more: params.offset === '0',
           } })
+        }
+        if (width === 360 && endpoint === 'GET /api/catalog/products/first/offers/offer-1/attributes') {
+          offerAttributeCalls.push({ offer: 'simple', ...Object.fromEntries(url.searchParams) })
+          if (offerAttributeCalls.length === 1) return route.fulfill({ status: 503 })
+          return route.fulfill({ json: { items: [
+            { attribute_id: 'private-offer-attribute', slug: 'вес-ТП', type: 'number', unit: 'кг',
+              multiple: false, position: 0, value: '19.50000001' },
+          ], limit: 30, offset: 0, has_more: false } })
+        }
+        if (width === 768 && /^GET \/api\/catalog\/products\/second\/offers\/group-offer-[12]\/attributes$/.test(endpoint)) {
+          const offer = url.pathname.split('/').at(-2)
+          const pageOffset = Number(url.searchParams.get('offset'))
+          offerAttributeCalls.push({ offer, ...Object.fromEntries(url.searchParams) })
+          const items = offer === 'group-offer-2' ? [] : pageOffset === 0
+            ? Array.from({ length: 30 }, (_, position) => ({
+              attribute_id: 'private-group-attribute', slug: 'материал-ТП', type: 'enum', unit: null,
+              multiple: true, position, value: { id: 'private-group-option-' + position, label: 'Шпон ' + position },
+            }))
+            : [{ attribute_id: 'private-flag', slug: 'хрупкий-ТП', type: 'boolean', unit: null,
+              multiple: false, position: 0, value: false }]
+          return route.fulfill({ json: { items, limit: 30, offset: pageOffset, has_more: items.length === 30 } })
         }
         if (width === 768 && endpoint === 'GET /api/catalog/products/second/offers/group-offer-1/revisions') {
           offerHistoryCalls.push(Object.fromEntries(url.searchParams))
@@ -472,6 +494,20 @@ try {
           await expect(offers).toBeFocused()
           await offers.getByRole('button', { name: 'Повторить' }).press('Enter')
           await expect(offers.getByRole('list', { name: 'SKU предложений' })).toContainText('SKU: SKU-' + 'Я'.repeat(124))
+          const offerAttrs = offers.getByRole('region', { name: 'Характеристики ТП: SKU-' + 'Я'.repeat(124), exact: true })
+          const openOfferAttrs = offerAttrs.getByRole('button', { name: 'Показать характеристики ТП', exact: true })
+          await expect(openOfferAttrs).toBeVisible()
+          assert.deepEqual(offerAttributeCalls, [])
+          await openOfferAttrs.press('Enter')
+          await expect(offerAttrs.getByText('Не удалось загрузить характеристики ТП')).toBeVisible()
+          await expect(offerAttrs).toBeFocused()
+          await offerAttrs.getByRole('button', { name: 'Повторить' }).press('Enter')
+          await expect(offerAttrs.getByText('19,50000001 кг', { exact: true })).toBeVisible()
+          await expect(offerAttrs).not.toContainText(/private-offer-attribute|123456789012345678901234/)
+          await expect(mobileAttrs).not.toContainText('вес-ТП')
+          assert.deepEqual(offerAttributeCalls, Array.from({ length: 2 }, () => ({ offer: 'simple', limit: '30', offset: '0' })))
+          await expect(offerAttrs).toBeFocused()
+          assert.equal(await offerAttrs.evaluate(node => node.scrollWidth - node.clientWidth), 0)
           const skuHistory = offers.getByRole('region', { name: 'История SKU: SKU-' + 'Я'.repeat(124) })
           const openSkuHistory = skuHistory.getByRole('button', { name: 'Показать историю SKU' })
           await expect(openSkuHistory).toBeVisible()
@@ -539,6 +575,10 @@ try {
         assert.deepEqual(historyCalls, [])
         assert.deepEqual(archivePreviewCalls, [])
       }
+      if (!canOpenDraft) {
+        await expect(page.getByRole('region', { name: /^Характеристики ТП:/ })).toHaveCount(0)
+        assert.deepEqual(offerAttributeCalls, [])
+      }
       if (width !== 360) assert.deepEqual(offerCalls, [])
       const results = page.getByRole('region', { name: 'Результаты каталога' })
       const nav = page.getByRole('navigation', { name: 'Страницы товаров' })
@@ -579,6 +619,33 @@ try {
         await expect(groupSkus).not.toContainText('group-offer-')
         await expect(offers).toBeFocused()
         assert.deepEqual(offerHistoryCalls, [])
+        const firstOfferAttrs = offers.getByRole('region', { name: 'Характеристики ТП: GROUP-SKU-1', exact: true })
+        const secondOfferAttrs = offers.getByRole('region', { name: 'Характеристики ТП: GROUP-SKU-2', exact: true })
+        const firstAttrsOpen = firstOfferAttrs.getByRole('button', { name: 'Показать характеристики ТП' })
+        const secondAttrsOpen = secondOfferAttrs.getByRole('button', { name: 'Показать характеристики ТП' })
+        assert.deepEqual(offerAttributeCalls, [])
+        await firstAttrsOpen.press('Enter')
+        const offerAttrsItems = firstOfferAttrs.getByRole('listitem')
+        await expect(offerAttrsItems).toHaveCount(30)
+        await expect(offerAttrsItems.first()).toContainText('Шпон 0')
+        await expect(firstOfferAttrs).toBeFocused()
+        assert.ok(await firstOfferAttrs.evaluate(node => node.matches(':focus-visible')))
+        await expect(secondAttrsOpen).toBeVisible()
+        await expect(secondOfferAttrs.getByRole('list')).toHaveCount(0) // Sibling is still unopened.
+        await firstOfferAttrs.getByRole('button', { name: 'Далее', exact: true }).press('Enter')
+        await expect(offerAttrsItems).toHaveCount(1)
+        await expect(offerAttrsItems.first().getByText('Нет', { exact: true })).toBeVisible()
+        await firstOfferAttrs.getByRole('button', { name: 'Назад', exact: true }).press('Enter')
+        await expect(offerAttrsItems).toHaveCount(30)
+        await secondAttrsOpen.press('Enter')
+        await expect(secondOfferAttrs.getByRole('status')).toContainText('У предложения пока нет сохранённых характеристик')
+        await expect(offerAttrsItems).toHaveCount(30)
+        await expect(firstOfferAttrs).not.toContainText(/private-group-attribute|private-group-option-/)
+        assert.deepEqual(offerAttributeCalls, [
+          ...['0', '30', '0'].map(offset => ({ offer: 'group-offer-1', limit: '30', offset })),
+          { offer: 'group-offer-2', limit: '30', offset: '0' },
+        ])
+        assert.deepEqual(attributeCalls, [])
         const groupHistory = offers.getByRole('region', { name: 'История SKU: GROUP-SKU-1', exact: true })
         const siblingHistory = offers.getByRole('region', { name: 'История SKU: GROUP-SKU-2', exact: true })
         await groupHistory.getByRole('button', { name: 'Показать историю SKU' }).press('Enter')
