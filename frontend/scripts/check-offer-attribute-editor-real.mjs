@@ -135,9 +135,53 @@ try {
   const history = (await api('GET', offerPath(offer.id) + '/revisions')).items
   assert.equal(history.length, 4, 'Создание и ровно три успешные записи; отказ и конфликт без ревизий')
   assert.deepEqual(external, [], 'Браузер не должен обращаться за пределы стенда')
+  // Меняем действительные значения через отдельный HTTP-сеанс, а не только версию.
+  const explicit = page.getByRole('region', { name: 'Характеристики ТП: ' + offer.sku, exact: true })
+  await explicit.getByRole('button', { name: 'Показать характеристики ТП' }).click()
+  await expect(explicit).toContainText('У предложения пока нет сохранённых характеристик')
+  const browserIO = []
+  page.on('request', req => {
+    const url = new URL(req.url())
+    if (url.pathname.startsWith('/api/catalog/')) browserIO.push([req.method(), url.pathname])
+  })
+  const retryPreparation = editor.getByRole('button', { name: 'Повторить загрузку редактора' })
+  const reloadAfterChange = async (changed, verify) => {
+    await selectAttribute.selectOption('')
+    await changed()
+    await selectAttribute.selectOption(allowed.id)
+    await expect(retryPreparation).toBeVisible()
+    const before = browserIO.length
+    await retryPreparation.click()
+    await verify()
+    await expect(selectAttribute).toHaveValue(allowed.id)
+    await expect(selectAttribute).toBeFocused()
+    const recent = browserIO.slice(before)
+    assert(recent.some(([method, path]) => method === 'GET' && path === '/api' + offerPath(offer.id) + '/effective-attributes'))
+    assert(recent.some(([method, path]) => method === 'GET' && path === '/api' + offerPath(offer.id) + '/attributes'))
+    assert(recent.every(([method, path]) => method === 'GET'
+      && !path.includes(offerPath(sibling.id)) && path !== '/api' + catalog),
+    'Повторная загрузка перечитывает только данные выбранного ТП и не записывает значения')
+  }
+  await reloadAfterChange(async () => {
+    parent = await api('PUT', base + '/attributes/' + allowed.id, { expected_version: parent.version, values: ['190'] })
+  }, async () => {
+    await expect(editor).toContainText('Значение товара: 190')
+    await expect(result).toContainText('190')
+    await expect(result).not.toContainText('180')
+    await expect(explicit).toContainText('У предложения пока нет сохранённых характеристик')
+  })
+  await reloadAfterChange(async () => {
+    await write(attrPath, ['240'], cleared.version)
+  }, async () => {
+    await expect(row).toHaveValue('240')
+    await expect(result).toContainText('240')
+    await expect(explicit).toContainText('240')
+  })
+  assert.equal(puts.length, 3, 'Повторная загрузка не добавляет PUT')
+
   const outcome = { inherited: '180', forbidden: 403, override: 200, staleVersion: 409,
     localAfterConflict: '250', serverAfterConflict: '230', reset: 200, writesFromVue: puts.length,
-    unchangedParentAndSibling: true, offerRevisions: history.length, externalRequests: external.length }
+    unchangedParentAndSiblingDuringSave: true, parentReload: '180 → 190', offerReload: '240', offerRevisionsBeforeReloadChecks: history.length, externalRequests: external.length }
   if (evidence) await writeFile(join(evidence, 'WB-TP-real-result.json'), JSON.stringify(outcome, null, 2) + '\n')
   console.log(JSON.stringify(outcome))
 } finally {

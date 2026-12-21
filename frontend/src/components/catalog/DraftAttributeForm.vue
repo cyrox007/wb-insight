@@ -11,7 +11,7 @@ const props = defineProps({
   offer: { type: Object, default: null },
   blocked: Boolean,
 })
-const emit = defineEmits(['saving', 'saved', 'needs-reload', 'dirty'])
+const emit = defineEmits(['saving', 'saved', 'needs-reload', 'dirty', 'reloaded'])
 const pageSize = 100
 const maxOffset = 10000
 const opened = ref(false)
@@ -167,6 +167,7 @@ async function prepareOffer() {
     storedOfferRows.value = rows
     legacyIds.value = new Set(rows.map(row => row.attribute_id))
     reviewNeeded.value = false
+    return true
   } catch (failure) {
     if (!signal.aborted) {
       openingFailed.value = true
@@ -182,13 +183,21 @@ async function prepareOffer() {
 }
 
 async function prepare() {
-  if (props.offer) await prepareOffer()
-  if (!opened.value || openingFailed.value) return
+  if (props.offer && !(await prepareOffer())) return false
+  if (!opened.value || openingFailed.value) return false
   if (definitions.value.length === 0) await moreDefinitions()
   if (selected.value && available.value.includes(selected.value)) await readSelection()
   else if (attributeId.value) attributeId.value = ''
   await nextTick()
-  if (opened.value && document.activeElement === document.body) selector.value?.focus()
+  if (!opened.value || request?.signal.aborted) return false
+  if (document.activeElement === document.body) selector.value?.focus()
+  return !error.value && !openingFailed.value
+}
+
+async function retryPrepare() {
+  if (working.value || saving.value || props.blocked) return
+  if (props.offer && dirty.value && !window.confirm('Отменить несохранённые изменения характеристики?')) return
+  if (await prepare() && props.offer) emit('reloaded')
 }
 
 async function open() {
@@ -488,7 +497,7 @@ onBeforeUnmount(() => request?.abort())
           {{ definitions.length ? 'Ещё характеристики' : 'Загрузить характеристики' }}
         </BaseButton>
         <p v-if="!definitions.length && !definitionsMore && !working">В справочнике пока нет характеристик.</p>
-        <BaseButton v-if="openingFailed" variant="outline" :disabled="working || blocked" @click="prepare">Повторить загрузку редактора</BaseButton>
+        <BaseButton v-if="openingFailed" variant="outline" :disabled="working || blocked" @click="retryPrepare">Повторить загрузку редактора</BaseButton>
         <p v-if="offer && !available.length && !definitionsMore && !working">Нет обычных характеристик, доступных для изменения.</p>
         <p v-if="offer && dirty" role="status">Есть несохранённые изменения.</p>
         <p v-if="working" role="status">Загрузка характеристик…</p>

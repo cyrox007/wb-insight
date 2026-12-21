@@ -292,9 +292,14 @@ function beforeOfferPage() {
   return true
 }
 
+function refreshOfferAttributes(offer) {
+  if (openedOfferId.value !== offer.id || draftDetails.value?.id !== offer.product_id) return
+  offerRevisions.value[offer.id] = (offerRevisions.value[offer.id] ?? 0) + 1
+}
+
 function savedOfferAttribute(offer) {
   offerDirty.value = false
-  offerRevisions.value[offer.id] = (offerRevisions.value[offer.id] ?? 0) + 1
+  refreshOfferAttributes(offer)
   draftPreview.value = null
   previewType.value = ''
 }
@@ -570,6 +575,7 @@ onBeforeUnmount(() => {
                           @saving="attributeSaving = $event"
                           @dirty="offerDirty = $event"
                           @saved="savedOfferAttribute"
+                          @reloaded="refreshOfferAttributes(offer)"
                         />
                         <BaseButton variant="outline" :disabled="draftBusy" @click="closeOffer">Закрыть итоговые характеристики</BaseButton>
                       </div>
