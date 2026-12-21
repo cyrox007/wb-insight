@@ -17,6 +17,7 @@ const route = useRoute()
 const {
   accounts,
   allWbAccounts,
+  catalogListAvailable,
   accountsLoaded,
   accountsLoading,
   accountsError,
@@ -40,15 +41,23 @@ const isAuthenticated = computed(() => authStore.isAuthSatus)
 const isLandingGuest = computed(() => !isAuthenticated.value && route.name === 'home')
 const user = computed(() => authStore.getUser)
 const isControlPanelRoute = computed(() => route.path.startsWith('/control-panel'))
+const isCatalogRoute = computed(() => route.name === 'dashboard.catalog')
+const visibleNavItems = computed(() => catalogListAvailable.value
+  ? [...navItems, { name: 'dashboard.catalog', label: 'Товары' }]
+  : navItems)
 const showAccountFilter = computed(() => navItems.some(item => item.name === route.name))
 const dashboardViewKey = computed(() => `${route.fullPath}:${selectedTokenId.value || 'all'}:${dashboardVersion.value}`)
 const rootRouteMotionKey = computed(() => isControlPanelRoute.value ? 'control-panel' : route.path)
-const rootViewComponentKey = computed(() => isControlPanelRoute.value ? 'control-panel-shell' : dashboardViewKey.value)
+const rootViewComponentKey = computed(() => {
+  if (isControlPanelRoute.value) return 'control-panel-shell'
+  if (isCatalogRoute.value) return `catalog:${user.value?.id || ''}`
+  return dashboardViewKey.value
+})
 const isStaff = computed(() => isStaffUser(user.value))
 const canControlPanel = computed(() => canAccessControlPanel(user.value))
 const isSellerAnalyticsRoute = computed(() => navItems.some(item => item.name === route.name))
 const showWorkspaceBar = computed(
-  () => isAuthenticated.value && !isControlPanelRoute.value && (!isStaff.value || isSellerAnalyticsRoute.value)
+  () => isAuthenticated.value && !isControlPanelRoute.value && (!isStaff.value || isSellerAnalyticsRoute.value || isCatalogRoute.value)
 )
 const userRoleLabels = computed(() =>
   (user.value?.roles || []).map(role => ROLE_LABELS[role] || role)
@@ -357,10 +366,10 @@ const logout = async () => {
   <RegistrationModal :is-open="showRegister" @close="showRegister = false" />
 
   <main class="app-main">
-    <section v-if="showWorkspaceBar" class="workspace-bar" aria-label="Навигация аналитики">
+    <section v-if="showWorkspaceBar" class="workspace-bar" aria-label="Навигация кабинета">
       <nav class="workspace-nav">
         <RouterLink
-          v-for="item in navItems"
+          v-for="item in visibleNavItems"
           :key="item.name"
           :to="{ name: item.name }"
           class="workspace-nav__item"

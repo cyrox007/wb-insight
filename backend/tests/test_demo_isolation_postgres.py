@@ -367,6 +367,7 @@ async def test_showcase_http_reads_only_ready_synthetic_scope(monkeypatch):
                             invalid = await client.get(path, params={"start_date": "2026-08-24"}, headers=headers)
                             assert invalid.json()["error"]["code"] == "INVALID_PERIOD"
                     profile = (await client.get("/dashboard/profile/", headers=headers)).json()
+                    assert profile["capabilities"] == {"catalog_list": False, "catalog_write": False}
                     assert profile["user"]["permissions"] == []
                     assert "email" not in profile["user"]
                     assert profile["tokens"][0]["id"] == str(installation.token_id)

@@ -3,7 +3,7 @@ name: Frontend build
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main, dev]
+    branches: [main, dev, 'feature/**']
     paths:
       - 'VERSION'
       - 'frontend/**'
@@ -96,7 +96,7 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Install Chromium for local demo smoke
+      - name: Install Chromium for browser checks
         timeout-minutes: 5
         run: npx --no-install playwright install --with-deps chromium
 
@@ -119,6 +119,24 @@ jobs:
       - name: Браузерная проверка редактора черновиков рассылок
         timeout-minutes: 3
         run: npm run check:mail-browser
+
+      - name: Check seller catalog navigation and read-only states
+        timeout-minutes: 2
+        run: node scripts/check-catalog-list-browser.mjs
+
+      - name: Check offer attribute overrides in Chromium
+        timeout-minutes: 3
+        env:
+          WB_OFFER_EVIDENCE: ${{ runner.temp }}/offer-attributes-evidence
+        run: node scripts/check-offer-attribute-editor.mjs
+
+      - name: Keep seller catalog screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: wb-offer-attributes-evidence
+          path: ${{ runner.temp }}/offer-attributes-evidence/*.png
+          if-no-files-found: error
+          retention-days: 10
 
       - uses: actions/setup-python@v5
         with:
@@ -188,8 +206,37 @@ jobs:
           baseline=2207cb77a51284d57879513e94027a12338b470b
           git fetch --no-tags --depth=1 origin "$baseline"
           git worktree add --detach "$RUNNER_TEMP/wb-visual-baseline" "$baseline"
-          cmp frontend/package-lock.json "$RUNNER_TEMP/wb-visual-baseline/frontend/package-lock.json"
-          npm --prefix "$RUNNER_TEMP/wb-visual-baseline/frontend" ci
+          baseline_frontend="$RUNNER_TEMP/wb-visual-baseline/frontend"
+          # Один и тот же исправленный набор зависимостей для обеих сборок.
+          # В исходной сборке меняются только проверенные исправления Vite/semver.
+          node --input-type=module - "$baseline_frontend" <<'NODE'
+          import assert from 'node:assert/strict'
+          import { readFileSync, writeFileSync } from 'node:fs'
+
+          const directory = process.argv[2]
+          const json = path => JSON.parse(readFileSync(path, 'utf8'))
+          const oldManifest = json(directory + '/package.json')
+          const currentManifest = json('frontend/package.json')
+          oldManifest.devDependencies.vite = currentManifest.devDependencies.vite
+          for (const section of ['dependencies', 'devDependencies', 'overrides']) {
+            assert.deepEqual(oldManifest[section], currentManifest[section])
+          }
+
+          const oldLock = json(directory + '/package-lock.json')
+          const currentLock = json('frontend/package-lock.json')
+          oldLock.packages[''].devDependencies.vite = currentLock.packages[''].devDependencies.vite
+          for (const name of ['vite', 'semver']) {
+            const path = 'node_modules/' + name
+            assert.equal(currentLock.packages[path].version, { vite: '7.3.8', semver: '6.3.2' }[name])
+            for (const key of ['version', 'resolved', 'integrity']) {
+              oldLock.packages[path][key] = currentLock.packages[path][key]
+            }
+          }
+          assert.deepEqual(oldLock, currentLock)
+          writeFileSync(directory + '/package.json', JSON.stringify(oldManifest, null, 2) + '\n')
+          NODE
+          cp frontend/package-lock.json "$baseline_frontend/package-lock.json"
+          npm --prefix "$baseline_frontend" ci
           npm --prefix "$RUNNER_TEMP/wb-visual-baseline/frontend" run build
 
       - name: Сравнение скриншотов шести областей до и после #261

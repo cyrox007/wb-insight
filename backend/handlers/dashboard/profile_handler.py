@@ -22,6 +22,7 @@ from services.legal_service import (
     validate_consent_payload,
 )
 from services.account_lifecycle_service import record_lifecycle_event
+from services.catalog_draft_service import catalog_list_limit_types, catalog_write_limit_types, has_catalog_tariff_access
 from services.email_verification_service import revoke_email_verification_tokens
 from services.mail_service import queue_transactional_email
 from services.mail_transport_service import get_mail_transport_runtime
@@ -128,6 +129,7 @@ async def get_profile(
     response: Response,
     db_session: AsyncSession = Depends(get_db_session),
 ):
+    response.headers["Cache-Control"] = "private, no-store"
     installation = getattr(request.state, "demo_installation", None)
     if installation is not None:
         return with_demo_metadata(request, response_success(
@@ -139,6 +141,7 @@ async def get_profile(
             user={"id": str(installation.user_id), "full_name": "Демо WB Insight",
                   "roles": [], "permissions": []},
             subscription=None,
+            capabilities={"catalog_list": False, "catalog_write": False},
         ))
     user_id = _current_user_id(request)
     current_user = await get_user_by_uuid(db_session, user_id)
@@ -150,12 +153,23 @@ async def get_profile(
     user_tokens = await get_tokens_by_user_id(db_session, user_id)
     allowed_ids = {token.id for token in await get_allowed_wb_tokens(db_session, user_id)}
 
+    catalog_write = catalog_list = False
+    if request.state.user.get("type") == "access":
+        write_limits = catalog_write_limit_types()
+        read_limits = tuple(limit for limit in catalog_list_limit_types() if limit not in write_limits)
+        catalog_write = await has_catalog_tariff_access(db_session, user_id, write_limits)
+        catalog_list = catalog_write or await has_catalog_tariff_access(db_session, user_id, read_limits)
+
     return response_success(
         tokens=[
             _public_token(token, dashboard_available=token.id in allowed_ids)
             for token in user_tokens
         ],
         user=_public_user(current_user),
+        capabilities={
+            "catalog_list": catalog_list,
+            "catalog_write": catalog_write,
+        },
         subscription=None if not subscription else {
             "id": str(subscription.id),
             "tariff_name": subscription.tariff.name,

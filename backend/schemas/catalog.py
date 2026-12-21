@@ -1,10 +1,13 @@
+from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 
 ProductKind = Literal["simple", "variable", "fixed_bundle", "variable_bundle"]
+ProductStatus = Literal["draft", "active", "archived"]
+AttributeType = Literal["string", "enum", "number", "boolean", "color", "date"]
 
 
 class CatalogDraftFields(BaseModel):
@@ -24,24 +27,32 @@ class CatalogDraftPatch(CatalogDraftFields):
     expected_version: Annotated[int, Field(ge=1, le=2_147_483_647)]
 
 
-class CatalogDraftSummary(BaseModel):
+class CatalogProductSummary(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
     kind: ProductKind
-    status: Literal["draft"]
+    status: ProductStatus
     version: int
     title: str
 
 
-class CatalogDraftResult(CatalogDraftSummary):
+class CatalogDraftSummary(CatalogProductSummary):
+    status: Literal["draft"]
+
+
+class CatalogProductResult(CatalogProductSummary):
     description: str | None
     brand: str | None
     manufacturer: str | None
 
 
+class CatalogDraftResult(CatalogProductResult, CatalogDraftSummary):
+    status: Literal["draft"]
+
+
 class CatalogDraftPage(BaseModel):
-    items: list[CatalogDraftSummary]
+    items: list[CatalogProductSummary]
     limit: int
     offset: int
     has_more: bool
@@ -54,9 +65,136 @@ class CatalogPageQuery(BaseModel):
     offset: int = Field(default=0, ge=0, le=10_000)
 
 
+class CatalogVariantAxis(BaseModel):
+    attribute_id: UUID
+    position: int
+    slug: str
+    type: AttributeType
+    unit: str | None
+    allow_custom: bool
+
+
+class CatalogVariantAxisPage(BaseModel):
+    items: list[CatalogVariantAxis]
+    limit: int
+    offset: int
+    has_more: bool
+
+
+def _attribute_text(value: str) -> str:
+    if "\0" in value or any(0xD800 <= ord(char) <= 0xDFFF for char in value):
+        raise ValueError("Недопустимый символ в характеристике")
+    return value
+
+
+AttributeKey = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128),
+                         AfterValidator(_attribute_text)]
+
+
+class CatalogAttributeOptionFields(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    code: AttributeKey
+    label: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255),
+                     AfterValidator(_attribute_text)]
+    color_hex: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+
+
+class CatalogAttributeDefinitionFields(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    slug: AttributeKey
+    type: AttributeType
+    unit: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32),
+                    AfterValidator(_attribute_text)] | None = None
+    required: bool = False
+    multiple: bool = False
+    allow_custom: bool = False
+    allow_offer_override: bool = False
+    is_variant_axis: bool = False
+    sort_order: int = Field(default=0, ge=-2_147_483_648, le=2_147_483_647)
+
+
+class CatalogAttributeDefinitionCreate(CatalogAttributeDefinitionFields):
+    options: list[CatalogAttributeOptionFields] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def check_options_and_axis(self):
+        if self.is_variant_axis and self.multiple:
+            raise ValueError("Ось вариации допускает только одно значение")
+        if self.options and self.type not in ("enum", "color"):
+            raise ValueError("Варианты справочника доступны только для списка или цвета")
+        if len({option.code for option in self.options}) != len(self.options):
+            raise ValueError("Коды вариантов справочника должны быть уникальны")
+        return self
+
+
+class CatalogAttributeOptionCreated(CatalogAttributeOptionFields):
+    id: UUID
+
+
+class CatalogAttributeDefinitionResult(CatalogAttributeDefinitionFields):
+    id: UUID
+
+
+class CatalogAttributeDefinitionCreated(CatalogAttributeDefinitionResult):
+    options: list[CatalogAttributeOptionCreated]
+
+
+class CatalogAttributeDefinitionPage(BaseModel):
+    items: list[CatalogAttributeDefinitionResult]
+    limit: int
+    offset: int
+    has_more: bool
+
+
+class CatalogAttributeOptionPage(BaseModel):
+    items: list[CatalogAttributeOptionCreated]
+    limit: int
+    offset: int
+    has_more: bool
+
+
+class CatalogProductAttributeOptionResult(BaseModel):
+    id: UUID
+    label: str
+
+
+class CatalogProductAttribute(BaseModel):
+    attribute_id: UUID
+    slug: str
+    type: AttributeType
+    unit: str | None
+    multiple: bool
+    position: int
+    # Десятичные числа передаются строкой, чтобы не терять точность.
+    value: str | bool | CatalogProductAttributeOptionResult
+
+
+class CatalogEffectiveOfferAttribute(CatalogProductAttribute):
+    source: Literal["product", "offer"]
+    allow_offer_override: bool
+    policy_conflict: bool
+
+
+class CatalogEffectiveOfferAttributePage(BaseModel):
+    items: list[CatalogEffectiveOfferAttribute]
+    limit: int
+    offset: int
+    has_more: bool
+
+
+class CatalogProductAttributePage(BaseModel):
+    items: list[CatalogProductAttribute]
+    limit: int
+    offset: int
+    has_more: bool
+
+
 class CatalogDraftQuery(CatalogPageQuery):
     kind: ProductKind | None = None
-    q: str | None = Field(default=None, max_length=100)
+    q: str | None = Field(default=None, max_length=128)
+    status: ProductStatus = "draft"
 
 
 class CatalogOfferDraftCreate(BaseModel):
@@ -69,18 +207,22 @@ class CatalogOfferDraftPatch(CatalogOfferDraftCreate):
     expected_version: Annotated[int, Field(ge=1, le=2_147_483_647)]
 
 
-class CatalogOfferDraftResult(BaseModel):
+class CatalogOfferResult(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
     product_id: UUID
     sku: str
-    status: Literal["draft"]
+    status: ProductStatus
     version: int
 
 
+class CatalogOfferDraftResult(CatalogOfferResult):
+    status: Literal["draft"]
+
+
 class CatalogOfferDraftPage(BaseModel):
-    items: list[CatalogOfferDraftResult]
+    items: list[CatalogOfferResult]
     limit: int
     offset: int
     has_more: bool
@@ -92,6 +234,53 @@ class CatalogProductVersionCommand(BaseModel):
     expected_version: Annotated[int, Field(ge=1, le=2_147_483_647)]
 
 
+class CatalogAttributeOptionReference(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    option_id: UUID = Field(strict=False)
+
+
+CatalogAttributeInput = (
+    Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512),
+              AfterValidator(_attribute_text)]
+    | bool | CatalogAttributeOptionReference
+)
+
+
+class CatalogProductAttributeCommand(CatalogProductVersionCommand):
+    values: list[CatalogAttributeInput] = Field(max_length=100)
+
+
+class CatalogOfferAttributeCommand(CatalogProductAttributeCommand):
+    expected_product_version: Annotated[int, Field(ge=1, le=2_147_483_647)]
+
+
+class CatalogProductAttributeChange(BaseModel):
+    attribute_id: UUID
+    before: list[CatalogAttributeInput]
+    after: list[CatalogAttributeInput]
+
+
+class CatalogActivationOfferSnapshot(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    id: UUID = Field(strict=False)
+    version: Annotated[int, Field(ge=1, le=2_147_483_647)]
+
+
+class CatalogActivationCommand(CatalogProductVersionCommand):
+    offers_snapshot: list[CatalogActivationOfferSnapshot]
+
+
+class CatalogActivationResult(BaseModel):
+    id: UUID
+    status: Literal["active"]
+    version: int
+    offer_id: UUID
+    offer_version: int
+    marketplace_operation_performed: Literal[False]
+
+
 class CatalogArchiveResult(BaseModel):
     id: UUID
     status: Literal["archived"]
@@ -99,11 +288,41 @@ class CatalogArchiveResult(BaseModel):
     marketplace_operation_performed: Literal[False]
 
 
+class CatalogSoftDeleteResult(BaseModel):
+    id: UUID
+    status: Literal["draft"]
+    version: int
+    deleted_at: datetime
+    physical_delete_performed: Literal[False]
+    marketplace_operation_performed: Literal[False]
+    history_preserved: Literal[True]
+
+
 class CatalogArchiveOfferCounts(BaseModel):
     draft: int
     active: int
     archived: int
     deleted: int
+
+
+class CatalogActivationIssue(BaseModel):
+    code: Literal[
+        "TITLE_REQUIRED", "OFFER_COUNT_INVALID", "ACTIVE_OFFER_PRESENT",
+        "VARIANT_COMBINATIONS_UNVERIFIED", "BUNDLE_RECIPE_UNVERIFIED",
+        "INVALID_VARIANT_AXES", "MISSING_AXIS_VALUE", "INVALID_AXIS_VALUE", "DUPLICATE_VARIANT_COMBINATION",
+    ]
+    message: str
+
+
+class CatalogActivationPreview(BaseModel):
+    product_id: UUID
+    product_version: int
+    kind: ProductKind
+    offers_by_status: CatalogArchiveOfferCounts
+    offers_snapshot: list[CatalogActivationOfferSnapshot]
+    issues: list[CatalogActivationIssue]
+    ready_for_local_activation: bool
+    marketplace_operation_performed: Literal[False]
 
 
 class CatalogArchivePreview(BaseModel):
@@ -114,3 +333,65 @@ class CatalogArchivePreview(BaseModel):
     offer_revisions: int
     unchecked_dependencies: list[Literal["marketplace_bindings", "bundles", "collections", "costs", "facts"]]
     marketplace_sales_checked: Literal[False]
+
+
+class CatalogDeletePreview(CatalogArchivePreview):
+    blockers: list[Literal["PRIOR_LOCAL_ACTIVATION", "LOCAL_OFFER_DEPENDENCIES", "DEPENDENCIES_UNVERIFIED"]]
+    soft_delete_allowed: Literal[True]
+    soft_delete_effect: Literal["LOCAL_ONLY"]
+    hard_delete_allowed: Literal[False]
+
+
+class CatalogProductRevisionSnapshot(BaseModel):
+    # Не возвращаем произвольные ключи JSONB или секреты из будущих полей снимка.
+    model_config = ConfigDict(extra="ignore")
+
+    kind: ProductKind | None = None
+    status: Literal["draft", "active", "archived"] | None = None
+    title: str | None = None
+    description: str | None = None
+    brand: str | None = None
+    manufacturer: str | None = None
+    deleted_at: datetime | None = None
+    attribute_change: CatalogProductAttributeChange | None = None
+
+
+class CatalogRevisionResult(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    version: int
+    actor_id: UUID
+    request_id: UUID
+    action: str
+    created_at: datetime
+
+
+class CatalogProductRevisionResult(CatalogRevisionResult):
+    snapshot: CatalogProductRevisionSnapshot
+
+
+class CatalogProductRevisionPage(BaseModel):
+    items: list[CatalogProductRevisionResult]
+    limit: int
+    offset: int
+    has_more: bool
+
+
+class CatalogOfferRevisionSnapshot(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    sku: str | None = None
+    sku_normalized: str | None = None
+    status: Literal["draft", "active", "archived"] | None = None
+    attribute_change: CatalogProductAttributeChange | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class CatalogOfferRevisionResult(CatalogRevisionResult):
+    snapshot: CatalogOfferRevisionSnapshot
+
+
+class CatalogOfferRevisionPage(BaseModel):
+    items: list[CatalogOfferRevisionResult]
+    limit: int
+    offset: int
+    has_more: bool
