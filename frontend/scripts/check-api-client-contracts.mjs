@@ -85,6 +85,7 @@ const authServiceSource = fs.readFileSync(authServicePath, 'utf8')
 const authStoreSource = fs.readFileSync(authStorePath, 'utf8')
 const cpUsersSource = fs.readFileSync(cpUsersPath, 'utf8')
 const cpUsersIndexSource = fs.readFileSync(cpUsersIndexPath, 'utf8')
+const cpUserListSource = fs.readFileSync(path.join(root, 'composables/useControlPanelUserList.js'), 'utf8')
 const createStaffUserSource = fs.readFileSync(createStaffUserPath, 'utf8')
 const editUserSource = fs.readFileSync(editUserPath, 'utf8')
 const rolesPageSource = fs.readFileSync(rolesPagePath, 'utf8')
@@ -94,7 +95,10 @@ const tariffsPageSource = fs.readFileSync(tariffsPagePath, 'utf8')
 const cpTariffsSource = fs.readFileSync(cpTariffsPath, 'utf8')
 const paymentsSource = fs.readFileSync(paymentsPath, 'utf8')
 const registrationSource = fs.readFileSync(registrationPath, 'utf8')
+const registrationValidationSource = fs.readFileSync(path.join(root, 'composables/useRegistrationValidation.js'), 'utf8')
 const sellerProfileSource = fs.readFileSync(sellerProfilePath, 'utf8')
+const profileSettingsSource = fs.readFileSync(path.join(root, 'composables/useProfileSettings.js'), 'utf8')
+const profileConnectionsSource = fs.readFileSync(path.join(root, 'composables/useProfileConnections.js'), 'utf8')
 const accountLifecycleSource = fs.readFileSync(accountLifecyclePath, 'utf8')
 const sellerOnboardingSource = fs.readFileSync(sellerOnboardingPath, 'utf8')
 const addTokenModalSource = fs.readFileSync(addTokenModalPath, 'utf8')
@@ -135,6 +139,10 @@ const sessionIsolationChecks = [
   {
     ok: /finally\s*\{[\s\S]*?resetDashboardAccountState\(\)[\s\S]*?authStore\.logout\(\)/.test(appSource),
     message: 'Штатный выход должен очистить кэш кабинетов до завершения клиентской сессии.',
+  },
+  {
+    ok: appSource.includes('Завершить сессии на всех устройствах'),
+    message: 'Подпись выхода должна отражать отзыв всех серверных сессий.',
   },
   {
     ok: appSource.includes('currentUserId !== previousUserId'),
@@ -287,19 +295,23 @@ for (const check of paymentProviderUiChecks) {
 
 const registrationPreflightChecks = [
   {
+    ok: registrationSource.includes('useRegistrationValidation({ formData, errors, currentStep, steps, isLegalEntity, AuthService })'),
+    message: 'Форма регистрации должна подключать существующие проверки полей и согласий.',
+  },
+  {
     ok:
-      registrationSource.includes('Не удалось проверить email. Повторите попытку.') &&
-      registrationSource.includes('Не удалось проверить ИНН. Повторите попытку.'),
+      registrationValidationSource.includes('Не удалось проверить email. Повторите попытку.') &&
+      registrationValidationSource.includes('Не удалось проверить ИНН. Повторите попытку.'),
     message: 'Email и ИНН availability-проверки должны закрывать шаг регистрации при сетевой ошибке.',
   },
   {
     ok:
-      registrationSource.includes('Не удалось проверить номер телефона. Повторите попытку.') &&
-      registrationSource.includes('value = value.slice(0, 10)'),
+      registrationValidationSource.includes('Не удалось проверить номер телефона. Повторите попытку.') &&
+      registrationValidationSource.includes('value = value.slice(0, 10)'),
     message: 'Телефон должен fail-closed проверяться и ограничиваться десятью локальными цифрами.',
   },
   {
-    ok: !registrationSource.includes('console.log(value)'),
+    ok: !registrationSource.includes('console.log(value)') && !registrationValidationSource.includes('console.log(value)'),
     message: 'Форма регистрации не должна выводить номер телефона в browser console.',
   },
 ]
@@ -327,6 +339,7 @@ const sellerProfileIdentityChecks = [
   {
     ok:
       !sellerProfileSource.includes('payload.entity_type') &&
+      !profileSettingsSource.includes('payload.entity_type') &&
       !sellerProfileSource.includes('v-model="profileForm.entity_type"'),
     message: 'Self-service профиль не должен отправлять или редактировать тип продавца.',
   },
@@ -345,13 +358,15 @@ for (const check of sellerProfileIdentityChecks) {
 const emailChangeChecks = [
   {
     ok:
-      sellerProfileSource.includes('ProfileServices.requestEmailChange(email)') &&
+      sellerProfileSource.includes('useProfileSettings(') &&
+      profileSettingsSource.includes('ProfileServices.requestEmailChange(email)') &&
       sellerProfileSource.includes('user.pending_email'),
     message: 'Профиль должен использовать подтверждаемую смену email и показывать pending-адрес.',
   },
   {
     ok:
-      sellerProfileSource.includes('ProfileServices.cancelEmailChange()') &&
+      sellerProfileSource.includes('useProfileSettings(') &&
+      profileSettingsSource.includes('ProfileServices.cancelEmailChange()') &&
       sellerProfileSource.includes('Отменить смену'),
     message: 'Профиль должен позволять безопасно отменить ожидающую смену email.',
   },
@@ -437,7 +452,8 @@ const staffWbConnectionChecks = [
   },
   {
     ok:
-      sellerProfileSource.includes('ProfileServices.check_user_token(id)') &&
+      sellerProfileSource.includes('useProfileConnections(') &&
+      profileConnectionsSource.includes('ProfileServices.check_user_token(id)') &&
       sellerProfileSource.includes('Проверить статус') &&
       sellerProfileSource.includes('<AddTokenModal v-if="showAddTokenModal"'),
     message: 'Вкладка подключений должна позволять staff-пользователю добавить токен и повторно проверить его статус.',
@@ -480,7 +496,9 @@ for (const check of controlPanelUserCrudChecks) {
 const controlPanelUserListUxChecks = [
   {
     ok:
+      cpUsersIndexSource.includes('useControlPanelUserList({ CP_Users })') &&
       cpUsersIndexSource.includes('scheduleFilterReload') &&
+      cpUserListSource.includes('function scheduleFilterReload()') &&
       cpUsersIndexSource.includes('watch(') &&
       !cpUsersIndexSource.includes('text="Показать"'),
     message: 'Фильтры списка пользователей должны применяться автоматически без отдельной кнопки «Показать».',
@@ -490,8 +508,8 @@ const controlPanelUserListUxChecks = [
       cpUsersIndexSource.includes("toggleSort('user')") &&
       cpUsersIndexSource.includes("toggleSort('email')") &&
       cpUsersIndexSource.includes("toggleSort('created_at')") &&
-      cpUsersIndexSource.includes('sort_by: sorting.by') &&
-      cpUsersIndexSource.includes('sort_order: sorting.order'),
+      cpUserListSource.includes('sort_by: sorting.by') &&
+      cpUserListSource.includes('sort_order: sorting.order'),
     message: 'Список пользователей должен передавать backend двустороннюю сортировку основных колонок.',
   },
   {
@@ -503,8 +521,8 @@ const controlPanelUserListUxChecks = [
   },
   {
     ok:
-      cpUsersIndexSource.includes('let loadGeneration = 0') &&
-      cpUsersIndexSource.includes('generation !== loadGeneration'),
+      cpUserListSource.includes('let loadGeneration = 0') &&
+      cpUserListSource.includes('generation !== loadGeneration'),
     message: 'Автофильтрация должна отбрасывать поздние ответы предыдущих запросов.',
   },
 ]
@@ -540,6 +558,19 @@ const tariffLifecycleUiChecks = [
       tariffsPageSource.includes('class="tariff-row"') &&
       !tariffsPageSource.includes('cp-tariff-grid'),
     message: 'Тарифы должны отображаться компактным стабильным списком вместо растягивающейся сетки карточек.',
+  },
+  {
+    ok:
+      tariffsPageSource.includes("inject('controlPanelCan', () => false)") &&
+      tariffsPageSource.includes("computed(() => can('tariffs:write'))") &&
+      [...tariffsPageSource.matchAll(/<BaseButton\b[^>]*?@click="showCreateModal = true"[^>]*>/g)].length === 2 &&
+      [...tariffsPageSource.matchAll(/<BaseButton\b[^>]*?@click="showCreateModal = true"[^>]*>/g)]
+        .every(([tag]) => tag.includes('v-if="canWrite"')) &&
+      tariffsPageSource.includes('v-if="canWrite" class="tariff-actions"') &&
+      /<CreateTariffModal\s+v-if="canWrite"/.test(tariffsPageSource) &&
+      ['actionTariff', 'statusConfirm.isOpen', 'deleteConfirm.isOpen'].every((condition) =>
+        tariffsPageSource.includes('v-if="canWrite && ' + condition + '"')),
+    message: 'У сотрудника без права изменения тарифов не должно быть кнопок и модальных окон записи.',
   },
 ]
 

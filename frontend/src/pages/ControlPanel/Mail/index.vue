@@ -1,65 +1,20 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import CP_Mail from '@/API/ControlPanel/CP_Mail'
 import BaseButton from '@/components/UI/Buttons/BaseButton.vue'
 import Modal from '@/components/UI/Modal.vue'
 import MailComposer from '@/components/ControlPanel/MailComposer.vue'
+import { escapeHtml, useMailCampaignEditor } from '@/composables/useMailCampaignEditor.js'
+import { useMailGateway } from '@/composables/useMailGateway.js'
+import { useMailCampaignList } from '@/composables/useMailCampaignList.js'
 
 const activeTab = ref('campaigns')
 const meta = ref({ roles: [], tariffs: [], subscription_statuses: [], can_manage: false, gateway: null })
-const campaigns = ref([])
-const campaignTotal = ref(0)
-const campaignOffset = ref(0)
-const campaignLimit = 20
-const campaignStatus = ref('')
-const selected = ref(null)
-const messages = ref([])
-const messageTotal = ref(0)
-const messageOffset = ref(0)
-const messageLimit = 50
-const messageStatus = ref('')
-const loading = ref(false)
-const error = ref('')
 const actionMessage = ref('')
 const actionIsError = ref(false)
-const editing = ref(false)
-const editingId = ref('')
-const audiencePreview = ref(null)
 const testEmail = ref('')
 const scheduleAt = ref('')
 const confirmAction = ref(null)
-const gatewayBusy = ref(false)
-const gatewayTestEmail = ref('')
-
-const form = reactive({
-	name: '',
-	subject: '',
-	body_html: '',
-	verified_only: true,
-	active_mode: 'active',
-	roles: [],
-	tariff_codes: [],
-	subscription_statuses: [],
-})
-
-const gatewayForm = reactive({
-	provider: 'smtp',
-	enabled: false,
-	host: '',
-	port: 587,
-	api_base_url: '',
-	key_id: '',
-	api_token: '',
-	from_email: '',
-	from_name: 'WB Insight',
-	reply_to_email: '',
-	starttls: true,
-	timeout_seconds: 10,
-	username: '',
-	password: '',
-	clear_credentials: false,
-})
-
 const roleLabels = {
 	super_admin: 'Суперадмин',
 	admin: 'Администратор',
@@ -76,42 +31,10 @@ const subscriptionLabels = {
 }
 
 const canManage = computed(() => Boolean(meta.value.can_manage))
-const gatewayCapabilities = computed(() => meta.value.gateway?.capabilities || {})
-const gatewayUsesHttpsApi = computed(() => meta.value.gateway?.transport_kind === 'https_api')
-const currentProviderDefinition = computed(() =>
-	(meta.value.gateway?.available_providers || []).find(
-		(provider) => provider.code === meta.value.gateway?.provider
-	) || null
-)
-const gatewayRequiresKeyId = computed(() =>
-	Boolean(currentProviderDefinition.value?.configuration?.requires_key_id)
-)
-const selectedProviderDefinition = computed(() =>
-	(meta.value.gateway?.available_providers || []).find(
-		(provider) => provider.code === gatewayForm.provider
-	) || null
-)
-const selectedProviderCapabilities = computed(() => selectedProviderDefinition.value?.capabilities || {})
-const selectedProviderConfiguration = computed(() => selectedProviderDefinition.value?.configuration || {})
-const selectedProviderUsesHttpsApi = computed(() =>
-	selectedProviderCapabilities.value.transport_kind === 'https_api'
-)
-const selectedProviderSupportsMarketing = computed(() =>
-	Boolean(selectedProviderCapabilities.value.marketing)
-)
-const selectedProviderSupportsReplyTo = computed(() =>
-	Boolean(selectedProviderCapabilities.value.reply_to)
-)
-const selectedProviderRequiresKeyId = computed(() =>
-	Boolean(selectedProviderConfiguration.value.requires_key_id)
-)
-const selectedProviderApiBaseUrl = computed(() =>
-	selectedProviderConfiguration.value.api_base_url || gatewayForm.api_base_url || ''
-)
-const campaignPage = computed(() => Math.floor(campaignOffset.value / campaignLimit) + 1)
-const campaignPages = computed(() => Math.max(1, Math.ceil(campaignTotal.value / campaignLimit)))
-const messagePage = computed(() => Math.floor(messageOffset.value / messageLimit) + 1)
-const messagePages = computed(() => Math.max(1, Math.ceil(messageTotal.value / messageLimit)))
+const {
+	gatewayBusy, gatewayTestEmail, gatewayForm, gatewayCapabilities, gatewayUsesHttpsApi, currentProviderDefinition, gatewayRequiresKeyId, selectedProviderDefinition, selectedProviderCapabilities, selectedProviderConfiguration, selectedProviderUsesHttpsApi, selectedProviderSupportsMarketing, selectedProviderSupportsReplyTo, selectedProviderRequiresKeyId, selectedProviderApiBaseUrl, fillGatewayForm, saveGateway, testGateway,
+} = useMailGateway({ CP_Mail, meta, setMessage })
+
 const minScheduleAt = computed(() => {
 	const date = new Date(Date.now() + 60_000)
 	return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
@@ -120,103 +43,34 @@ const confirmTitle = computed(() => confirmAction.value === 'cancel' ? 'Оста
 const confirmText = computed(() => confirmAction.value === 'cancel'
 	? 'Все ещё неотправленные письма этой кампании будут отменены. Уже отправленные письма отозвать нельзя.'
 	: 'Кампания будет зафиксирована на текущую аудиторию и поставлена в очередь доставки.')
+const {
+	editing, editingId, audiencePreview, form, starterTemplates, resetEditor, newCampaign, applyTemplate, editCampaign, saveCampaign, previewAudienceForForm,
+} = useMailCampaignEditor({
+	CP_Mail, setMessage,
+	onSaved: async campaign => {
+		campaignOffset.value = 0
+		campaignStatus.value = ''
+		await loadCampaigns()
+		await openCampaign(campaign)
+	},
+})
+
+const {
+	campaigns, campaignTotal, campaignOffset, campaignStatus, selected, messages, messageTotal, messageOffset, messageStatus, loading, error, campaignPage, campaignPages, messagePage, messagePages, loadCampaigns, applyCampaignFilter, campaignPageDelta, loadMessages, openCampaign, applyMessageFilter, messagePageDelta, previewSelectedAudience,
+} = useMailCampaignList({ CP_Mail, setMessage, audiencePreview, scheduleAt })
+
 const selectedPreviewDocument = computed(() => {
 	const body = selected.value?.body_html || `<p>${escapeHtml(selected.value?.body || '')}</p>`
 	return mailPreviewDocument(body)
 })
 
-const starterTemplates = [
-	{
-		code: 'promo',
-		name: 'Промо',
-		subject: 'Специальное предложение для продавцов Wildberries',
-		html: '<h2>Есть идея, как улучшить ваш результат на Wildberries</h2><p>Мы подготовили новые возможности WB Insight, которые помогут быстрее увидеть точки роста и контролировать прибыль.</p><p><strong>Что можно сделать прямо сейчас:</strong></p><ul><li>проверить прибыль и выплаты;</li><li>найти товары с риском по остаткам;</li><li>оценить эффективность рекламы.</li></ul><p><a href="https://wb.jsinteractive.ru" data-mail-button="1">Открыть WB Insight</a></p>',
-	},
-	{
-		code: 'update',
-		name: 'Обновление продукта',
-		subject: 'Что нового в WB Insight',
-		html: '<h2>WB Insight стал удобнее</h2><p>Мы обновили сервис и добавили новые инструменты для ежедневной работы с кабинетом Wildberries.</p><h3>В этом обновлении</h3><ul><li>улучшенная аналитика;</li><li>новые состояния интерфейса;</li><li>более понятное управление данными.</li></ul><p><a href="https://wb.jsinteractive.ru" data-mail-button="1">Посмотреть обновление</a></p>',
-	},
-	{
-		code: 'service',
-		name: 'Сервисное сообщение',
-		subject: 'Важная информация от WB Insight',
-		html: '<h2>Важная информация</h2><p>Здравствуйте!</p><p>Сообщаем об изменении, которое может повлиять на работу вашего аккаунта WB Insight.</p><blockquote>Добавьте сюда главное сообщение, сроки и необходимые действия.</blockquote><p>Если у вас возникнут вопросы, ответьте на это письмо или обратитесь в поддержку.</p>',
-	},
-]
-
-function escapeHtml(value) {
-	return String(value || '')
-		.replaceAll('&', '&amp;')
-		.replaceAll('<', '&lt;')
-		.replaceAll('>', '&gt;')
-		.replaceAll('"', '&quot;')
-}
-
 function mailPreviewDocument(fragment) {
 	return `<!doctype html><html><body style="margin:0;padding:24px;background:#f5f6fb;font-family:Arial,sans-serif;color:#182033"><div style="max-width:640px;margin:auto;background:#fff;padding:32px;border-radius:16px;box-sizing:border-box">${fragment || '<p style="color:#94a3b8">Пустое письмо</p>'}</div></body></html>`
-}
-
-function segmentPayload() {
-	const segment = {
-		verified_only: form.verified_only,
-		roles: [...form.roles],
-		tariff_codes: [...form.tariff_codes],
-		subscription_statuses: [...form.subscription_statuses],
-	}
-	if (form.active_mode === 'active') segment.active = true
-	if (form.active_mode === 'inactive') segment.active = false
-	return segment
 }
 
 function setMessage(message, isError = false) {
 	actionMessage.value = message
 	actionIsError.value = isError
-}
-
-function resetEditor() {
-	editing.value = false
-	editingId.value = ''
-	audiencePreview.value = null
-	Object.assign(form, {
-		name: '',
-		subject: '',
-		body_html: '',
-		verified_only: true,
-		active_mode: 'active',
-		roles: [],
-		tariff_codes: [],
-		subscription_statuses: [],
-	})
-}
-
-function newCampaign() {
-	resetEditor()
-	editing.value = true
-}
-
-function applyTemplate(template) {
-	form.subject = template.subject
-	form.body_html = template.html
-}
-
-function editCampaign(campaign) {
-	editing.value = true
-	editingId.value = campaign.id
-	audiencePreview.value = null
-	const segment = campaign.segment || {}
-	Object.assign(form, {
-		name: campaign.name || '',
-		subject: campaign.subject || '',
-		body_html: campaign.body_html || (campaign.body ? `<p>${escapeHtml(campaign.body)}</p>` : ''),
-		verified_only: segment.verified_only !== false,
-		active_mode: segment.active === false ? 'inactive' : segment.active === true ? 'active' : 'all',
-		roles: [...(segment.roles || [])],
-		tariff_codes: [...(segment.tariff_codes || [])],
-		subscription_statuses: [...(segment.subscription_statuses || [])],
-	})
-	window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
 async function loadMeta() {
@@ -230,149 +84,6 @@ async function loadMeta() {
 		gateway: data.gateway || null,
 	}
 	fillGatewayForm(data.gateway || {})
-}
-
-function fillGatewayForm(gateway) {
-	Object.assign(gatewayForm, {
-		provider: gateway.provider || 'smtp',
-		enabled: Boolean(gateway.enabled),
-		host: gateway.host || '',
-		port: Number(gateway.port || 587),
-		api_base_url: gateway.api_base_url || '',
-		key_id: gateway.key_id || '',
-		api_token: '',
-		from_email: gateway.from_email || '',
-		from_name: gateway.from_name || 'WB Insight',
-		reply_to_email: gateway.reply_to_email || '',
-		starttls: gateway.starttls !== false,
-		timeout_seconds: Number(gateway.timeout_seconds || 10),
-		username: '',
-		password: '',
-		clear_credentials: false,
-	})
-}
-
-async function loadCampaigns() {
-	loading.value = true
-	error.value = ''
-	try {
-		const params = { limit: campaignLimit, offset: campaignOffset.value }
-		if (campaignStatus.value) params.status = campaignStatus.value
-		const { data } = await CP_Mail.getCampaigns(params)
-		if (data?.status !== 'success' || !Array.isArray(data?.campaigns)) throw new Error('Некорректный ответ API')
-		campaigns.value = data.campaigns
-		campaignTotal.value = Number(data.total || 0)
-		if (selected.value) {
-			selected.value = campaigns.value.find((item) => item.id === selected.value.id) || selected.value
-		}
-	} catch (e) {
-		error.value = e.response?.data?.error?.message || e.message || 'Не удалось загрузить рассылки.'
-	} finally {
-		loading.value = false
-	}
-}
-
-async function saveCampaign() {
-	setMessage('')
-	try {
-		if (!form.name.trim() || !form.subject.trim() || !form.body_html.trim()) {
-			throw new Error('Заполните название кампании, тему и содержимое письма.')
-		}
-		const payload = {
-			name: form.name.trim(),
-			subject: form.subject.trim(),
-			body_html: form.body_html,
-			segment: segmentPayload(),
-		}
-		const { data } = editingId.value
-			? await CP_Mail.updateCampaign(editingId.value, payload)
-			: await CP_Mail.createCampaign(payload)
-		if (data?.status !== 'success' || !data?.campaign) throw new Error(data?.error?.message || 'Не удалось сохранить рассылку')
-		const campaign = data.campaign
-		resetEditor()
-		campaignOffset.value = 0
-		campaignStatus.value = ''
-		await loadCampaigns()
-		await openCampaign(campaign)
-		setMessage('Черновик сохранён.')
-	} catch (e) {
-		setMessage(e.response?.data?.error?.message || e.message || 'Не удалось сохранить рассылку.', true)
-	}
-}
-
-async function previewAudienceForForm() {
-	setMessage('')
-	try {
-		const { data } = await CP_Mail.previewAudience(segmentPayload())
-		if (data?.status !== 'success') throw new Error(data?.error?.message || 'Не удалось рассчитать аудиторию')
-		audiencePreview.value = data
-	} catch (e) {
-		setMessage(e.response?.data?.error?.message || e.message || 'Не удалось рассчитать аудиторию.', true)
-	}
-}
-
-async function applyCampaignFilter() {
-	campaignOffset.value = 0
-	await loadCampaigns()
-}
-
-async function campaignPageDelta(delta) {
-	const next = campaignOffset.value + delta * campaignLimit
-	if (next < 0 || next >= campaignTotal.value) return
-	campaignOffset.value = next
-	await loadCampaigns()
-}
-
-async function loadMessages() {
-	if (!selected.value) return
-	try {
-		const params = { limit: messageLimit, offset: messageOffset.value }
-		if (messageStatus.value) params.status = messageStatus.value
-		const { data } = await CP_Mail.getMessages(selected.value.id, params)
-		if (data?.status !== 'success' || !Array.isArray(data?.messages)) throw new Error('Некорректный ответ API')
-		messages.value = data.messages
-		messageTotal.value = Number(data.total || 0)
-	} catch (e) {
-		setMessage(e.response?.data?.error?.message || 'Не удалось загрузить журнал доставки.', true)
-	}
-}
-
-async function openCampaign(campaign) {
-	selected.value = campaign
-	audiencePreview.value = null
-	messages.value = []
-	messageOffset.value = 0
-	messageStatus.value = ''
-	scheduleAt.value = ''
-	try {
-		const { data: detail } = await CP_Mail.getCampaign(campaign.id)
-		if (detail?.campaign) selected.value = detail.campaign
-		await loadMessages()
-	} catch (e) {
-		setMessage(e.response?.data?.error?.message || 'Не удалось открыть рассылку.', true)
-	}
-}
-
-async function applyMessageFilter() {
-	messageOffset.value = 0
-	await loadMessages()
-}
-
-async function messagePageDelta(delta) {
-	const next = messageOffset.value + delta * messageLimit
-	if (next < 0 || next >= messageTotal.value) return
-	messageOffset.value = next
-	await loadMessages()
-}
-
-async function previewSelectedAudience() {
-	if (!selected.value) return
-	try {
-		const { data } = await CP_Mail.previewCampaign(selected.value.id)
-		audiencePreview.value = data
-	} catch (e) {
-		setMessage(e.response?.data?.error?.message || 'Не удалось рассчитать аудиторию.', true)
-	}
 }
 
 async function sendTest() {
@@ -437,58 +148,6 @@ async function confirmPendingAction() {
 	confirmAction.value = null
 	if (action === 'launch') await launchCampaign()
 	if (action === 'cancel') await cancelCampaign()
-}
-
-async function saveGateway() {
-	gatewayBusy.value = true
-	setMessage('')
-	try {
-		const payload = {
-			provider: gatewayForm.provider,
-			enabled: selectedProviderSupportsMarketing.value ? gatewayForm.enabled : false,
-			from_email: gatewayForm.from_email,
-			from_name: gatewayForm.from_name,
-			reply_to_email: selectedProviderSupportsReplyTo.value ? gatewayForm.reply_to_email : '',
-			timeout_seconds: gatewayForm.timeout_seconds,
-			clear_credentials: gatewayForm.clear_credentials,
-		}
-		if (!selectedProviderUsesHttpsApi.value) {
-			payload.host = gatewayForm.host
-			payload.port = gatewayForm.port
-			payload.starttls = gatewayForm.starttls
-			if (gatewayForm.username) payload.username = gatewayForm.username
-			if (gatewayForm.password) payload.password = gatewayForm.password
-		} else {
-			if (selectedProviderRequiresKeyId.value) payload.key_id = gatewayForm.key_id
-			if (gatewayForm.api_token) payload.api_token = gatewayForm.api_token
-		}
-		const { data } = await CP_Mail.updateGateway(payload)
-		if (data?.status !== 'success') throw new Error(data?.error?.message || 'Не удалось сохранить транспорт')
-		meta.value.gateway = data.gateway
-		fillGatewayForm(data.gateway)
-		setMessage('Настройки почтового шлюза сохранены.')
-	} catch (e) {
-		setMessage(e.response?.data?.error?.message || e.message || 'Не удалось сохранить почтовый шлюз.', true)
-	} finally {
-		gatewayBusy.value = false
-	}
-}
-
-async function testGateway() {
-	if (!gatewayTestEmail.value) return
-	gatewayBusy.value = true
-	try {
-		const { data } = await CP_Mail.testGateway(gatewayTestEmail.value)
-		if (data?.status !== 'success') throw new Error(data?.error?.message || 'Проверка почтового транспорта завершилась ошибкой')
-		setMessage('Тестовое письмо отправлено через текущий почтовый транспорт.')
-	} catch (e) {
-		const apiError = e.response?.data?.error
-		const message = apiError?.message || e.message || 'Не удалось отправить тестовое письмо.'
-		const diagnosticCode = apiError?.details?.provider_error_code || apiError?.details?.transport_code
-		setMessage(diagnosticCode ? `${message} Код: ${diagnosticCode}` : message, true)
-	} finally {
-		gatewayBusy.value = false
-	}
 }
 
 const statusLabel = (value) => ({

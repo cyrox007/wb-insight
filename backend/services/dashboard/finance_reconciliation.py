@@ -228,7 +228,7 @@ async def get_finance_reconciliation(
         )
 
     def sum_observed(field: str) -> float | None:
-        if any(is_partial(r) and getattr(r, field) is None for r in reports):
+        if (scope.synthetic_demo and not reports) or any(is_partial(r) and getattr(r, field) is None for r in reports):
             return None
         return round(sum(_money(getattr(r, field)) for r in reports), 2)
 
@@ -264,7 +264,7 @@ async def get_finance_reconciliation(
         for row in balances
     ]
     currencies = {row["currency"] for row in balance_rows if row["currency"]}
-    if not balance_rows and any(is_partial(r) for r in reports):
+    if not balance_rows and scope.synthetic_demo:
         summary.update(balance_current=None, for_withdraw=None, balance_currency=None)
     elif len(currencies) <= 1:
         summary["balance_current"] = round(sum(row["current"] for row in balance_rows), 2)
