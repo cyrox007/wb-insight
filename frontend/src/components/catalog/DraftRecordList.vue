@@ -1,25 +1,31 @@
 <script setup>
-import { nextTick, onBeforeUnmount, ref } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import CatalogServices from '@/API/Dashboard/CatalogServices.js'
 import DashboardState from '@/components/DashboardState.vue'
 import DateTransform from '@/utils/date_transform.js'
 import BaseButton from '@/components/UI/Buttons/BaseButton.vue'
+import { attributeTypes, formatAttribute, validAttribute, validEffectiveAttribute } from './attribute-values.js'
 
 const props = defineProps({
   productId: { type: String, required: true },
   history: Boolean,
   variantAxes: Boolean,
   attributes: Boolean,
+  effective: Boolean,
+  refreshKey: { type: Number, default: 0 },
+  beforePage: { type: Function, default: null },
   offerId: { type: String, default: '' },
   offerSku: { type: String, default: '' },
 })
 const offerAttributes = props.attributes && Boolean(props.offerId)
 const showHistory = !props.attributes && (props.history || Boolean(props.offerId))
-const axisTypes = new Map([
-  ['string', 'Текст'], ['enum', 'Список'], ['number', 'Число'],
-  ['boolean', 'Да/нет'], ['color', 'Цвет'], ['date', 'Дата'],
-])
-const labels = props.attributes ? {
+const labels = props.effective ? {
+  region: 'Итоговые характеристики ТП: ' + props.offerSku, heading: 'Итоговые характеристики ТП',
+  open: 'Показать итоговые характеристики', loading: 'Загрузка итоговых характеристик',
+  denied: 'Итоговые характеристики недоступны', error: 'Не удалось прочитать итоговые характеристики',
+  empty: 'Характеристики не заполнены', emptyPage: 'На этой странице нет характеристик',
+  list: 'Итоговые значения ТП', pages: 'Страницы итоговых характеристик',
+} : props.attributes ? {
   region: offerAttributes ? 'Характеристики ТП: ' + props.offerSku : 'Характеристики карточки',
   heading: offerAttributes ? 'Характеристики ТП' : 'Характеристики карточки',
   open: offerAttributes ? 'Показать характеристики ТП' : 'Показать характеристики',
@@ -56,44 +62,22 @@ const actions = new Map([
   ['archive', 'Архивирование'], ['restore', 'Возврат из архива'],
   ['soft_delete', 'Удаление черновика'], ['restore_soft_delete', 'Восстановление черновика'],
 ])
-function validAttribute(item) {
-  if (typeof item?.attribute_id !== 'string' || item.attribute_id === ''
-    || typeof item.slug !== 'string' || item.slug === '' || !axisTypes.has(item.type)
-    || (item.unit !== null && typeof item.unit !== 'string')
-    || typeof item.multiple !== 'boolean' || !Number.isInteger(item.position) || item.position < 0
-    || (!item.multiple && item.position !== 0)) return false
-  const { type, value } = item
-  if (type === 'boolean') return typeof value === 'boolean'
-  if (type === 'number') return typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value)
-  if (type === 'date') return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
-  if (type === 'string') return typeof value === 'string' && value.trim() !== ''
-  if (type === 'color' && typeof value === 'string') return /^#[\da-f]{6}$/i.test(value)
-  return (type === 'enum' || type === 'color') && typeof value?.id === 'string' && value.id !== ''
-    && typeof value.label === 'string' && value.label.trim() !== ''
-}
-
-function formatAttribute({ type, value }) {
-  if (type === 'boolean') return value ? 'Да' : 'Нет'
-  if (type === 'number') return value.replace('.', ',') // Строка из API сохраняет точность Decimal.
-  if (type === 'date') return value.split('-').reverse().join('.')
-  return typeof value === 'string' ? value : value.label
-}
-
 function recordKey(item) {
   if (props.attributes) return item.attribute_id + ':' + item.position
   return props.variantAxes ? item.attribute_id : showHistory ? item.version : item.id
 }
 
 function validItem(item) {
+  if (props.effective) return validEffectiveAttribute(item)
   if (props.attributes) return validAttribute(item)
   if (props.variantAxes) {
     return typeof item?.attribute_id === 'string' && item.attribute_id !== ''
-      && typeof item.slug === 'string' && item.slug !== '' && axisTypes.has(item.type)
+      && typeof item.slug === 'string' && item.slug !== '' && Object.hasOwn(attributeTypes, item.type)
       && (item.unit === null || typeof item.unit === 'string') && typeof item.allow_custom === 'boolean'
   }
   return showHistory
     ? Number.isInteger(item?.version) && item.version > 0 && typeof item.action === 'string'
-    : item?.product_id === props.productId && typeof item.id === 'string' && item.id !== '' && item.status === 'draft' && typeof item.sku === 'string'
+    : item?.product_id === props.productId && typeof item.id === 'string' && item.id !== '' && ['draft', 'active', 'archived'].includes(item.status) && typeof item.sku === 'string'
 }
 const limit = 30
 const maxOffset = 10000
@@ -107,7 +91,7 @@ let requestedOffset = 0
 let current
 
 async function load(nextOffset) {
-  if (loading.value) return
+  if (loading.value || (nextOffset !== offset.value && props.beforePage && !props.beforePage())) return
   const hadFocus = results.value?.contains(document.activeElement)
   const request = new AbortController()
   current = request
@@ -120,7 +104,8 @@ async function load(nextOffset) {
       : props.variantAxes ? CatalogServices.listVariantAxes
       : props.history ? CatalogServices.listRevisions : CatalogServices.listOffers
     const params = { limit, offset: nextOffset }
-    const readOffer = offerAttributes ? CatalogServices.listOfferAttributes : CatalogServices.listOfferRevisions
+    const readOffer = props.effective ? CatalogServices.listEffectiveOfferAttributes
+      : offerAttributes ? CatalogServices.listOfferAttributes : CatalogServices.listOfferRevisions
     const { data } = props.offerId
       ? await readOffer(props.productId, props.offerId, params, request.signal)
       : await read(props.productId, params, request.signal)
@@ -143,6 +128,22 @@ async function load(nextOffset) {
   }
 }
 
+function refreshEffective() {
+  if (!props.effective) return
+  current?.abort()
+  loading.value = false
+  load(offset.value)
+}
+
+onMounted(refreshEffective)
+watch(() => props.refreshKey, () => {
+  if (props.effective) refreshEffective()
+  else if (items.value !== null || error.value) {
+    current?.abort()
+    loading.value = false
+    load(offset.value)
+  }
+})
 onBeforeUnmount(() => current?.abort())
 </script>
 
@@ -167,10 +168,14 @@ onBeforeUnmount(() => current?.abort())
             <strong>{{ item.slug }}</strong>
             <time v-if="item.type === 'date'" :datetime="item.value">{{ formatAttribute(item) }}</time>
             <span v-else>{{ formatAttribute(item) }}{{ item.unit ? ' ' + item.unit : '' }}</span>
+            <small v-if="effective">
+              {{ item.source === 'product' ? 'Наследуется от товара' : 'Индивидуальное значение ТП' }}
+              · {{ item.policy_conflict ? 'Конфликт политики' : item.allow_offer_override ? 'Разрешено переопределение' : 'Только чтение' }}
+            </small>
           </template>
           <template v-else-if="variantAxes">
             <strong>{{ item.slug }}</strong>
-            <span>{{ axisTypes.get(item.type) }}{{ item.unit ? ', ' + item.unit : '' }}</span>
+            <span>{{ attributeTypes[item.type] }}{{ item.unit ? ', ' + item.unit : '' }}</span>
             <span v-if="item.allow_custom">Своё значение разрешено</span>
           </template>
           <template v-else-if="showHistory">
