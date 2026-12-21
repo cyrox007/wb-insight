@@ -110,6 +110,7 @@ class CatalogAttributeDefinitionFields(BaseModel):
     required: bool = False
     multiple: bool = False
     allow_custom: bool = False
+    allow_offer_override: bool = False
     is_variant_axis: bool = False
     sort_order: int = Field(default=0, ge=-2_147_483_648, le=2_147_483_647)
 
@@ -168,6 +169,19 @@ class CatalogProductAttribute(BaseModel):
     position: int
     # Десятичные числа передаются строкой, чтобы не терять точность.
     value: str | bool | CatalogProductAttributeOptionResult
+
+
+class CatalogEffectiveOfferAttribute(CatalogProductAttribute):
+    source: Literal["product", "offer"]
+    allow_offer_override: bool
+    policy_conflict: bool
+
+
+class CatalogEffectiveOfferAttributePage(BaseModel):
+    items: list[CatalogEffectiveOfferAttribute]
+    limit: int
+    offset: int
+    has_more: bool
 
 
 class CatalogProductAttributePage(BaseModel):
@@ -235,6 +249,10 @@ CatalogAttributeInput = (
 
 class CatalogProductAttributeCommand(CatalogProductVersionCommand):
     values: list[CatalogAttributeInput] = Field(max_length=100)
+
+
+class CatalogOfferAttributeCommand(CatalogProductAttributeCommand):
+    expected_product_version: Annotated[int, Field(ge=1, le=2_147_483_647)]
 
 
 class CatalogProductAttributeChange(BaseModel):
@@ -365,6 +383,7 @@ class CatalogOfferRevisionSnapshot(BaseModel):
     sku: str | None = None
     sku_normalized: str | None = None
     status: Literal["draft", "active", "archived"] | None = None
+    attribute_change: CatalogProductAttributeChange | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class CatalogOfferRevisionResult(CatalogRevisionResult):

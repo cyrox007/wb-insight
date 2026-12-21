@@ -8,7 +8,7 @@ import json
 import re
 from uuid import UUID
 
-from sqlalchemy import cast, delete, func, or_, select, true
+from sqlalchemy import cast, delete, func, literal, or_, select, true, union_all
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,7 +21,7 @@ from models.catalog import (
 from models.subscription_model import SubscriptionStatus
 from models.users_model import User
 from schemas.catalog import (
-    CatalogAttributeDefinitionCreate, CatalogAttributeOptionReference, CatalogProductAttributeCommand,
+    CatalogAttributeDefinitionCreate, CatalogAttributeOptionReference, CatalogOfferAttributeCommand, CatalogProductAttributeCommand,
 )
 from services.subscription_service import get_active_subscription
 from services.tariff_service import get_limit, get_tariff_by_id, is_system_tariff
@@ -337,7 +337,8 @@ async def list_catalog_attribute_definitions(
     definition = CatalogAttributeDefinition
     stmt = (
         select(definition.id, definition.slug, definition.type, definition.unit, definition.required,
-               definition.multiple, definition.allow_custom, definition.is_variant_axis, definition.sort_order)
+               definition.multiple, definition.allow_custom, definition.allow_offer_override,
+               definition.is_variant_axis, definition.sort_order)
         .where(definition.user_id == owner_id)
         .order_by(definition.sort_order, definition.id)
         .offset(offset).limit(limit + 1)
@@ -428,25 +429,79 @@ async def _list_saved_catalog_attributes(
     rows = (await session.execute(stmt)).mappings().all()
     if not rows:
         raise CatalogDraftError(*not_found)
-    items = []
-    for row in rows[:limit]:
-        if row["attribute_id"] is None:
-            continue
-        if row["option_id"] is not None:
-            stored = {"id": row["option_id"], "label": row["label"]}
-        elif row["value_number"] is not None:
-            stored = format(row["value_number"], "f")
-        elif row["value_date"] is not None:
-            stored = row["value_date"].isoformat()
-        elif row["value_boolean"] is not None:
-            stored = row["value_boolean"]
-        else:
-            stored = row["value_text"]
-        items.append({
-            **{key: row[key] for key in ("attribute_id", "slug", "type", "unit", "multiple", "position")},
-            "value": stored,
-        })
-    return items, len(rows) > limit
+    return [_serialize_attribute_row(row) for row in rows[:limit] if row["attribute_id"] is not None], len(rows) > limit
+
+
+def _serialize_attribute_row(row) -> dict:
+    if row["option_id"] is not None:
+        stored = {"id": row["option_id"], "label": row["label"]}
+    elif row["value_number"] is not None:
+        stored = format(row["value_number"], "f")
+    elif row["value_date"] is not None:
+        stored = row["value_date"].isoformat()
+    elif row["value_boolean"] is not None:
+        stored = row["value_boolean"]
+    else:
+        stored = row["value_text"]
+    return {
+        **{key: row[key] for key in ("attribute_id", "slug", "type", "unit", "multiple", "position")},
+        "value": stored,
+    }
+
+
+def _selected_attribute_axis(owner_id: UUID, product_id: UUID, attribute_id):
+    axis = CatalogProductVariantAxis
+    return select(axis.attribute_id).where(
+        axis.user_id == owner_id, axis.product_id == product_id, axis.attribute_id == attribute_id,
+    ).exists()
+
+
+async def list_effective_catalog_offer_attributes(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, offer_id: UUID, limit: int, offset: int,
+) -> tuple[list[dict], bool]:
+    """Итоговые значения; старые явные значения без разрешения видны с признаком конфликта."""
+    _validate_page(limit, offset)
+    await _require_active_seller(session, owner_id, lock=False)
+    product_value, offer_value = CatalogProductAttributeValue, CatalogOfferAttributeValue
+    definition, option = CatalogAttributeDefinition, CatalogAttributeOption
+    columns = ("attribute_id", "multiple", "position", *_ATTRIBUTE_VALUE_COLUMNS)
+    own = select(*(getattr(offer_value, key) for key in columns), literal("offer").label("source")).where(
+        offer_value.user_id == owner_id, offer_value.offer_id == offer_id,
+    )
+    inherited = select(*(getattr(product_value, key) for key in columns), literal("product").label("source")).where(
+        product_value.user_id == owner_id, product_value.product_id == product_id,
+        ~_selected_attribute_axis(owner_id, product_id, product_value.attribute_id),
+        ~own.where(offer_value.attribute_id == product_value.attribute_id).exists(),
+    )
+    values = union_all(own, inherited).subquery()
+    value = values.c
+    selected_axis = _selected_attribute_axis(owner_id, product_id, value.attribute_id)
+    allowed = (definition.allow_offer_override & ~selected_axis)
+    page = (
+        select(*value, definition.slug, definition.type, definition.unit, definition.sort_order, option.label,
+               allowed.label("allow_offer_override"),
+               ((value.source == "offer") & ~selected_axis & ~definition.allow_offer_override).label("policy_conflict"))
+        .select_from(values)
+        .join(definition, (definition.user_id == owner_id) & (definition.id == value.attribute_id))
+        .outerjoin(option, (option.user_id == owner_id) & (option.attribute_id == value.attribute_id)
+                   & (option.id == value.option_id))
+        .order_by(definition.sort_order, value.attribute_id, value.position)
+        .offset(offset).limit(limit + 1)
+        .subquery()
+    )
+    stmt = (
+        _own_offer(owner_id, product_id, offer_id).with_only_columns(*page.c, maintain_column_froms=True)
+        .outerjoin(page, true())
+        .order_by(page.c.sort_order, page.c.attribute_id, page.c.position)
+    )
+    rows = (await session.execute(stmt)).mappings().all()
+    if not rows:
+        raise CatalogDraftError("OFFER_NOT_FOUND", "Предложение не найдено")
+    extras = ("source", "allow_offer_override", "policy_conflict")
+    return [
+        _serialize_attribute_row(row) | {key: row[key] for key in extras}
+        for row in rows[:limit] if row["attribute_id"] is not None
+    ], len(rows) > limit
 
 
 async def list_catalog_product_revisions(
@@ -814,7 +869,7 @@ async def update_catalog_draft(
 _ATTRIBUTE_VALUE_COLUMNS = ("option_id", "value_text", "value_number", "value_boolean", "value_date")
 
 
-def _parse_product_attribute_value(definition: CatalogAttributeDefinition, raw) -> tuple:
+def _parse_attribute_value(definition: CatalogAttributeDefinition, raw) -> tuple:
     kind = definition.type
     if isinstance(raw, CatalogAttributeOptionReference) and kind in ("enum", "color"):
         return (raw.option_id, None, None, None, None)
@@ -846,6 +901,58 @@ def _attribute_revision_value(row: tuple):
     return boolean if boolean is not None else text_value
 
 
+async def _owned_attribute_definition(
+    session: AsyncSession, owner_id: UUID, attribute_id: UUID,
+) -> CatalogAttributeDefinition:
+    definition = await session.scalar(select(CatalogAttributeDefinition).where(
+        CatalogAttributeDefinition.user_id == owner_id, CatalogAttributeDefinition.id == attribute_id,
+    ))
+    if definition is None:
+        raise CatalogDraftError("ATTRIBUTE_NOT_FOUND", "Характеристика не найдена")
+    return definition
+
+
+async def _validate_attribute_values(session: AsyncSession, definition: CatalogAttributeDefinition, raw_values) -> list[tuple]:
+    if not definition.multiple and len(raw_values) > 1:
+        raise CatalogDraftError("INVALID_ATTRIBUTE_VALUE", "Неверное количество значений характеристики")
+    after = [_parse_attribute_value(definition, raw) for raw in raw_values]
+    if len(set(after)) != len(after):
+        raise CatalogDraftError("INVALID_ATTRIBUTE_VALUE", "Значения не должны повторяться")
+    option_ids = {row[0] for row in after if row[0] is not None}
+    if not option_ids:
+        return after
+    options = set(await session.scalars(select(CatalogAttributeOption.id).where(
+        CatalogAttributeOption.user_id == definition.user_id,
+        CatalogAttributeOption.attribute_id == definition.id,
+        CatalogAttributeOption.id.in_(option_ids),
+    )))
+    if options != option_ids:
+        raise CatalogDraftError("INVALID_ATTRIBUTE_VALUE", "Вариант не принадлежит характеристике")
+    return after
+
+
+async def _replace_attribute_values(session, value, target_key, target_id, definition, after):
+    owner_id, attribute_id = definition.user_id, definition.id
+    scope = (value.user_id == owner_id, getattr(value, target_key) == target_id, value.attribute_id == attribute_id)
+    rows = (await session.execute(select(*(getattr(value, key) for key in _ATTRIBUTE_VALUE_COLUMNS))
+                                  .where(*scope).order_by(value.position))).all()
+    before = [tuple(row) for row in rows]
+    if before == after:
+        return None
+    await session.execute(delete(value).where(*scope))
+    session.add_all([
+        value(user_id=owner_id, attribute_id=attribute_id, value_type=definition.type,
+              multiple=definition.multiple, position=position,
+              **{target_key: target_id}, **dict(zip(_ATTRIBUTE_VALUE_COLUMNS, row, strict=True)))
+        for position, row in enumerate(after)
+    ])
+    return {
+        "attribute_id": str(attribute_id),
+        "before": [_attribute_revision_value(row) for row in before],
+        "after": [_attribute_revision_value(row) for row in after],
+    }
+
+
 async def set_catalog_draft_product_attribute(
     session: AsyncSession, *, owner_id: UUID, product_id: UUID, attribute_id: UUID,
     request_id: UUID, payload: CatalogProductAttributeCommand,
@@ -859,54 +966,19 @@ async def set_catalog_draft_product_attribute(
         )
         if product.status != "draft":
             raise CatalogDraftError("PRODUCT_NOT_DRAFT", "Можно изменить только черновик")
-        definition = await session.scalar(select(CatalogAttributeDefinition).where(
-            CatalogAttributeDefinition.user_id == owner_id, CatalogAttributeDefinition.id == attribute_id,
-        ))
-        if definition is None:
-            raise CatalogDraftError("ATTRIBUTE_NOT_FOUND", "Характеристика не найдена")
-        axis = await session.scalar(select(CatalogProductVariantAxis.attribute_id).where(
-            CatalogProductVariantAxis.user_id == owner_id,
-            CatalogProductVariantAxis.product_id == product_id,
-            CatalogProductVariantAxis.attribute_id == attribute_id,
-        ))
-        if axis is not None:
+        definition = await _owned_attribute_definition(session, owner_id, attribute_id)
+        if await session.scalar(select(_selected_attribute_axis(owner_id, product_id, attribute_id))):
             raise CatalogDraftError("INVALID_ATTRIBUTE_VALUE", "Значение оси задаётся отдельно для предложения")
-        if (definition.required and not payload.values) or (not definition.multiple and len(payload.values) > 1):
+        if definition.required and not payload.values:
             raise CatalogDraftError("INVALID_ATTRIBUTE_VALUE", "Неверное количество значений характеристики")
+        after = await _validate_attribute_values(session, definition, payload.values)
 
-        after = [_parse_product_attribute_value(definition, raw) for raw in payload.values]
-        if len(set(after)) != len(after):
-            raise CatalogDraftError("INVALID_ATTRIBUTE_VALUE", "Значения не должны повторяться")
-        option_ids = {row[0] for row in after if row[0] is not None}
-        if option_ids:
-            options = set(await session.scalars(select(CatalogAttributeOption.id).where(
-                CatalogAttributeOption.user_id == owner_id, CatalogAttributeOption.attribute_id == attribute_id,
-                CatalogAttributeOption.id.in_(option_ids),
-            )))
-            if options != option_ids:
-                raise CatalogDraftError("INVALID_ATTRIBUTE_VALUE", "Вариант не принадлежит характеристике")
-
-        value = CatalogProductAttributeValue
-        scope = (value.user_id == owner_id, value.product_id == product_id, value.attribute_id == attribute_id)
-        rows = (await session.execute(select(*(getattr(value, key) for key in _ATTRIBUTE_VALUE_COLUMNS))
-                                      .where(*scope).order_by(value.position))).all()
-        before = [tuple(row) for row in rows]
-        if before == after:
-            return product
-        await session.execute(delete(value).where(*scope))
-        session.add_all([
-            value(user_id=owner_id, product_id=product_id, attribute_id=attribute_id,
-                  value_type=definition.type, multiple=definition.multiple, position=position,
-                  **dict(zip(_ATTRIBUTE_VALUE_COLUMNS, row, strict=True)))
-            for position, row in enumerate(after)
-        ])
-        product.version += 1
-        await session.flush()
-        await _append_revision(session, product, request_id, "edit", attribute_change={
-            "attribute_id": str(attribute_id),
-            "before": [_attribute_revision_value(row) for row in before],
-            "after": [_attribute_revision_value(row) for row in after],
-        })
+        change = await _replace_attribute_values(session, CatalogProductAttributeValue, "product_id", product_id,
+                                                 definition, after)
+        if change is not None:
+            product.version += 1
+            await session.flush()
+            await _append_revision(session, product, request_id, "edit", attribute_change=change)
         return product
 
 
@@ -1080,16 +1152,19 @@ async def _lock_offer_parent(session: AsyncSession, owner_id: UUID, product_id: 
 
 
 async def _save_offer_revision(
-    session: AsyncSession, offer: CatalogOffer, request_id: UUID, action: str,
+    session: AsyncSession, offer: CatalogOffer, request_id: UUID, action: str, *, attribute_change: dict | None = None,
 ) -> CatalogOffer:
     await session.flush()
     # На UPDATE вычисляемое PostgreSQL поле может быть просрочено в ORM.
     if action != "create":
         await session.refresh(offer, ["sku_normalized"])
+    snapshot = {"sku": offer.sku, "sku_normalized": offer.sku_normalized, "status": offer.status}
+    if attribute_change is not None:
+        snapshot["attribute_change"] = attribute_change
     session.add(CatalogOfferRevision(
         user_id=offer.user_id, offer_id=offer.id, version=offer.version,
         actor_id=offer.user_id, request_id=request_id, action=action,
-        snapshot={"sku": offer.sku, "sku_normalized": offer.sku_normalized, "status": offer.status},
+        snapshot=snapshot,
     ))
     await session.flush()
     return offer
@@ -1134,17 +1209,7 @@ async def update_catalog_offer_draft(
     try:
         async with session.begin_nested():
             await _lock_offer_parent(session, owner_id, product_id)
-            offer = await session.scalar(
-                select(CatalogOffer).where(
-                    CatalogOffer.id == offer_id, CatalogOffer.user_id == owner_id,
-                    CatalogOffer.product_id == product_id, CatalogOffer.status == "draft",
-                    CatalogOffer.deleted_at.is_(None),
-                ).with_for_update().execution_options(populate_existing=True)
-            )
-            if offer is None:
-                raise CatalogDraftError("OFFER_NOT_FOUND", "Предложение не найдено")
-            if offer.version != expected_version:
-                raise CatalogDraftError("VERSION_CONFLICT", "Предложение уже изменено", offer.version)
+            offer = await _lock_owned_offer_draft(session, owner_id, product_id, offer_id, expected_version)
             if offer.sku == sku:
                 return offer
             offer.sku = sku
@@ -1153,3 +1218,52 @@ async def update_catalog_offer_draft(
     except IntegrityError as exc:
         _raise_if_duplicate_sku(exc)
         raise
+
+
+
+async def _lock_owned_offer_draft(
+    session: AsyncSession, owner_id: UUID, product_id: UUID, offer_id: UUID, expected_version: int,
+) -> CatalogOffer:
+    offer = await session.scalar(select(CatalogOffer).where(
+        CatalogOffer.id == offer_id, CatalogOffer.user_id == owner_id, CatalogOffer.product_id == product_id,
+        CatalogOffer.status == "draft", CatalogOffer.deleted_at.is_(None),
+    ).with_for_update().execution_options(populate_existing=True))
+    if offer is None:
+        raise CatalogDraftError("OFFER_NOT_FOUND", "Предложение не найдено")
+    if offer.version != expected_version:
+        raise CatalogDraftError("VERSION_CONFLICT", "Предложение уже изменено", offer.version)
+    return offer
+
+
+async def set_catalog_draft_offer_attribute(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, offer_id: UUID, attribute_id: UUID,
+    request_id: UUID, payload: CatalogOfferAttributeCommand,
+) -> CatalogOffer:
+    """Сохраняет обычную характеристику ТП без изменения товара, осей или соседних ТП."""
+    _require_request_id(request_id)
+    _require_expected_version(payload.expected_version)
+    _require_expected_version(payload.expected_product_version)
+    async with session.begin_nested():
+        product = await _lock_offer_parent(session, owner_id, product_id)
+        offer = await _lock_owned_offer_draft(session, owner_id, product_id, offer_id, payload.expected_version)
+        if product.version != payload.expected_product_version:
+            raise CatalogDraftError("VERSION_CONFLICT", "Родительский товар уже изменён", product.version)
+        definition = await _owned_attribute_definition(session, owner_id, attribute_id)
+        if await session.scalar(select(_selected_attribute_axis(owner_id, product_id, attribute_id))):
+            raise CatalogDraftError("INVALID_ATTRIBUTE_VALUE", "Значение оси задаётся отдельно для предложения")
+        # Очистка допускается и для ранее сохранённого значения без разрешения.
+        if payload.values and not definition.allow_offer_override:
+            raise CatalogDraftError("OFFER_OVERRIDE_FORBIDDEN", "Характеристику нельзя переопределять у предложения")
+        if not payload.values and definition.required:
+            parent = CatalogProductAttributeValue
+            if not await session.scalar(select(select(parent.attribute_id).where(
+                parent.user_id == owner_id, parent.product_id == product_id, parent.attribute_id == attribute_id,
+            ).exists())):
+                raise CatalogDraftError("INVALID_ATTRIBUTE_VALUE", "Обязательная характеристика останется незаполненной")
+        after = await _validate_attribute_values(session, definition, payload.values)
+        change = await _replace_attribute_values(session, CatalogOfferAttributeValue, "offer_id", offer_id,
+                                                 definition, after)
+        if change is None:
+            return offer
+        offer.version += 1
+        return await _save_offer_revision(session, offer, request_id, "edit", attribute_change=change)

@@ -113,7 +113,7 @@ class CatalogProductRevision(Database.Base):
 
 
 class CatalogOfferRevision(Database.Base):
-    """Неизменяемый снимок SKU и состояния предложения."""
+    """Неизменяемый снимок SKU и состояния предложения с изменением характеристики при наличии."""
 
     __tablename__ = "catalog_offer_revisions"
     __table_args__ = (
@@ -165,6 +165,7 @@ class CatalogAttributeDefinition(Database.Base):
     required: Mapped[bool] = mapped_column(Boolean, server_default=false())
     multiple: Mapped[bool] = mapped_column(Boolean, server_default=false())
     allow_custom: Mapped[bool] = mapped_column(Boolean, server_default=false())
+    allow_offer_override: Mapped[bool] = mapped_column(Boolean, server_default=false())
     is_variant_axis: Mapped[bool] = mapped_column(Boolean, server_default=false())
     sort_order: Mapped[int] = mapped_column(Integer, server_default="0")
 
