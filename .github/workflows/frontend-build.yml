@@ -88,7 +88,17 @@ jobs:
 
       - name: Check offer attribute overrides in Chromium
         timeout-minutes: 3
+        env:
+          WB_OFFER_EVIDENCE: ${{ runner.temp }}/offer-attributes-evidence
         run: node scripts/check-offer-attribute-editor.mjs
+
+      - name: Keep seller catalog screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: wb-offer-attributes-evidence
+          path: ${{ runner.temp }}/offer-attributes-evidence/*.png
+          if-no-files-found: error
+          retention-days: 10
 
       - uses: actions/setup-python@v5
         with:

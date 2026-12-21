@@ -143,7 +143,7 @@ try {
       assert.equal(puts.length, 0)
       if (evidence) {
         await mkdir(evidence, { recursive: true })
-        await editor.screenshot({ path: evidence + '/WB-ТП-' + width + '.png' })
+        await browserPage.locator('#offer-effective-sku1').screenshot({ path: evidence + '/WB-TP-' + width + '.png' })
       }
       assert.equal(await browserPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
       if (width === 390) {
@@ -157,7 +157,7 @@ try {
         await editor.getByRole('button', { name: 'Добавить значение' }).click()
         await row().fill('0')
         await submit()
-        await expect(effective(1)).toContainText('0 г/м²')
+        await expect(effective(1).getByText('0 г/м²', { exact: true })).toBeVisible()
         for (const [id, value] of [['active', false], ['made', '2028-02-29'], ['shade', '#aabbcc'], ['surface', 'option:oak'], ['packages', 'X']]) {
           await pick(id)
           await editor.getByRole('button', { name: 'Добавить значение' }).click()
