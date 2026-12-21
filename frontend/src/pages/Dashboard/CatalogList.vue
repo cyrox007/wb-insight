@@ -71,6 +71,10 @@ const lifecycleStatus = ref('')
 const previewLoading = ref(false)
 const lifecycleSaving = ref(false)
 const attributeSaving = ref(false)
+const openedOfferId = ref('')
+const offerDirty = ref(false)
+const offerRevisions = ref({})
+const offerOpener = ref(null)
 const draftBusy = computed(() => lifecycleSaving.value || attributeSaving.value)
 const lifecycleNeedsReload = ref(false)
 const creating = ref(null)
@@ -94,7 +98,7 @@ const canEditDraft = computed(() => {
 })
 
 function startCreate(draftKind) {
-  if (draftBusy.value || !canOpenDraft.value || loading.value || failure.value) return
+  if (draftBusy.value || !canOpenDraft.value || loading.value || failure.value || !discardOfferChanges()) return
   if (!basicDraftKinds.includes(draftKind)) return
   closeDraft()
   confirmation.value = ''
@@ -102,7 +106,7 @@ function startCreate(draftKind) {
 }
 
 function startEdit() {
-  if (draftBusy.value || lifecycleNeedsReload.value || !canEditDraft.value) return
+  if (draftBusy.value || lifecycleNeedsReload.value || !canEditDraft.value || !discardOfferChanges()) return
   editing.value = draftDetails.value
   confirmation.value = ''
   closeDraft()
@@ -251,6 +255,40 @@ async function changeDraftLifecycle(operation) {
   await load(0, { restoreFocus: true })
 }
 
+function toggleOffer(offer, event) {
+  if (draftBusy.value || !discardOfferChanges()) return
+  const wasOpen = openedOfferId.value === offer.id
+  openedOfferId.value = wasOpen ? '' : offer.id
+  offerOpener.value = wasOpen ? null : event.currentTarget
+}
+
+function discardOfferChanges() {
+  if (!offerDirty.value) return true
+  if (!window.confirm('Отменить несохранённые изменения ТП?')) return false
+  offerDirty.value = false
+  return true
+}
+
+function beforeOfferPage() {
+  if (draftBusy.value || !discardOfferChanges()) return false
+  openedOfferId.value = ''
+  return true
+}
+
+function savedOfferAttribute(offer) {
+  offerDirty.value = false
+  offerRevisions.value[offer.id] = (offerRevisions.value[offer.id] ?? 0) + 1
+  draftPreview.value = null
+  previewType.value = ''
+}
+
+function closeOffer() {
+  if (!beforeOfferPage()) return
+  const opener = offerOpener.value
+  offerOpener.value = null
+  nextTick(() => opener?.focus())
+}
+
 function closeDraft() {
   detailRequest?.abort()
   openedDraftId.value = null
@@ -262,6 +300,10 @@ function closeDraft() {
   previewLoading.value = false
   lifecycleNeedsReload.value = false
   attributeSaving.value = false
+  openedOfferId.value = ''
+  offerDirty.value = false
+  offerRevisions.value = {}
+  offerOpener.value = null
 }
 
 function attributeSaved(product) {
@@ -280,7 +322,7 @@ function attributeNeedsReload() {
 }
 
 async function toggleDraft(item) {
-  if (draftBusy.value) return
+  if (draftBusy.value || !discardOfferChanges()) return
   const alreadyOpened = openedDraftId.value === item.id
   closeDraft()
   const archived = item.status === 'archived' && item.kind === 'simple'
@@ -317,7 +359,7 @@ watch(canOpenDraft, (allowed) => {
 }, { flush: 'sync' })
 
 async function load(nextOffset, { refreshProfile = false, restoreFocus = false } = {}) {
-  if (draftBusy.value) return
+  if (draftBusy.value || !discardOfferChanges()) return
   const hadFocus = restoreFocus && pageRoot.value?.contains(document.activeElement)
   request?.abort()
   closeDraft()
@@ -365,7 +407,7 @@ async function load(nextOffset, { refreshProfile = false, restoreFocus = false }
 }
 
 function applyFilters() {
-  if (draftBusy.value) return
+  if (draftBusy.value || !discardOfferChanges()) return
   appliedFilters = {
     status: status.value,
     ...(kind.value ? { kind: kind.value } : {}),
@@ -488,13 +530,38 @@ onBeforeUnmount(() => {
                   <DraftRecordList
                     v-if="draftDetails?.kind === 'simple' || (draftDetails?.kind === 'variable' && draftDetails.status === 'draft')"
                     :product-id="item.id"
+                    :before-page="beforeOfferPage"
                   >
                     <template #offer-actions="{ offer }">
+                      <BaseButton
+                        variant="outline"
+                        :disabled="draftBusy"
+                        :aria-expanded="openedOfferId === offer.id"
+                        :aria-controls="'offer-effective-' + offer.id"
+                        :aria-label="'Итоговые характеристики: ' + offer.sku"
+                        @click="toggleOffer(offer, $event)"
+                      >Итоговые характеристики</BaseButton>
+                      <div v-if="openedOfferId === offer.id" :id="'offer-effective-' + offer.id">
+                        <DraftRecordList
+                          :product-id="item.id" :offer-id="offer.id" :offer-sku="offer.sku"
+                          :refresh-key="offerRevisions[offer.id] ?? 0" attributes effective
+                        />
+                        <DraftAttributeForm
+                          v-if="canEditDraft && offer.status === 'draft'"
+                          :product="draftDetails" :offer="offer"
+                          :blocked="lifecycleSaving || previewLoading || lifecycleNeedsReload"
+                          @saving="attributeSaving = $event"
+                          @dirty="offerDirty = $event"
+                          @saved="savedOfferAttribute"
+                        />
+                        <BaseButton variant="outline" :disabled="draftBusy" @click="closeOffer">Закрыть итоговые характеристики</BaseButton>
+                      </div>
                       <DraftRecordList
-                        v-if="canEditDraft"
+                        v-if="draftDetails"
                         :product-id="item.id"
                         :offer-id="offer.id"
                         :offer-sku="offer.sku"
+                        :refresh-key="offerRevisions[offer.id] ?? 0"
                         attributes
                       />
                       <DraftRecordList

@@ -1,5 +1,8 @@
 import $api from '..'
 
+const offerPath = (productId, offerId) => '/catalog/products/' + encodeURIComponent(productId)
+    + '/offers/' + encodeURIComponent(offerId)
+
 export default class CatalogServices {
     static list(params, signal) {
         return $api.get('/catalog/products', { params, signal })
@@ -31,9 +34,16 @@ export default class CatalogServices {
     }
 
     static listOfferAttributes(productId, offerId, params, signal) {
-        const path = '/catalog/products/' + encodeURIComponent(productId)
-            + '/offers/' + encodeURIComponent(offerId) + '/attributes'
-        return $api.get(path, { params, signal })
+        return $api.get(offerPath(productId, offerId) + '/attributes', { params, signal })
+    }
+
+    static listEffectiveOfferAttributes(productId, offerId, params, signal) {
+        return $api.get(offerPath(productId, offerId) + '/effective-attributes', { params, signal })
+    }
+
+    static setOfferAttribute(productId, offerId, attributeId, data, signal) {
+        return $api.put(offerPath(productId, offerId) + '/attributes/' + encodeURIComponent(attributeId),
+            data, { signal, timeout: 15000 })
     }
 
     static listVariantAxes(id, params, signal) {

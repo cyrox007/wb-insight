@@ -86,6 +86,10 @@ jobs:
         timeout-minutes: 2
         run: node scripts/check-catalog-list-browser.mjs
 
+      - name: Check offer attribute overrides in Chromium
+        timeout-minutes: 3
+        run: node scripts/check-offer-attribute-editor.mjs
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
