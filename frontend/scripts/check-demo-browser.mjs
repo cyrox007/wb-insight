@@ -259,11 +259,10 @@ async function compareImages(page, before, after) {
 
 // Снимок принимается только после двух последовательных побайтно одинаковых кадров.
 // Не подбираем кадр по исходной версии: стабилизация каждой сборки независима.
-async function stableScreenshot(target) {
-    const options = { animations: 'disabled', caret: 'hide', scale: 'css' }
-    let previous = await target.screenshot(options)
+async function stableScreenshot(takeScreenshot) {
+    let previous = await takeScreenshot()
     for (let attempt = 1; attempt < 3; attempt++) {
-        const current = await target.screenshot(options)
+        const current = await takeScreenshot()
         if (previous.equals(current)) return current
         previous = current
     }
@@ -305,7 +304,36 @@ async function runVisual(browser, currentOrigin) {
             await page.evaluate(() => document.fonts.ready)
             for (const frame of page.frames()) await frame.evaluate(() => document.fonts.ready)
             await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
-            await writeFile(join(output, variant, label + '-' + width + '.png'), await stableScreenshot(target))
+            const path = join(output, variant, label + '-' + width + '.png')
+            if (label === 'users' && width === 390) {
+                // На длинной мобильной таблице locator.screenshot повторно прокручивает
+                // документ. Снимаем тот же полный прямоугольник без автопрокрутки.
+                await page.evaluate(() => window.scrollTo(0, 0))
+                await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+                const box = await target.boundingBox()
+                assert.ok(box && box.width > 0 && box.height > 0, 'Нет видимой таблицы пользователей')
+                const x = Math.floor(box.x)
+                const y = Math.floor(box.y)
+                const clip = {
+                    x, y, width: Math.ceil(box.x + box.width) - x,
+                    height: Math.ceil(box.y + box.height) - y, scale: 1,
+                }
+                const cdp = await page.context().newCDPSession(page)
+                try {
+                    const screenshot = async () => {
+                        const { data } = await cdp.send('Page.captureScreenshot', {
+                            format: 'png', fromSurface: true, captureBeyondViewport: true, clip,
+                        })
+                        return Buffer.from(data, 'base64')
+                    }
+                    await writeFile(path, await stableScreenshot(screenshot))
+                } finally {
+                    await cdp.detach()
+                }
+                return
+            }
+            await writeFile(path, await stableScreenshot(() =>
+                target.screenshot({ animations: 'disabled', caret: 'hide', scale: 'css' })))
         } finally {
             await stabilization.evaluate(node => node.remove())
         }
