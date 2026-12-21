@@ -1,5 +1,6 @@
 """Локальный каталог черновиков, без публикации и запросов на площадки."""
 
+from collections.abc import AsyncIterator
 from typing import Annotated
 from uuid import UUID, uuid4
 
@@ -8,6 +9,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.database import Database
 from core.dependencies import get_db_session
 from core.middleware import auth_middle
 from schemas.catalog import (
@@ -78,13 +80,19 @@ async def _catalog_actor(
     )
 
 
+async def _catalog_preview_session() -> AsyncIterator[AsyncSession]:
+    # Не используем общий HTTP-сеанс: соседние зависимости могут уже читать из него.
+    # Фабрика остаётся общей (в том числе для изолированных PostgreSQL-тестов).
+    async with Database.sessionmaker()() as session:
+        async with session.begin():
+            await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+            yield session
+
+
 async def _catalog_preview_actor(
     request: Request,
-    session: AsyncSession = Depends(get_db_session, scope="function"),
+    session: AsyncSession = Depends(_catalog_preview_session, scope="function"),
 ) -> UUID:
-    # Первый запрос этой сессии: PostgreSQL фиксирует единый снимок чтения,
-    # не блокируя обновления и не меняя режим других маршрутов.
-    await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
     return await _catalog_actor(request, session)
 
 
@@ -426,7 +434,7 @@ async def preview_variant_axes(
     payload: CatalogVariantAxesProposal,
     response: Response,
     owner_id: UUID = Depends(_catalog_preview_actor),
-    session: AsyncSession = Depends(get_db_session, scope="function"),
+    session: AsyncSession = Depends(_catalog_preview_session, scope="function"),
 ):
     try:
         result = await preview_catalog_variant_axes(
