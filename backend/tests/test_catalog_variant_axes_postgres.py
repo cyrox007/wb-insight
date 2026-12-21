@@ -10,7 +10,7 @@ import httpx
 import pytest
 import pytest_asyncio
 import requests
-from sqlalchemy import event, func, inspect, select
+from sqlalchemy import delete, event, func, inspect, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app import create_app
@@ -107,6 +107,7 @@ async def group(monkeypatch):
     sessions = async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
     monkeypatch.setattr(Database, "_async_session_maker", sessions)
     owner, other, reader = [_seller_fixture() for _ in range(3)]
+    token_id = None
 
     try:
         now = datetime.now(timezone.utc)
@@ -135,6 +136,7 @@ async def group(monkeypatch):
                              encrypted_token="synthetic-revoked-token", is_active=False, is_revoked=True)
             db.add_all([product, token, *attrs.values()])
             await db.flush()
+            token_id = token.id
             axes = [
                 CatalogProductVariantAxis(user_id=owner.id, product_id=product.id,
                                           attribute_id=attrs[key].id, position=position)
@@ -175,7 +177,17 @@ async def group(monkeypatch):
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             yield Group(sessions, client, owner, other, reader, product, offers, attrs, options)
     finally:
-        await engine.dispose()
+        try:
+            if token_id is not None:
+                # Только временные факты данного теста: соседний комплект проверяет
+                # глобальное число записей в общей одноразовой базе. Историю каталога
+                # сохраняем, не отключая проверку неизменности ревизий.
+                async with sessions() as db, db.begin():
+                    for model in (WbPriceCurrent, WbStock):
+                        await db.execute(delete(model).where(model.user_id == owner.id, model.token_id == token_id))
+                    await db.execute(delete(APIToken).where(APIToken.user_id == owner.id, APIToken.id == token_id))
+        finally:
+            await engine.dispose()
 
 
 def _ok(response):
@@ -319,7 +331,23 @@ async def test_axis_confirmation_reorder_replace_noop_replay_and_commercial_iden
     assert any(change["after"] == [False] for change in offer_change["attribute_changes"])
 
 
-@pytest.mark.parametrize("change", ["product", "offer", "new_offer", "definition"])
+async def test_axis_confirmation_swaps_active_signatures_without_intermediate_collision(group):
+    first, third = group.offers[0], group.offers[2]
+    proposal = group.body(["color", "size"], [
+        (first, "color", {"option_id": str(group.options["blue"].id)}),
+        (third, "color", {"option_id": str(group.options["red"].id)}),
+    ])
+    preview = _ok(await group.preview(proposal))
+    assert preview["can_apply"]
+    found = {row["offer_id"]: row for row in preview["offers"]}
+    a, b = found[str(first.id)], found[str(third.id)]
+    assert a["current_signature"] == b["proposed_signature"]
+    assert b["current_signature"] == a["proposed_signature"]
+    result = _ok(await group.confirm(proposal, preview))
+    assert set(result["changed_offer_ids"]) == {str(first.id), str(third.id)}
+
+
+@pytest.mark.parametrize("change", ["product", "offer", "new_offer", "definition", "option", "value"])
 async def test_axis_confirmation_requires_new_preview_after_dependency_change(group, change):
     proposal = group.body(["size", "color"])
     preview = _ok(await group.preview(proposal))
@@ -332,6 +360,11 @@ async def test_axis_confirmation_requires_new_preview_after_dependency_change(gr
             db.add(CatalogOffer(user_id=group.owner.id, product_id=group.product.id, sku="LATE-SKU"))
         elif change == "definition":
             (await db.get(CatalogAttributeDefinition, group.attrs["size"].id)).required = False
+        elif change == "option":
+            (await db.get(CatalogAttributeOption, group.options["red"].id)).label = "Иное название"
+        elif change == "value":
+            key = group.owner.id, group.offers[0].id, group.attrs["size"].id, 0
+            (await db.get(CatalogOfferAttributeValue, key)).option_id = group.options["m"].id
     before = await group.snapshot()
     response = await group.confirm(proposal, preview)
     assert response.status_code == 409, response.text
