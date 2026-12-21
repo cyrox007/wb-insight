@@ -247,6 +247,70 @@ CatalogAttributeInput = (
 )
 
 
+class CatalogVariantAxisValue(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    offer_id: UUID = Field(strict=False)
+    attribute_id: UUID = Field(strict=False)
+    value: CatalogAttributeInput
+
+
+class CatalogVariantAxesProposal(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    attribute_ids: list[Annotated[UUID, Field(strict=False)]] = Field(max_length=16)
+    offer_values: list[CatalogVariantAxisValue] = Field(default_factory=list, max_length=1600)
+
+    def explicit_values(self) -> list[tuple[UUID, UUID, CatalogAttributeInput]]:
+        return [(item.offer_id, item.attribute_id, item.value) for item in self.offer_values]
+
+
+class CatalogVariantAxesConfirm(CatalogVariantAxesProposal):
+    preview_token: str = Field(pattern=r"^[a-f0-9]{64}$")
+    idempotency_key: UUID = Field(strict=False)
+
+
+class CatalogVariantAxisOfferImpact(BaseModel):
+    offer_id: UUID
+    sku: str
+    version: int
+    status: ProductStatus
+    current_values: dict[UUID, str | bool | CatalogAttributeOptionReference]
+    proposed_values: dict[UUID, str | bool | CatalogAttributeOptionReference]
+    current_signature: str | None
+    proposed_signature: str | None
+
+
+class CatalogVariantAxesConflict(BaseModel):
+    code: str
+    message: str
+    offer_ids: list[UUID]
+    attribute_id: UUID | None
+    blocking: bool
+
+
+class CatalogVariantAxesPreview(BaseModel):
+    product_id: UUID
+    current_axis_ids: list[UUID]
+    proposed_axis_ids: list[UUID]
+    added_axis_ids: list[UUID]
+    removed_axis_ids: list[UUID]
+    reordered: bool
+    product_version: int
+    offers: list[CatalogVariantAxisOfferImpact]
+    conflicts: list[CatalogVariantAxesConflict]
+    preview_token: str
+    can_apply: bool
+    unchecked_dependencies: list[str]
+
+
+class CatalogVariantAxesApplied(BaseModel):
+    product_version: int
+    axis_ids: list[UUID]
+    changed_offer_ids: list[UUID]
+    replayed: bool
+
+
 class CatalogProductAttributeCommand(CatalogProductVersionCommand):
     values: list[CatalogAttributeInput] = Field(max_length=100)
 
@@ -342,6 +406,23 @@ class CatalogDeletePreview(CatalogArchivePreview):
     hard_delete_allowed: Literal[False]
 
 
+class CatalogProductVariantAxesChange(BaseModel):
+    # Служебные данные подтверждения и идемпотентности не входят в контракт истории.
+    model_config = ConfigDict(extra="ignore")
+
+    before: list[UUID]
+    after: list[UUID]
+    changed_offer_ids: list[UUID]
+
+
+class CatalogOfferVariantAxesChange(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    signature_before: str | None
+    signature_after: str | None
+    attribute_changes: list[CatalogProductAttributeChange]
+
+
 class CatalogProductRevisionSnapshot(BaseModel):
     # Не возвращаем произвольные ключи JSONB или секреты из будущих полей снимка.
     model_config = ConfigDict(extra="ignore")
@@ -354,6 +435,9 @@ class CatalogProductRevisionSnapshot(BaseModel):
     manufacturer: str | None = None
     deleted_at: datetime | None = None
     attribute_change: CatalogProductAttributeChange | None = None
+    variant_axis_change: CatalogProductVariantAxesChange | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
 
 class CatalogRevisionResult(BaseModel):
@@ -384,6 +468,9 @@ class CatalogOfferRevisionSnapshot(BaseModel):
     sku_normalized: str | None = None
     status: Literal["draft", "active", "archived"] | None = None
     attribute_change: CatalogProductAttributeChange | None = Field(default=None, exclude_if=lambda value: value is None)
+    variant_axis_change: CatalogOfferVariantAxesChange | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
 
 class CatalogOfferRevisionResult(CatalogRevisionResult):

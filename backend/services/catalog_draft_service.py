@@ -771,7 +771,7 @@ async def preview_catalog_draft_activation(
 
 async def _append_revision(
     session: AsyncSession, product: CatalogProduct, request_id: UUID, action: str,
-    *, attribute_change: dict | None = None,
+    *, attribute_change: dict | None = None, variant_axis_change: dict | None = None,
 ) -> None:
     snapshot = {
         "kind": product.kind, "status": product.status,
@@ -779,6 +779,8 @@ async def _append_revision(
     }
     if attribute_change is not None:
         snapshot["attribute_change"] = attribute_change
+    if variant_axis_change is not None:
+        snapshot["variant_axis_change"] = variant_axis_change
     if product.deleted_at is not None:
         snapshot["deleted_at"] = product.deleted_at.isoformat()
     session.add(CatalogProductRevision(
@@ -931,6 +933,23 @@ async def _validate_attribute_values(session: AsyncSession, definition: CatalogA
     return after
 
 
+def _attribute_changes(attribute_id, before, after):
+    return {
+        "attribute_id": str(attribute_id),
+        "before": [_attribute_revision_value(row) for row in before],
+        "after": [_attribute_revision_value(row) for row in after],
+    }
+
+
+def _new_attribute_rows(value, target_key, target_id, definition, after):
+    return [
+        value(user_id=definition.user_id, attribute_id=definition.id, value_type=definition.type,
+              multiple=definition.multiple, position=position,
+              **{target_key: target_id}, **dict(zip(_ATTRIBUTE_VALUE_COLUMNS, row, strict=True)))
+        for position, row in enumerate(after)
+    ]
+
+
 async def _replace_attribute_values(session, value, target_key, target_id, definition, after):
     owner_id, attribute_id = definition.user_id, definition.id
     scope = (value.user_id == owner_id, getattr(value, target_key) == target_id, value.attribute_id == attribute_id)
@@ -940,17 +959,8 @@ async def _replace_attribute_values(session, value, target_key, target_id, defin
     if before == after:
         return None
     await session.execute(delete(value).where(*scope))
-    session.add_all([
-        value(user_id=owner_id, attribute_id=attribute_id, value_type=definition.type,
-              multiple=definition.multiple, position=position,
-              **{target_key: target_id}, **dict(zip(_ATTRIBUTE_VALUE_COLUMNS, row, strict=True)))
-        for position, row in enumerate(after)
-    ])
-    return {
-        "attribute_id": str(attribute_id),
-        "before": [_attribute_revision_value(row) for row in before],
-        "after": [_attribute_revision_value(row) for row in after],
-    }
+    session.add_all(_new_attribute_rows(value, target_key, target_id, definition, after))
+    return _attribute_changes(attribute_id, before, after)
 
 
 async def set_catalog_draft_product_attribute(
@@ -1152,7 +1162,8 @@ async def _lock_offer_parent(session: AsyncSession, owner_id: UUID, product_id: 
 
 
 async def _save_offer_revision(
-    session: AsyncSession, offer: CatalogOffer, request_id: UUID, action: str, *, attribute_change: dict | None = None,
+    session: AsyncSession, offer: CatalogOffer, request_id: UUID, action: str, *,
+    attribute_change: dict | None = None, variant_axis_change: dict | None = None,
 ) -> CatalogOffer:
     await session.flush()
     # На UPDATE вычисляемое PostgreSQL поле может быть просрочено в ORM.
@@ -1161,6 +1172,8 @@ async def _save_offer_revision(
     snapshot = {"sku": offer.sku, "sku_normalized": offer.sku_normalized, "status": offer.status}
     if attribute_change is not None:
         snapshot["attribute_change"] = attribute_change
+    if variant_axis_change is not None:
+        snapshot["variant_axis_change"] = variant_axis_change
     session.add(CatalogOfferRevision(
         user_id=offer.user_id, offer_id=offer.id, version=offer.version,
         actor_id=offer.user_id, request_id=request_id, action=action,
@@ -1267,3 +1280,368 @@ async def set_catalog_draft_offer_attribute(
             return offer
         offer.version += 1
         return await _save_offer_revision(session, offer, request_id, "edit", attribute_change=change)
+
+
+# Верхние границы относятся к одной явно подтверждаемой операции.
+_MAX_AXIS_COUNT = 16
+_MAX_AXIS_OFFERS = 100
+_MAX_AXIS_ASSIGNMENTS = _MAX_AXIS_COUNT * _MAX_AXIS_OFFERS
+_AXIS_CHANGE_ACTION = "variant_axes"
+_AXIS_UNCHECKED_DEPENDENCIES = ["marketplace_bindings", "bundles", "collections", "costs", "facts"]
+
+
+def _axis_digest(value) -> str:
+    payload = json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True, default=str)
+    return sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _axis_proposal(attribute_ids, offer_values):
+    if (len(attribute_ids) > _MAX_AXIS_COUNT or len(set(attribute_ids)) != len(attribute_ids)
+            or len(offer_values) > _MAX_AXIS_ASSIGNMENTS):
+        raise CatalogDraftError("INVALID_VARIANT_AXES", "Набор осей или значений превышает предел либо содержит повторы")
+    assignments = {(offer_id, attr_id): value for offer_id, attr_id, value in offer_values}
+    if len(assignments) != len(offer_values):
+        raise CatalogDraftError("INVALID_VARIANT_AXES", "Нельзя повторять значение одной оси у предложения")
+    return assignments
+
+
+def _axis_scope(statement, lock):
+    return statement.with_for_update().execution_options(populate_existing=True) if lock else statement
+
+
+async def _axis_product(session, owner_id, product_id, lock):
+    await _require_active_seller(session, owner_id, lock=lock)
+    product = await session.scalar(_axis_scope(
+        _own_products(owner_id).where(CatalogProduct.id == product_id, CatalogProduct.kind == "variable"), lock,
+    ))
+    if product is None or product.status not in ("draft", "active"):
+        raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
+    return product
+
+
+async def _axis_context(session, product, proposed_ids, assignments, lock):
+    axis, offer, definition, value, option = (
+        CatalogProductVariantAxis, CatalogOffer, CatalogAttributeDefinition,
+        CatalogOfferAttributeValue, CatalogAttributeOption,
+    )
+    owned_product = dict(user_id=product.user_id, product_id=product.id)
+    previous = list(await session.scalars(_axis_scope(
+        select(axis).filter_by(**owned_product).order_by(axis.position).limit(_MAX_AXIS_COUNT + 1), lock,
+    )))
+    current_ids = [item.attribute_id for item in previous]
+    attributes = set(current_ids).union(proposed_ids)
+    offers = list(await session.scalars(_axis_scope(
+        select(offer).filter_by(**owned_product)
+        .where(offer.deleted_at.is_(None), offer.status.in_(("draft", "active")))
+        .order_by(offer.id).limit(_MAX_AXIS_OFFERS + 1), lock,
+    )))
+    if len(previous) > _MAX_AXIS_COUNT or len(offers) > _MAX_AXIS_OFFERS:
+        raise CatalogDraftError("INVALID_VARIANT_AXES", "Группа превышает предел одной операции")
+    definitions = {d.id: d for d in await session.scalars(_axis_scope(
+        select(definition).filter_by(user_id=product.user_id).where(definition.id.in_(attributes))
+        .order_by(definition.id), lock,
+    ))}
+    # Недопустимые многозначные определения не участвуют даже в загрузке строк.
+    single_attributes = {attr_id for attr_id, item in definitions.items() if not item.multiple and item.is_variant_axis}
+    rows = {}
+    offer_ids = {o.id for o in offers}
+    for item in await session.scalars(_axis_scope(
+        select(value).filter_by(user_id=product.user_id)
+        .where(value.offer_id.in_(offer_ids), value.attribute_id.in_(single_attributes))
+        .order_by(value.offer_id, value.attribute_id, value.position), lock,
+    )):
+        rows.setdefault((item.offer_id, item.attribute_id), []).append(item)
+    option_ids = {v.option_id for v in assignments.values() if isinstance(v, CatalogAttributeOptionReference)}
+    option_ids.update(item.option_id for group in rows.values() for item in group if item.option_id is not None)
+    options = {o.id: o for o in await session.scalars(_axis_scope(
+        select(option).filter_by(user_id=product.user_id).where(option.id.in_(option_ids))
+        .order_by(option.id), lock,
+    ))}
+    return previous, offers, definitions, rows, options
+
+
+def _axis_issue(code, message, *, attribute_id=None, offer_ids=(), blocking=True):
+    return dict(code=code, message=message, attribute_id=attribute_id, offer_ids=list(offer_ids), blocking=blocking)
+
+
+def _axis_value_tuple(row):
+    return tuple(getattr(row, field) for field in _ATTRIBUTE_VALUE_COLUMNS)
+
+
+def _axis_option_valid(option_id, attribute_id, options):
+    return option_id is None or (option_id in options and options[option_id].attribute_id == attribute_id)
+
+
+def _axis_checked_row(offer, definition, stored, explicit, options):
+    if explicit is None:
+        if not stored:
+            raise CatalogDraftError("MISSING_AXIS_VALUE", "Заполните явное значение оси в предложении")
+        if len(stored) != 1 or stored[0].value_type != definition.type:
+            raise CatalogDraftError("INVALID_AXIS_VALUE", "Предложение содержит недопустимое значение оси")
+        row = stored[0]
+    else:
+        typed = _parse_attribute_value(definition, explicit)
+        row = CatalogOfferAttributeValue(
+            user_id=offer.user_id, offer_id=offer.id, attribute_id=definition.id, value_type=definition.type,
+            multiple=False, position=0, **dict(zip(_ATTRIBUTE_VALUE_COLUMNS, typed, strict=True)),
+        )
+    if not _axis_option_valid(row.option_id, definition.id, options):
+        raise CatalogDraftError("INVALID_AXIS_VALUE", "Вариант не принадлежит характеристике")
+    if row.value_type == "color" and row.option_id is None and not definition.allow_custom:
+        raise CatalogDraftError("INVALID_AXIS_VALUE", "Пользовательский цвет не разрешён")
+    _variant_axis_value(row)
+    return row
+
+
+def _axis_current_combination(offer, previous, rows):
+    selected = [value for axis in previous for value in rows.get((offer.id, axis.attribute_id), ())]
+    try:
+        signature = catalog_offer_variant_signature(offer, previous, selected)
+    except CatalogDraftError:
+        signature = None
+    values = {}
+    for axis in previous:
+        stored = rows.get((offer.id, axis.attribute_id), ())
+        if len(stored) != 1:
+            continue
+        try:
+            _variant_axis_value(stored[0])
+        except CatalogDraftError:
+            continue
+        values[str(axis.attribute_id)] = _attribute_revision_value(_axis_value_tuple(stored[0]))
+    return signature, values
+
+
+def _axis_offer_preview(offer, previous, axes, definitions, rows, options, assignments):
+    issues, changes, proposed = [], {}, []
+    current_signature, current_values = _axis_current_combination(offer, previous, rows)
+    for axis in axes:
+        attr_id = axis.attribute_id
+        definition = definitions.get(attr_id)
+        if definition is None or definition.multiple or not definition.is_variant_axis:
+            continue
+        key = (offer.id, attr_id)
+        stored = rows.get(key, ())
+        try:
+            target = _axis_checked_row(offer, definition, stored, assignments.get(key), options)
+        except CatalogDraftError as exc:
+            issues.append(_axis_issue(exc.code, str(exc), attribute_id=attr_id, offer_ids=[offer.id]))
+            continue
+        proposed.append(target)
+        if key in assignments and [_axis_value_tuple(row) for row in stored] != [_axis_value_tuple(target)]:
+            changes[attr_id] = _axis_value_tuple(target)
+    signature = None
+    if axes and len(proposed) == len(axes):
+        signature = catalog_offer_variant_signature(offer, axes, proposed)
+    return dict(
+        offer_id=offer.id, sku=offer.sku, version=offer.version, status=offer.status,
+        current_signature=current_signature, proposed_signature=signature, current_values=current_values,
+        proposed_values={str(row.attribute_id): _attribute_revision_value(_axis_value_tuple(row)) for row in proposed},
+    ), issues, changes
+
+
+def _axis_snapshot(product, previous, offers, definitions, rows, options):
+    return [
+        [product.id, product.version, product.status, product.kind],
+        [[a.attribute_id, a.position] for a in previous],
+        [[o.id, o.version, o.status, o.sku, o.variant_signature] for o in offers],
+        [[d.id, d.type, d.multiple, d.is_variant_axis, d.allow_custom, d.allow_offer_override,
+          d.required, d.slug, d.unit, d.sort_order] for d in sorted(definitions.values(), key=lambda d: d.id)],
+        [[key, [[r.position, r.value_type, r.multiple, *_axis_value_tuple(r)] for r in group]]
+         for key, group in sorted(rows.items())],
+        [[o.id, o.attribute_id, o.code, o.label, o.color_hex] for o in sorted(options.values(), key=lambda o: o.id)],
+    ]
+
+
+def _axis_assignment_snapshot(assignments):
+    return [
+        [offer_id, attr_id, value.model_dump(mode="json") if isinstance(value, CatalogAttributeOptionReference) else value]
+        for (offer_id, attr_id), value in sorted(assignments.items())
+    ]
+
+
+def _axis_build_preview(product, attribute_ids, assignments, context):
+    previous, offers, definitions, rows, options = context
+    current_ids = [axis.attribute_id for axis in previous]
+    target_set, current_set = set(attribute_ids), set(current_ids)
+    added = [attr_id for attr_id in attribute_ids if attr_id not in current_set]
+    removed = [attr_id for attr_id in current_ids if attr_id not in target_set]
+    issues = []
+    if offers and not attribute_ids:
+        issues.append(_axis_issue("INVALID_VARIANT_AXES", "В существующей группе нужна хотя бы одна ось"))
+    for attr_id in attribute_ids:
+        definition = definitions.get(attr_id)
+        if definition is None or definition.multiple or not definition.is_variant_axis:
+            issues.append(_axis_issue("INVALID_VARIANT_AXIS", "Характеристика недоступна как одиночная ось",
+                                      attribute_id=attr_id))
+    known_offers = {offer.id for offer in offers}
+    for offer_id, attr_id in sorted(assignments):
+        if offer_id not in known_offers or attr_id not in target_set:
+            issues.append(_axis_issue("INVALID_AXIS_ASSIGNMENT", "Назначение не входит в набор осей и предложений",
+                                      attribute_id=attr_id, offer_ids=[offer_id]))
+    for attr_id in removed:
+        definition = definitions[attr_id]
+        blocked = [offer.id for offer in offers if rows.get((offer.id, attr_id)) and not definition.allow_offer_override]
+        if blocked:
+            issues.append(_axis_issue(
+                "OFFER_OVERRIDE_POLICY_CONFLICT", "Сохранённые значения нельзя использовать как обычные переопределения",
+                attribute_id=attr_id, offer_ids=blocked,
+            ))
+
+    axes = [CatalogProductVariantAxis(user_id=product.user_id, product_id=product.id, attribute_id=attr_id,
+                                     position=position, axis_enabled=True)
+            for position, attr_id in enumerate(attribute_ids)]
+    items, signatures, changes = [], {}, {}
+    for offer in offers:
+        item, item_issues, item_changes = _axis_offer_preview(
+            offer, previous, axes, definitions, rows, options, assignments,
+        )
+        items.append(item)
+        issues.extend(item_issues)
+        if item_changes:
+            changes[offer.id] = item_changes
+        if item["proposed_signature"] is not None:
+            signatures.setdefault(item["proposed_signature"], []).append(offer.id)
+    for duplicates in signatures.values():
+        if len(duplicates) > 1:
+            issues.append(_axis_issue("DUPLICATE_VARIANT_COMBINATION", "У предложений совпадают комбинации осей",
+                                      offer_ids=duplicates))
+
+    digest = _axis_digest(["catalog.axes.preview.v1", _axis_snapshot(product, *context),
+                           attribute_ids, _axis_assignment_snapshot(assignments)])
+    return dict(
+        product_id=product.id, product_version=product.version, current_axis_ids=current_ids,
+        proposed_axis_ids=attribute_ids, added_axis_ids=added, removed_axis_ids=removed,
+        reordered=([a for a in current_ids if a in target_set] != [a for a in attribute_ids if a in current_set]),
+        offers=items, conflicts=issues, can_apply=not any(i["blocking"] for i in issues), preview_token=digest,
+        unchecked_dependencies=list(_AXIS_UNCHECKED_DEPENDENCIES),
+    ), axes, changes
+
+
+async def preview_catalog_variant_axes(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, attribute_ids: list[UUID],
+    offer_values: list[tuple],
+) -> dict:
+    """Рассчитывает последствия без изменений модели и истории."""
+    assignments = _axis_proposal(attribute_ids, offer_values)
+    with session.no_autoflush:
+        product = await _axis_product(session, owner_id, product_id, False)
+        context = await _axis_context(session, product, attribute_ids, assignments, False)
+    preview, _, _ = _axis_build_preview(product, attribute_ids, assignments, context)
+    return preview
+
+
+async def _axis_previous_receipt(session, product, idempotency_key, command_digest):
+    revision = CatalogProductRevision
+    receipt = await session.scalar(select(revision.snapshot["variant_axis_change"]).where(
+        revision.user_id == product.user_id, revision.product_id == product.id, revision.action == _AXIS_CHANGE_ACTION,
+        revision.snapshot["variant_axis_change"]["idempotency_key"].astext == str(idempotency_key),
+    ))
+    if receipt is None:
+        return None
+    if receipt["command_digest"] != command_digest:
+        raise CatalogDraftError("IDEMPOTENCY_CONFLICT", "Ключ уже использован для другого изменения осей")
+    result = receipt["result"]
+    return dict(product_version=result["product_version"], axis_ids=[UUID(value) for value in result["axis_ids"]],
+                changed_offer_ids=[UUID(value) for value in result["changed_offer_ids"]], replayed=True)
+
+
+async def _axis_save_values(session, definitions, rows, changes):
+    audit, pending = {}, []
+    for offer_id, values in changes.items():
+        for attr_id, typed in values.items():
+            previous = rows.get((offer_id, attr_id), ())
+            audit.setdefault(offer_id, []).append(_attribute_changes(
+                attr_id, [_axis_value_tuple(row) for row in previous], [typed],
+            ))
+            for row in previous:
+                await session.delete(row)
+            pending.extend(_new_attribute_rows(CatalogOfferAttributeValue, "offer_id", offer_id,
+                                               definitions[attr_id], [typed]))
+    # Позиция входит в PK: удаляем прежние строки до вставки той же позиции.
+    if pending:
+        await session.flush()
+        session.add_all(pending)
+        await session.flush()
+    return audit
+
+
+async def _axis_save_changes(
+    session, product, request_id, idempotency_key, command_digest, preview, axes, context, changes,
+):
+    _, offers, definitions, rows, _ = context
+    previous_ids = preview["current_axis_ids"]
+    next_ids = preview["proposed_axis_ids"]
+    signatures = {item["offer_id"]: item["proposed_signature"] for item in preview["offers"]}
+    affected = [offer for offer in offers if offer.id in changes or offer.variant_signature != signatures[offer.id]]
+    if next_ids == previous_ids and not affected:
+        return dict(product_version=product.version, axis_ids=next_ids, changed_offer_ids=[], replayed=False)
+
+    # Частичный уникальный индекс немедленный: сначала освобождаем старые подписи
+    # только у меняемых активных предложений, затем сохраняем окончательные.
+    originals = {offer.id: offer.variant_signature for offer in affected}
+    for offer in affected:
+        if offer.status == "active" and offer.variant_signature != signatures[offer.id]:
+            offer.variant_signature = None
+    await session.flush()
+
+    if next_ids != previous_ids:
+        axis = CatalogProductVariantAxis
+        await session.execute(delete(axis).where(axis.user_id == product.user_id, axis.product_id == product.id))
+        session.add_all(axes)
+        await session.flush()
+
+    audit = await _axis_save_values(session, definitions, rows, changes)
+    for offer in affected:
+        offer.variant_signature = signatures[offer.id]
+        offer.version += 1
+        await _save_offer_revision(session, offer, request_id, _AXIS_CHANGE_ACTION, variant_axis_change={
+            "signature_before": originals[offer.id], "signature_after": offer.variant_signature,
+            "attribute_changes": audit.get(offer.id, []),
+        })
+
+    product.version += 1
+    result = dict(product_version=product.version, axis_ids=next_ids,
+                  changed_offer_ids=[offer.id for offer in affected], replayed=False)
+    await _append_revision(session, product, request_id, _AXIS_CHANGE_ACTION, variant_axis_change={
+        "before": [str(value) for value in previous_ids], "after": [str(value) for value in next_ids],
+        "idempotency_key": str(idempotency_key), "command_digest": command_digest,
+        "changed_offer_ids": [str(offer.id) for offer in affected],
+        "result": dict(product_version=product.version, axis_ids=[str(value) for value in next_ids],
+                       changed_offer_ids=[str(offer.id) for offer in affected]),
+    })
+    return result
+
+
+async def apply_catalog_variant_axes(
+    session: AsyncSession, *, owner_id: UUID, product_id: UUID, attribute_ids: list[UUID], offer_values: list[tuple],
+    request_id: UUID, preview_token: str, idempotency_key: UUID,
+) -> dict:
+    """Повторно проверяет снимок под блокировками и применяет изменения атомарно."""
+    _require_request_id(request_id)
+    _require_request_id(idempotency_key)
+    if not isinstance(preview_token, str) or not re.fullmatch(r"[a-f0-9]{64}", preview_token):
+        raise CatalogDraftError("INVALID_VARIANT_AXES", "Нужен снимок предпросмотра")
+    assignments = _axis_proposal(attribute_ids, offer_values)
+    command_digest = _axis_digest(["catalog.axes.apply.v1", preview_token, attribute_ids,
+                                   _axis_assignment_snapshot(assignments)])
+    try:
+        async with session.begin_nested():
+            # Текущий продавец → товар → предложения в порядке UUID → справочник и значения.
+            product = await _axis_product(session, owner_id, product_id, True)
+            replay = await _axis_previous_receipt(session, product, idempotency_key, command_digest)
+            if replay is not None:
+                return replay
+            context = await _axis_context(session, product, attribute_ids, assignments, True)
+            preview, axes, changes = _axis_build_preview(product, attribute_ids, assignments, context)
+            if preview["preview_token"] != preview_token:
+                raise CatalogDraftError("VERSION_CONFLICT", "Каталог изменился, повторите предпросмотр", product.version)
+            if not preview["can_apply"]:
+                raise CatalogDraftError("AXIS_CHANGE_CONFLICT", "Сначала устраните конфликты предпросмотра")
+            return await _axis_save_changes(
+                session, product, request_id, idempotency_key, command_digest, preview, axes, context, changes,
+            )
+    except IntegrityError as exc:
+        if _catalog_constraint_name(exc) in ("uq_catalog_offers_active_variant_signature", "uq_catalog_pva_position"):
+            raise CatalogDraftError("VERSION_CONFLICT", "Комбинации изменились, повторите предпросмотр") from None
+        raise
