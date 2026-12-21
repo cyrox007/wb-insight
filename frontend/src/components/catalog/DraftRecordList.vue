@@ -138,8 +138,8 @@ function refreshEffective() {
 onMounted(refreshEffective)
 watch(() => props.refreshKey, () => {
   if (props.effective) refreshEffective()
-  else if (items.value !== null || error.value) {
-    current?.abort()
+  else if (current) {
+    current.abort()
     loading.value = false
     load(offset.value)
   }

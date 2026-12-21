@@ -342,14 +342,21 @@ async function runVisual(browser, currentOrigin) {
         const baselineOrigin = 'http://127.0.0.1:' + baselineServer.httpServer.address().port
         for (const [variant, origin] of [['before', baselineOrigin], ['after', currentOrigin]]) {
             await mkdir(join(output, variant), { recursive: true })
-            for (const width of widths) {
-                for (const [name, scenario] of scenarios) {
-                    try {
-                        await scenario(browser, origin, width, capture(variant))
-                    } catch (error) {
-                        failures.push({ variant, name, width, error: String(error) })
+            // Раздельные экземпляры исключают влияние накопленного состояния
+            // растеризации первой сборки на вторую. Сравнение пикселей остаётся строгим.
+            const variantBrowser = await chromium.launch({ executablePath: process.env.WB_QA_BROWSER || undefined })
+            try {
+                for (const width of widths) {
+                    for (const [name, scenario] of scenarios) {
+                        try {
+                            await scenario(variantBrowser, origin, width, capture(variant))
+                        } catch (error) {
+                            failures.push({ variant, name, width, error: String(error) })
+                        }
                     }
                 }
+            } finally {
+                await variantBrowser.close()
             }
         }
         const page = await browser.newPage()

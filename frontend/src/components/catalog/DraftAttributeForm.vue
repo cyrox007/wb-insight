@@ -11,7 +11,7 @@ const props = defineProps({
   offer: { type: Object, default: null },
   blocked: Boolean,
 })
-const emit = defineEmits(['saving', 'saved', 'needs-reload', 'dirty'])
+const emit = defineEmits(['saving', 'saved', 'needs-reload', 'dirty', 'reloaded'])
 const pageSize = 100
 const maxOffset = 10000
 const opened = ref(false)
@@ -45,17 +45,18 @@ const storedOfferRows = ref(null)
 const initial = ref('')
 const conflict = ref(false)
 const comparison = ref(null)
+const snapshotMismatch = 'Данные товара или ТП изменились во время чтения. Обновите данные редактора.'
 let counter = 0
 let definitionOffset = 0
 let request
 const policyConflict = computed(() => props.offer && selected.value && !selected.value.allow_offer_override)
 const dirty = computed(() => ready.value && JSON.stringify(commandValues()) !== initial.value)
-watch(dirty, flag => emit('dirty', flag))
+watch(dirty, flag => emit('dirty', flag), { flush: 'sync' })
 
 function page(data, offset, valid) {
   if (!Array.isArray(data?.items) || data.items.length > pageSize || !data.items.every(valid)
     || data.limit !== pageSize || data.offset !== offset || typeof data.has_more !== 'boolean'
-    || (data.has_more && data.items.length === 0)) throw new Error('Invalid attribute page')
+    || (data.has_more && data.items.length === 0)) throw new Error('Некорректная страница характеристик')
   return data
 }
 
@@ -126,6 +127,22 @@ async function currentVersions(signal) {
   throw new Error('Предложение недоступно')
 }
 
+function sameVersions(expected, actual) {
+  return expected.product === actual.product && expected.offer === actual.offer
+}
+
+async function readConsistently(signal, read, expected = null) {
+  const before = await currentVersions(signal)
+  if (signal.aborted) return null
+  if (expected && !sameVersions(expected, before)) throw new Error(snapshotMismatch)
+  const data = await read()
+  if (signal.aborted) return null
+  const after = await currentVersions(signal)
+  if (signal.aborted) return null
+  if (!sameVersions(before, after)) throw new Error(snapshotMismatch)
+  return { version: after, data }
+}
+
 async function prepareOffer() {
   const signal = startRequest()
   working.value = true
@@ -133,9 +150,7 @@ async function prepareOffer() {
   error.value = ''
   try {
     const productId = props.product.id
-    target.value = await currentVersions(signal)
-    if (signal.aborted) return
-    const [axes, rows] = await Promise.all([
+    const snapshot = await readConsistently(signal, () => Promise.all([
       props.product.kind === 'variable' ? readAll(
         (params, abort) => CatalogServices.listVariantAxes(productId, params, abort),
         signal, row => typeof row?.attribute_id === 'string',
@@ -144,19 +159,23 @@ async function prepareOffer() {
         (params, abort) => CatalogServices.listOfferAttributes(productId, props.offer.id, params, abort),
         signal, row => typeof row?.attribute_id === 'string',
       ),
-    ])
+    ]))
     if (signal.aborted) return
+    const [axes, rows] = snapshot.data
+    target.value = snapshot.version
     axisIds.value = new Set(axes.map(row => row.attribute_id))
     storedOfferRows.value = rows
     legacyIds.value = new Set(rows.map(row => row.attribute_id))
     reviewNeeded.value = false
+    return true
   } catch (failure) {
     if (!signal.aborted) {
       openingFailed.value = true
       request.abort()
       working.value = false
       error.value = [403, 404].includes(failure.response?.status) ? 'Редактирование предложения недоступно.'
-        : 'Не удалось подготовить редактор ТП. Повторите загрузку.'
+        : failure.message === snapshotMismatch ? snapshotMismatch
+          : 'Не удалось подготовить редактор ТП. Повторите загрузку.'
     }
   } finally {
     if (!signal.aborted) working.value = false
@@ -164,11 +183,21 @@ async function prepareOffer() {
 }
 
 async function prepare() {
-  if (props.offer) await prepareOffer()
-  if (!opened.value || openingFailed.value) return
+  if (props.offer && !(await prepareOffer())) return false
+  if (!opened.value || openingFailed.value) return false
   if (definitions.value.length === 0) await moreDefinitions()
+  if (selected.value && available.value.includes(selected.value)) await readSelection()
+  else if (attributeId.value) attributeId.value = ''
   await nextTick()
-  if (opened.value && document.activeElement === document.body) selector.value?.focus()
+  if (!opened.value || request?.signal.aborted) return false
+  if (document.activeElement === document.body) selector.value?.focus()
+  return !error.value && !openingFailed.value
+}
+
+async function retryPrepare() {
+  if (working.value || saving.value || props.blocked) return
+  if (props.offer && dirty.value && !window.confirm('Отменить несохранённые изменения характеристики?')) return
+  if (await prepare() && props.offer) emit('reloaded')
 }
 
 async function open() {
@@ -240,22 +269,22 @@ async function readStoredValues(productId, choice, signal, kind = 'product') {
     if (signal.aborted) return []
     const result = page(data, offset, kind === 'effective' ? validEffectiveAttribute : row => typeof row?.attribute_id === 'string')
     saved.push(...result.items.filter(row => row.attribute_id === choice.id))
-    // The API groups each attribute's positions consecutively. Stop after the chosen group.
+    // API отдаёт позиции одной характеристики подряд; после её группы читать дальше не нужно.
     if (!result.has_more || (saved.length && result.items.at(-1)?.attribute_id !== choice.id)) break
     offset += pageSize
-    if (offset > maxOffset) throw new Error('Saved attributes exceed the readable range')
+    if (offset > maxOffset) throw new Error('Сохранённые характеристики выходят за пределы доступного диапазона')
   } while (true)
   return storedValues(saved, choice)
 }
 
 function storedValues(saved, choice) {
   const hasOptions = ['enum', 'color'].includes(choice.type)
-  if (saved.length > 100 || (!choice.multiple && saved.length > 1)) throw new Error('Unsupported value count')
+  if (saved.length > 100 || (!choice.multiple && saved.length > 1)) throw new Error('Недопустимое количество сохранённых значений')
   return saved.map((row, position) => {
-    if (row.type !== choice.type || row.position !== position) throw new Error('Invalid stored attribute')
+    if (row.type !== choice.type || row.position !== position) throw new Error('Некорректная сохранённая характеристика')
     const namedOption = hasOptions && typeof row.value?.id === 'string' && typeof row.value?.label === 'string'
     if (!namedOption && (row.type === 'boolean' ? typeof row.value !== 'boolean'
-      : row.type === 'enum' || typeof row.value !== 'string')) throw new Error('Invalid stored attribute value')
+      : row.type === 'enum' || typeof row.value !== 'string')) throw new Error('Некорректное сохранённое значение характеристики')
     return namedOption ? { value: 'option:' + row.value.id, label: row.value.label } : { value: row.value }
   })
 }
@@ -278,20 +307,31 @@ async function readSelection() {
   const signal = startRequest()
   working.value = true
   try {
-    if (usesOptions.value) await readOptions(choice.id, signal)
+    const read = async () => {
+      if (usesOptions.value) await readOptions(choice.id, signal)
+      if (signal.aborted) return null
+      return Promise.all([
+        readStoredValues(props.product.id, choice, signal, props.offer ? 'offer-cache' : 'product'),
+        props.offer ? readStoredValues(props.product.id, choice, signal) : [],
+      ])
+    }
+    const snapshot = props.offer ? await readConsistently(signal, read, target.value) : null
+    const data = props.offer ? snapshot?.data : await read()
     if (signal.aborted) return
-    const [saved, parent] = await Promise.all([
-      readStoredValues(props.product.id, choice, signal, props.offer ? 'offer-cache' : 'product'),
-      props.offer ? readStoredValues(props.product.id, choice, signal) : [],
-    ])
-    if (signal.aborted) return
+    const [saved, parent] = data
     inherited.value = parent
     saved.forEach(addRow)
     loadedVersion.value = originVersion
     initial.value = JSON.stringify(commandValues())
     ready.value = true
-  } catch {
-    if (!signal.aborted) error.value = 'Не удалось прочитать сохранённые значения. Повторите загрузку.'
+  } catch (failure) {
+    if (signal.aborted) return
+    if (failure.message === snapshotMismatch) {
+      openingFailed.value = true
+      error.value = snapshotMismatch
+    } else {
+      error.value = 'Не удалось прочитать сохранённые значения. Повторите загрузку.'
+    }
   } finally {
     if (!signal.aborted) working.value = false
   }
@@ -327,20 +367,13 @@ async function compareWithServer() {
   error.value = ''
   comparison.value = null
   try {
-    const version = await currentVersions(signal)
-    if (signal.aborted) return
-    if ((!props.offer && version.product <= loadedVersion.value)
-      || (props.offer && version.product === target.value.product && version.offer === loadedVersion.value)) {
-      throw new Error('Версия не изменилась')
-    }
-    const [saved, effective] = await Promise.all([
+    const snapshot = await readConsistently(signal, () => Promise.all([
       readStoredValues(id, choice, signal, props.offer ? 'offer' : 'product'),
       props.offer ? readStoredValues(id, choice, signal, 'effective') : [],
-    ])
+    ]))
     if (signal.aborted) return
-    const check = await currentVersions(signal)
-    if (signal.aborted) return
-    if (check.product !== version.product || check.offer !== version.offer) throw new Error('Версии изменились')
+    if (!props.offer && snapshot.version.product <= loadedVersion.value) throw new Error('Версия не изменилась')
+    const [saved, effective] = snapshot.data
     comparison.value = {
       local: rows.value.map(comparisonLabel),
       remote: saved.map(comparisonLabel),
@@ -464,7 +497,7 @@ onBeforeUnmount(() => request?.abort())
           {{ definitions.length ? 'Ещё характеристики' : 'Загрузить характеристики' }}
         </BaseButton>
         <p v-if="!definitions.length && !definitionsMore && !working">В справочнике пока нет характеристик.</p>
-        <BaseButton v-if="openingFailed" variant="outline" @click="prepare">Повторить загрузку редактора</BaseButton>
+        <BaseButton v-if="openingFailed" variant="outline" :disabled="working || blocked" @click="retryPrepare">Повторить загрузку редактора</BaseButton>
         <p v-if="offer && !available.length && !definitionsMore && !working">Нет обычных характеристик, доступных для изменения.</p>
         <p v-if="offer && dirty" role="status">Есть несохранённые изменения.</p>
         <p v-if="working" role="status">Загрузка характеристик…</p>
@@ -489,7 +522,7 @@ onBeforeUnmount(() => request?.abort())
           </dl>
           <p>Чтобы снова редактировать, {{ offer ? 'закройте и откройте редактор ТП' : 'закройте и откройте сведения о черновике' }}. Текущие правки не перенесутся.</p>
         </div>
-        <BaseButton v-if="selected && !ready && !working && !blocked" variant="outline" @click="readSelection">
+        <BaseButton v-if="selected && !ready && !working && !blocked && !openingFailed" variant="outline" @click="readSelection">
           Повторить загрузку значений
         </BaseButton>
         <fieldset v-if="selected && ready" :disabled="working || saving || blocked">

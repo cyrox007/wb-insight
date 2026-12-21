@@ -27,12 +27,19 @@ try {
       const offers = [1, 2].map(n => ({ id: 'sku' + n, sku: 'SKU-' + n, product_id: 'card', status: 'draft', version: 2 }))
       const inherited = { material: ['Хлопок'], density: ['180'], packages: ['А', 'Б'] }
       const explicit = { sku1: { density: ['220'], former: ['Историческое'], size: [axisOption] }, sku2: {} }
+      if (width === 768) delete explicit.sku1.density
       const reads = []
+      const catalogEndpoints = []
       const puts = []
       const unexpected = []
       let conflict = ''
       let failRead = false
+      let failEffective = false
+      let holdExplicit = null
       let duringRead = false
+      let mutateDuringPrepare = false
+      let mutateDuringSelection = false
+      let failWrite = false
       let hold = null
       const summary = (values, id, type) => values.map((value, position) => {
         const d = definitions.find(row => row.id === id)
@@ -45,6 +52,7 @@ try {
         if (url.origin !== origin) return route.abort()
         if (!url.pathname.startsWith('/api/')) return route.continue()
         const endpoint = request.method() + ' ' + url.pathname
+        if (url.pathname.startsWith('/api/catalog/')) catalogEndpoints.push(endpoint)
         const page = list => {
           const limit = Number(url.searchParams.get('limit'))
           const offset = Number(url.searchParams.get('offset'))
@@ -66,8 +74,14 @@ try {
           return route.fulfill({ json: fixture })
         }
         if (endpoint === 'GET ' + base + '/offers') return page(offers)
-        if (endpoint === 'GET ' + base + '/variant-axes') return page([{ attribute_id: 'size' }])
-        if (endpoint === 'GET ' + base + '/attributes') return page(rows(inherited))
+        if (endpoint === 'GET ' + base + '/variant-axes') {
+          if (mutateDuringPrepare) { fixture.version++; mutateDuringPrepare = false }
+          return page([{ attribute_id: 'size' }])
+        }
+        if (endpoint === 'GET ' + base + '/attributes') {
+          if (mutateDuringSelection) { offers[0].version++; mutateDuringSelection = false }
+          return page(rows(inherited))
+        }
         if (endpoint === 'GET /api/catalog/attributes') return page(definitions)
         if (endpoint.endsWith('/surface/options')) return page([surface])
         if (endpoint.endsWith('/shade/options')) return page([])
@@ -79,19 +93,31 @@ try {
               duringRead = false
               fixture.version++
             }
-            return page(rows(explicit[id]))
+            const result = rows(explicit[id])
+            if (holdExplicit && id === 'sku1') {
+              const pending = holdExplicit
+              holdExplicit = null
+              await pending
+              if (request.failure()) return
+            }
+            return page(result).catch(() => {})
           }
           if (resource === 'effective-attributes') {
-            if (hold && id === 'sku1') await hold
-            if (request.failure()) return
-            return page(Object.keys({ ...inherited, ...explicit[id] }).flatMap(key => {
+            if (failEffective && id === 'sku1') {
+              failEffective = false
+              return route.fulfill({ status: 503 })
+            }
+            const result = Object.keys({ ...inherited, ...explicit[id] }).flatMap(key => {
               const own = Object.hasOwn(explicit[id], key)
               const values = own ? explicit[id][key] : inherited[key]
               const allowed = key !== 'size' && definitions.find(row => row.id === key).allow_offer_override
               return summary(values, key, {
                 source: own ? 'offer' : 'product', allow_offer_override: allowed, policy_conflict: key === 'former',
               })
-            })).catch(() => {})
+            })
+            if (hold && id === 'sku1') await hold
+            if (request.failure()) return
+            return page(result).catch(() => {})
           }
         }
         if (endpoint.startsWith('PUT ' + base + '/offers/')) {
@@ -99,6 +125,7 @@ try {
           const offered = offers.find(row => row.id === id)
           const data = request.postDataJSON()
           puts.push({ id, attr, ...data })
+          if (failWrite) { failWrite = false; return route.abort('failed') }
           if (conflict === 'product') { fixture.version++; conflict = '' }
           if (conflict === 'offer') { offered.version++; conflict = '' }
           if (data.expected_version !== offered.version || data.expected_product_version !== fixture.version) {
@@ -125,7 +152,7 @@ try {
       assert.equal(reads.length, 0)
       await opener(1).press('Enter')
       const effective = n => browserPage.getByRole('region', { name: 'Итоговые характеристики ТП: SKU-' + n })
-      await expect(effective(1)).toContainText('220 г/м²')
+      await expect(effective(1)).toContainText(width === 768 ? '180 г/м²' : '220 г/м²')
       await expect(effective(1)).toContainText('Конфликт политики')
       await expect(effective(1)).toContainText('Наследуется от товара')
       const editor = browserPage.getByRole('region', { name: 'Редактирование характеристик ТП: SKU-1' })
@@ -228,6 +255,204 @@ try {
         await expect(effective(2)).toContainText('180 г/м²')
         await expect(effective(2)).not.toContainText('333')
         assert.equal(explicit.sku2.density, undefined)
+      }
+      if (width === 768) {
+        const reloadEditor = editor.getByRole('button', { name: 'Повторить загрузку редактора' })
+        const explicitList = browserPage.getByRole('region', { name: 'Характеристики ТП: SKU-1', exact: true })
+        const showExplicit = explicitList.getByRole('button', { name: 'Показать характеристики ТП', exact: true })
+        const catalogueList = 'GET /api/catalog/products'
+        const mismatch = 'Данные товара или ТП изменились во время чтения.'
+        const selected = editor.getByRole('group', { name: 'Индивидуальные значения ТП' })
+        const readCount = (from, offer, resource) => reads.slice(from).filter(
+          ([id, kind]) => id === offer && kind === resource,
+        ).length
+        const assertOnlyCurrentOffer = (from, httpFrom) => {
+          assert(reads.slice(from).every(([id]) => id === 'sku1'), 'Перезагрузка затронула соседние ТП')
+          assert(!catalogEndpoints.slice(httpFrom).includes(catalogueList), 'Перезагрузка запросила весь каталог')
+          assert.equal(puts.length, 0, 'Чтение не должно сохранять изменения')
+        }
+
+        // Изменение родительского значения в другой сессии. Переход на выбранную
+        // характеристику выявляет устаревшую версию; неоткрытый список остаётся ленивым.
+        await pick('active')
+        inherited.density = ['190']
+        fixture.version++
+        await attribute.selectOption('density')
+        await expect(editor).toContainText(mismatch)
+        const beforeFailed = reads.length
+        failRead = true
+        await reloadEditor.click()
+        await expect(editor).toContainText('Не удалось подготовить редактор ТП.')
+        assert.equal(readCount(beforeFailed, 'sku1', 'effective-attributes'), 0)
+        assert.equal(puts.length, 0)
+
+        let readFrom = reads.length
+        let httpFrom = catalogEndpoints.length
+        await reloadEditor.click()
+        await expect(editor).toContainText('Значение товара: 190')
+        await expect(effective(1)).toContainText('190 г/м²')
+        await expect(effective(1)).not.toContainText('180 г/м²')
+        await expect(attribute).toHaveValue('density')
+        await expect(attribute).toBeFocused()
+        await expect(showExplicit).toBeVisible()
+        assert.equal(readCount(readFrom, 'sku1', 'attributes'), 1, 'Только редактор читает сохранённые значения')
+        assert.equal(readCount(readFrom, 'sku1', 'effective-attributes'), 1)
+        assertOnlyCurrentOffer(readFrom, httpFrom)
+
+        // Первый запрос явных значений уже ушёл. Пока он в работе, на сервере
+        // записано новое значение и версия; повторное чтение должно отменить старое.
+        let releaseExplicit
+        holdExplicit = new Promise(resolve => { releaseExplicit = resolve })
+        const beforeExplicit = reads.length
+        await showExplicit.click()
+        await expect.poll(() => readCount(beforeExplicit, 'sku1', 'attributes')).toBe(1)
+        explicit.sku1.density = ['231']
+        offers[0].version++
+        await attribute.selectOption('active')
+        await expect(editor).toContainText(mismatch)
+        const cancelledExplicit = browserPage.waitForEvent('requestfailed', request => request.url().includes('sku1/attributes'))
+        readFrom = reads.length
+        httpFrom = catalogEndpoints.length
+        try {
+          await reloadEditor.click()
+          await cancelledExplicit
+        } finally {
+          releaseExplicit()
+        }
+        await expect(selected).toBeVisible()
+        await expect(effective(1)).toContainText('231 г/м²')
+        await expect(explicitList).toContainText('231 г/м²')
+        assert.equal(readCount(readFrom, 'sku1', 'attributes'), 2, 'Редактор и ранее открытый список перечитали значения')
+        assertOnlyCurrentOffer(readFrom, httpFrom)
+        await pick('density')
+        await expect(row()).toHaveValue('231')
+
+        // Неподтверждённое обновление списка не выдаёт старую строку за свежую.
+        explicit.sku1.density = ['238']
+        offers[0].version++
+        await attribute.selectOption('active')
+        await expect(editor).toContainText(mismatch)
+        failEffective = true
+        await reloadEditor.click()
+        await expect(selected).toBeVisible()
+        await expect(effective(1)).toContainText('Не удалось прочитать итоговые характеристики')
+        await expect(effective(1)).not.toContainText('231 г/м²')
+        await expect(explicitList).toContainText('238 г/м²')
+        await effective(1).getByRole('button', { name: 'Повторить', exact: true }).click()
+        await expect(effective(1)).toContainText('238 г/м²')
+        assert.equal(puts.length, 0)
+
+        // Повторная загрузка нужна и при ошибке прочтения без смены версий:
+        // это явное чтение, оно не делает PUT и не грузит соседние ТП.
+        await pick('density')
+        await editor.getByRole('button', { name: 'Закрыть редактор характеристики' }).click()
+        failRead = true
+        await editor.getByRole('button', { name: 'Изменить характеристику ТП' }).click()
+        await expect(editor).toContainText('Не удалось подготовить редактор ТП.')
+        readFrom = reads.length
+        httpFrom = catalogEndpoints.length
+        await reloadEditor.click()
+        await expect.poll(() => readCount(readFrom, 'sku1', 'effective-attributes')).toBe(1)
+        await expect(effective(1)).toContainText('238 г/м²')
+        assertOnlyCurrentOffer(readFrom, httpFrom)
+
+        // Держим именно обновление итогов после повторной загрузки редактора;
+        // после быстрого перехода к другому SKU первый запрос отменяется.
+        await pick('density')
+        explicit.sku1.density = ['244']
+        offers[0].version++
+        await attribute.selectOption('active')
+        await expect(editor).toContainText(mismatch)
+        let releaseEffective
+        hold = new Promise(resolve => { releaseEffective = resolve })
+        readFrom = reads.length
+        httpFrom = catalogEndpoints.length
+        try {
+          await reloadEditor.click()
+          await expect.poll(() => readCount(readFrom, 'sku1', 'effective-attributes')).toBe(1)
+          await expect(selected).toBeVisible()
+          assertOnlyCurrentOffer(readFrom, httpFrom)
+          const cancelledEffective = browserPage.waitForEvent(
+            'requestfailed', request => request.url().includes('sku1/effective-attributes'),
+          )
+          await opener(2).click()
+          await cancelledEffective
+        } finally {
+          hold = null
+          releaseEffective()
+        }
+        await expect(effective(1)).toHaveCount(0)
+        await expect(effective(2)).toContainText('190 г/м²')
+        await expect(effective(2)).not.toContainText('244')
+        assert.equal(puts.length, 0)
+      }
+      if ([390, 1280].includes(width)) {
+        const go = path => browserPage.evaluate(path => document.querySelector('#app').__vue_app__.config.globalProperties.$router.push(path), path)
+        const profile = '/dashboard/profile'
+        const catalog = '/dashboard/catalog'
+        const close = () => editor.getByRole('button', { name: 'Закрыть редактор характеристики' }).click()
+        if (width === 1280) await close()
+        await go(profile)
+        await go(catalog)
+        await go(profile)
+        await browserPage.evaluate(() => history.back())
+        await expect(browserPage).toHaveURL(origin + catalog)
+        await browserPage.getByRole('button', { name: /Сведения о черновике: Группа для проверки/ }).click()
+        await browserPage.getByRole('button', { name: 'Показать SKU' }).click()
+        await opener(1).click()
+        const open = () => editor.getByRole('button', { name: 'Изменить характеристику ТП' }).click()
+        const reloadEditor = () => editor.getByRole('button', { name: 'Повторить загрузку редактора' }).click()
+        const before = puts.length
+        mutateDuringPrepare = true
+        await open()
+        await expect(editor).toContainText('Данные товара или ТП изменились во время чтения.')
+        await expect(attribute).toBeDisabled()
+        await expect(editor.getByRole('button', { name: 'Сохранить характеристику' })).toHaveCount(0)
+        await reloadEditor()
+        mutateDuringSelection = true
+        await attribute.selectOption('density')
+        await expect(editor).toContainText('Данные товара или ТП изменились во время чтения.')
+        await expect(editor).not.toContainText('Значение товара:')
+        assert.equal(puts.length, before)
+        await reloadEditor()
+        await expect(editor).toContainText('Значение товара: 180')
+        await row().fill('251')
+        const cancelNavigation = async action => {
+          const prompt = browserPage.waitForEvent('dialog')
+          const leaving = action()
+          const dialog = await prompt
+          assert.match(dialog.message(), /несохранённые изменения ТП/)
+          await dialog.dismiss()
+          await leaving
+          await expect(browserPage).toHaveURL(origin + catalog)
+          await expect(row()).toHaveValue('251')
+        }
+        await cancelNavigation(() => go(profile))
+        await cancelNavigation(() => browserPage.evaluate(() => history.back()))
+        await cancelNavigation(() => browserPage.evaluate(() => history.forward()))
+        await cancelNavigation(() => opener(2).click())
+
+        const unloadIsBlocked = () => browserPage.evaluate(() =>
+          !window.dispatchEvent(new Event('beforeunload', { cancelable: true })))
+        assert.equal(await unloadIsBlocked(), true)
+
+        // Ревизия соседнего SKU не меняет версию редактируемого предложения или товара.
+        offers[1].version++
+        await submit()
+        await expect(editor).toContainText('Характеристика сохранена.')
+        assert.equal(puts.length, before + 1)
+        assert.equal(await unloadIsBlocked(), false)
+        await submit()
+        assert.equal(puts.length, before + 1)
+
+        await row().fill('252')
+        failWrite = true
+        await submit()
+        await expect(editor).toContainText('Не удалось подтвердить сохранение.')
+        await expect(row()).toHaveValue('252')
+        await expect(editor.getByRole('button', { name: 'Сохранить характеристику' })).toBeDisabled()
+        assert.equal(await unloadIsBlocked(), true)
+        assert.equal(puts.length, before + 2)
       }
       assert.deepEqual(unexpected, [])
       console.log(width + ' px: просмотр/редактирование ТП; без переполнения и лишних сетевых запросов')

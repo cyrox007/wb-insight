@@ -1,5 +1,6 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { onBeforeRouteLeave } from 'vue-router'
 import CatalogServices from '@/API/Dashboard/CatalogServices.js'
 import DraftRecordList from '@/components/catalog/DraftRecordList.vue'
 import DraftAttributeForm from '@/components/catalog/DraftAttributeForm.vue'
@@ -73,6 +74,19 @@ const lifecycleSaving = ref(false)
 const attributeSaving = ref(false)
 const openedOfferId = ref('')
 const offerDirty = ref(false)
+
+function warnBeforeUnload(event) {
+  event.preventDefault()
+  event.returnValue = true
+}
+
+watch(offerDirty, dirty => {
+  // Подписка нужна только при правках: постоянный обработчик мешает кешу переходов.
+  if (dirty) window.addEventListener('beforeunload', warnBeforeUnload)
+  else window.removeEventListener('beforeunload', warnBeforeUnload)
+}, { flush: 'sync' })
+
+onBeforeRouteLeave(() => !attributeSaving.value && confirmDiscardOfferChanges())
 const offerRevisions = ref({})
 const offerOpener = ref(null)
 const draftBusy = computed(() => lifecycleSaving.value || attributeSaving.value)
@@ -262,9 +276,12 @@ function toggleOffer(offer, event) {
   offerOpener.value = wasOpen ? null : event.currentTarget
 }
 
+function confirmDiscardOfferChanges() {
+  return !offerDirty.value || window.confirm('Отменить несохранённые изменения ТП?')
+}
+
 function discardOfferChanges() {
-  if (!offerDirty.value) return true
-  if (!window.confirm('Отменить несохранённые изменения ТП?')) return false
+  if (!confirmDiscardOfferChanges()) return false
   offerDirty.value = false
   return true
 }
@@ -275,9 +292,14 @@ function beforeOfferPage() {
   return true
 }
 
+function refreshOfferAttributes(offer) {
+  if (openedOfferId.value !== offer.id || draftDetails.value?.id !== offer.product_id) return
+  offerRevisions.value[offer.id] = (offerRevisions.value[offer.id] ?? 0) + 1
+}
+
 function savedOfferAttribute(offer) {
   offerDirty.value = false
-  offerRevisions.value[offer.id] = (offerRevisions.value[offer.id] ?? 0) + 1
+  refreshOfferAttributes(offer)
   draftPreview.value = null
   previewType.value = ''
 }
@@ -358,8 +380,9 @@ watch(canOpenDraft, (allowed) => {
   }
 }, { flush: 'sync' })
 
-async function load(nextOffset, { refreshProfile = false, restoreFocus = false } = {}) {
+async function load(nextOffset, { refreshProfile = false, restoreFocus = false, filters } = {}) {
   if (draftBusy.value || !discardOfferChanges()) return
+  if (filters) appliedFilters = filters
   const hadFocus = restoreFocus && pageRoot.value?.contains(document.activeElement)
   request?.abort()
   closeDraft()
@@ -395,8 +418,7 @@ async function load(nextOffset, { refreshProfile = false, restoreFocus = false }
       loading.value = false
       if (hadFocus) {
         await nextTick()
-        // A disabled or replaced control may have dropped focus. Do not steal it
-        // if the user has already moved to something else during the request.
+        // Вернуть потерянный фокус, только если пользователь ещё не перенёс его сам.
         if (request === current && !current.signal.aborted && document.activeElement === document.body) {
           const target = results.value ?? pageTitle.value
           target?.focus()
@@ -407,17 +429,17 @@ async function load(nextOffset, { refreshProfile = false, restoreFocus = false }
 }
 
 function applyFilters() {
-  if (draftBusy.value || !discardOfferChanges()) return
-  appliedFilters = {
+  const filters = {
     status: status.value,
     ...(kind.value ? { kind: kind.value } : {}),
     ...(query.value.trim() ? { q: query.value.trim() } : {}),
   }
-  return load(0, { restoreFocus: true })
+  return load(0, { restoreFocus: true, filters })
 }
 
 onMounted(() => load(0, { refreshProfile: true }))
 onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', warnBeforeUnload)
   request?.abort()
   closeDraft()
 })
@@ -553,6 +575,7 @@ onBeforeUnmount(() => {
                           @saving="attributeSaving = $event"
                           @dirty="offerDirty = $event"
                           @saved="savedOfferAttribute"
+                          @reloaded="refreshOfferAttributes(offer)"
                         />
                         <BaseButton variant="outline" :disabled="draftBusy" @click="closeOffer">Закрыть итоговые характеристики</BaseButton>
                       </div>
