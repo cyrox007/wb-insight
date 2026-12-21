@@ -147,9 +147,9 @@ jobs:
       - name: Install API dependencies
         run: pip install -r ../backend/requirements.txt
 
-      - name: Проверка шести разделов демо на FastAPI и тестовой PostgreSQL
+      - name: Сквозная проверка демо и редактора ТП на FastAPI и PostgreSQL
         working-directory: .
-        timeout-minutes: 3
+        timeout-minutes: 5
         env:
           APP_ENV: test
           ALLOW_DEMO_SEED: 'true'
@@ -161,6 +161,11 @@ jobs:
           REDIS_URL: redis://127.0.0.1:1/0
           SBER_ACQUIRING_ENABLED: 'false'
           WB_DEMO_BROWSER_API: http://127.0.0.1:19589
+          WB_OFFER_BROWSER_API: http://127.0.0.1:19589
+          WB_OFFER_QA_EMAIL: pim11-offer-qa@example.com
+          WB_OFFER_EVIDENCE: ${{ runner.temp }}/offer-editor-real
+          CATALOG_DRAFT_WRITE_ENABLED: 'true'
+          CATALOG_READ_ENABLED: 'true'
         run: |
           set -euo pipefail
           export PYTHONPATH="$PWD/backend:$PWD"
@@ -197,6 +202,22 @@ jobs:
           PYTHON
 
           npm --prefix frontend run check:demo-browser
+
+          export WB_OFFER_QA_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(24))')"
+          python backend/tests/seed_offer_editor_browser.py seed
+          python backend/tests/seed_offer_editor_browser.py snapshot > "$RUNNER_TEMP/offer-editor-before.json"
+          (cd frontend && node scripts/check-offer-attribute-editor-real.mjs)
+          python backend/tests/seed_offer_editor_browser.py snapshot > "$RUNNER_TEMP/offer-editor-after.json"
+          cmp "$RUNNER_TEMP/offer-editor-before.json" "$RUNNER_TEMP/offer-editor-after.json"
+          echo "Цены и остатки синтетического продавца не изменились."
+
+      - name: Результаты сквозной проверки редактора ТП
+        uses: actions/upload-artifact@v4
+        with:
+          name: wb-offer-editor-real
+          path: ${{ runner.temp }}/offer-editor-real/
+          if-no-files-found: error
+          retention-days: 10
 
       - name: Подготовка исходной сборки до декомпозиции #261
         timeout-minutes: 5
