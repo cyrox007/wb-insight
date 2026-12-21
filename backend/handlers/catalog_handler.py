@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.dependencies import get_db_session
@@ -75,6 +76,16 @@ async def _catalog_actor(
     return await _catalog_actor_with_limits(
         request, session, catalog_write_limit_types(),
     )
+
+
+async def _catalog_preview_actor(
+    request: Request,
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+) -> UUID:
+    # Первый запрос этой сессии: PostgreSQL фиксирует единый снимок чтения,
+    # не блокируя обновления и не меняя режим других маршрутов.
+    await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+    return await _catalog_actor(request, session)
 
 
 async def _catalog_list_actor(
@@ -414,7 +425,7 @@ async def preview_variant_axes(
     product_id: UUID,
     payload: CatalogVariantAxesProposal,
     response: Response,
-    owner_id: UUID = Depends(_catalog_actor),
+    owner_id: UUID = Depends(_catalog_preview_actor),
     session: AsyncSession = Depends(get_db_session, scope="function"),
 ):
     try:

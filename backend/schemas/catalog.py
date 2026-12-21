@@ -298,7 +298,9 @@ class CatalogVariantAxesPreview(BaseModel):
     reordered: bool
     product_version: int
     offers: list[CatalogVariantAxisOfferImpact]
+    archived_offers: list[CatalogVariantAxisOfferImpact]
     conflicts: list[CatalogVariantAxesConflict]
+    warnings: list[CatalogVariantAxesConflict]
     preview_token: str
     can_apply: bool
     unchecked_dependencies: list[str]

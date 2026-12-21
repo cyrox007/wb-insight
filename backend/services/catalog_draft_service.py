@@ -17,6 +17,7 @@ from sqlalchemy.orm import aliased
 from models.catalog import (
     CatalogAttributeDefinition, CatalogAttributeOption, CatalogOffer, CatalogOfferAttributeValue,
     CatalogOfferRevision, CatalogProduct, CatalogProductAttributeValue, CatalogProductRevision, CatalogProductVariantAxis,
+    CatalogVariantAxisReceipt,
 )
 from models.subscription_model import SubscriptionStatus
 from models.users_model import User
@@ -1309,17 +1310,24 @@ def _axis_scope(statement, lock):
     return statement.with_for_update().execution_options(populate_existing=True) if lock else statement
 
 
-async def _axis_product(session, owner_id, product_id, lock):
+def _require_axis_product_editable(product):
+    if product.deleted_at is not None or product.kind != "variable" or product.status not in ("draft", "active"):
+        raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
+
+
+async def _axis_product(session, owner_id, product_id, lock, *, lookup_receipt=False):
     await _require_active_seller(session, owner_id, lock=lock)
     product = await session.scalar(_axis_scope(
-        _own_products(owner_id).where(CatalogProduct.id == product_id, CatalogProduct.kind == "variable"), lock,
+        select(CatalogProduct).where(CatalogProduct.user_id == owner_id, CatalogProduct.id == product_id), lock,
     ))
-    if product is None or product.status not in ("draft", "active"):
+    if product is None:
         raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
+    if not lookup_receipt:
+        _require_axis_product_editable(product)
     return product
 
 
-async def _axis_context(session, product, proposed_ids, assignments, lock):
+async def _axis_context(session, product, proposed_ids, assignments, lock, *, archived=False):
     axis, offer, definition, value, option = (
         CatalogProductVariantAxis, CatalogOffer, CatalogAttributeDefinition,
         CatalogOfferAttributeValue, CatalogAttributeOption,
@@ -1332,10 +1340,10 @@ async def _axis_context(session, product, proposed_ids, assignments, lock):
     attributes = set(current_ids).union(proposed_ids)
     offers = list(await session.scalars(_axis_scope(
         select(offer).filter_by(**owned_product)
-        .where(offer.deleted_at.is_(None), offer.status.in_(("draft", "active")))
+        .where(offer.deleted_at.is_(None), offer.status.in_(("archived",) if archived else ("draft", "active")))
         .order_by(offer.id).limit(_MAX_AXIS_OFFERS + 1), lock,
     )))
-    if len(previous) > _MAX_AXIS_COUNT or len(offers) > _MAX_AXIS_OFFERS:
+    if len(previous) > _MAX_AXIS_COUNT or (not archived and len(offers) > _MAX_AXIS_OFFERS):
         raise CatalogDraftError("INVALID_VARIANT_AXES", "Группа превышает предел одной операции")
     definitions = {d.id: d for d in await session.scalars(_axis_scope(
         select(definition).filter_by(user_id=product.user_id).where(definition.id.in_(attributes))
@@ -1518,6 +1526,40 @@ def _axis_build_preview(product, attribute_ids, assignments, context):
     ), axes, changes
 
 
+def _axis_archived_preview(axes, archive_context, live_preview):
+    previous, offers, definitions, rows, options = archive_context
+    if not offers:
+        return [], []
+    items, warnings = [], []
+    if len(offers) > _MAX_AXIS_OFFERS:
+        warnings.append(_axis_issue("ARCHIVED_OFFERS_TRUNCATED", "Показаны первые 100 архивных предложений",
+                                    blocking=False))
+    removed = set(live_preview["removed_axis_ids"])
+    signatures = {}
+    for item in live_preview["offers"]:
+        if item["proposed_signature"] is not None:
+            signatures.setdefault(item["proposed_signature"], []).append((item["offer_id"], False))
+    for offer in offers[:_MAX_AXIS_OFFERS]:
+        item, issues, _ = _axis_offer_preview(offer, previous, axes, definitions, rows, options, {})
+        items.append(item)
+        warnings.extend(issue | {"blocking": False} for issue in issues)
+        for attribute_id in sorted(removed):
+            if rows.get((offer.id, attribute_id)) and not definitions[attribute_id].allow_offer_override:
+                warnings.append(_axis_issue(
+                    "OFFER_OVERRIDE_POLICY_CONFLICT", "При восстановлении сохранённое значение требует разрешения",
+                    attribute_id=attribute_id, offer_ids=[offer.id], blocking=False,
+                ))
+        if item["proposed_signature"] is not None:
+            signatures.setdefault(item["proposed_signature"], []).append((offer.id, True))
+    for matches in signatures.values():
+        if len(matches) > 1 and any(archived for _, archived in matches):
+            warnings.append(_axis_issue(
+                "DUPLICATE_VARIANT_COMBINATION", "При восстановлении возможен конфликт комбинаций",
+                offer_ids=[offer_id for offer_id, _ in matches], blocking=False,
+            ))
+    return items, warnings
+
+
 async def preview_catalog_variant_axes(
     session: AsyncSession, *, owner_id: UUID, product_id: UUID, attribute_ids: list[UUID],
     offer_values: list[tuple],
@@ -1527,11 +1569,17 @@ async def preview_catalog_variant_axes(
     with session.no_autoflush:
         product = await _axis_product(session, owner_id, product_id, False)
         context = await _axis_context(session, product, attribute_ids, assignments, False)
-    preview, _, _ = _axis_build_preview(product, attribute_ids, assignments, context)
+        archived = await _axis_context(session, product, attribute_ids, {}, False, archived=True)
+    preview, axes, _ = _axis_build_preview(product, attribute_ids, assignments, context)
+    preview["archived_offers"], preview["warnings"] = _axis_archived_preview(axes, archived, preview)
     return preview
 
 
 async def _axis_previous_receipt(session, product, idempotency_key, command_digest):
+    saved = await session.get(CatalogVariantAxisReceipt, (product.user_id, product.id, idempotency_key))
+    if saved is not None:
+        return _axis_replay(saved.command_digest, command_digest, saved.result)
+    # Действующие квитанции из неизменяемой истории остаются пригодны после обновления.
     revision = CatalogProductRevision
     receipt = await session.scalar(select(revision.snapshot["variant_axis_change"]).where(
         revision.user_id == product.user_id, revision.product_id == product.id, revision.action == _AXIS_CHANGE_ACTION,
@@ -1539,9 +1587,12 @@ async def _axis_previous_receipt(session, product, idempotency_key, command_dige
     ))
     if receipt is None:
         return None
-    if receipt["command_digest"] != command_digest:
+    return _axis_replay(receipt["command_digest"], command_digest, receipt["result"])
+
+
+def _axis_replay(saved_digest, command_digest, result):
+    if saved_digest != command_digest:
         raise CatalogDraftError("IDEMPOTENCY_CONFLICT", "Ключ уже использован для другого изменения осей")
-    result = receipt["result"]
     return dict(product_version=result["product_version"], axis_ids=[UUID(value) for value in result["axis_ids"]],
                 changed_offer_ids=[UUID(value) for value in result["changed_offer_ids"]], replayed=True)
 
@@ -1628,19 +1679,27 @@ async def apply_catalog_variant_axes(
     try:
         async with session.begin_nested():
             # Текущий продавец → товар → предложения в порядке UUID → справочник и значения.
-            product = await _axis_product(session, owner_id, product_id, True)
+            product = await _axis_product(session, owner_id, product_id, True, lookup_receipt=True)
             replay = await _axis_previous_receipt(session, product, idempotency_key, command_digest)
             if replay is not None:
                 return replay
+            _require_axis_product_editable(product)
             context = await _axis_context(session, product, attribute_ids, assignments, True)
             preview, axes, changes = _axis_build_preview(product, attribute_ids, assignments, context)
             if preview["preview_token"] != preview_token:
                 raise CatalogDraftError("VERSION_CONFLICT", "Каталог изменился, повторите предпросмотр", product.version)
             if not preview["can_apply"]:
                 raise CatalogDraftError("AXIS_CHANGE_CONFLICT", "Сначала устраните конфликты предпросмотра")
-            return await _axis_save_changes(
+            result = await _axis_save_changes(
                 session, product, request_id, idempotency_key, command_digest, preview, axes, context, changes,
             )
+            session.add(CatalogVariantAxisReceipt(
+                user_id=owner_id, product_id=product.id, idempotency_key=idempotency_key, command_digest=command_digest,
+                result=dict(product_version=result["product_version"], axis_ids=[str(v) for v in result["axis_ids"]],
+                            changed_offer_ids=[str(v) for v in result["changed_offer_ids"]]),
+            ))
+            await session.flush()
+            return result
     except IntegrityError as exc:
         if _catalog_constraint_name(exc) in ("uq_catalog_offers_active_variant_signature", "uq_catalog_pva_position"):
             raise CatalogDraftError("VERSION_CONFLICT", "Комбинации изменились, повторите предпросмотр") from None

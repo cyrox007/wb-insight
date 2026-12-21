@@ -419,3 +419,56 @@ async def test_axis_noop_receipt_replays_after_catalog_change_without_revisions(
     replay = _ok(await group.confirm(request, preview, key=key))
     assert replay == {**initial, "replayed": True}
     assert (await group.confirm(reordered, new_preview, key=key)).status_code == 409
+
+
+async def test_axis_noop_key_serializes_identical_and_different_commands(group):
+    request = group.body(["color", "size"])
+    next_request = group.body(["size", "color"])
+    preview = _ok(await group.preview(request))
+    next_preview = _ok(await group.preview(next_request))
+    key = uuid4()
+    before = await group.snapshot()
+    replies = await asyncio.gather(*(group.confirm(request, preview, key=key) for _ in range(2)))
+    assert sorted(_ok(reply)["replayed"] for reply in replies) == [False, True]
+    assert await group.snapshot() == before
+
+    different_key = uuid4()
+    replies = await asyncio.gather(
+        group.confirm(request, preview, key=different_key),
+        group.confirm(next_request, next_preview, key=different_key),
+    )
+    assert sorted(reply.status_code for reply in replies) == [200, 409]
+
+
+async def test_axis_noop_receipt_failure_is_retryable_and_archived_replay_is_stable(group):
+    from models.catalog import CatalogVariantAxisReceipt
+
+    request = group.body(["color", "size"])
+    preview = _ok(await group.preview(request))
+    key = uuid4()
+    before = await group.snapshot()
+
+    def fail_receipt(session, *_):
+        if any(isinstance(row, CatalogVariantAxisReceipt) for row in session.new):
+            raise RuntimeError("Искусственный отказ сохранения квитанции")
+
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    event.listen(Session, "before_flush", fail_receipt)
+    try:
+        assert (await group.confirm(request, preview, key=key)).status_code == 500
+    finally:
+        event.remove(Session, "before_flush", fail_receipt)
+
+    assert await group.snapshot() == before
+    initial = _ok(await group.confirm(request, preview, key=key))
+    assert not initial["replayed"]
+
+    async with group.sessions() as db, db.begin():
+        product = await db.get(CatalogProduct, group.product.id)
+        product.status = "archived"
+        product.version += 1
+
+    assert _ok(await group.confirm(request, preview, key=key)) == {**initial, "replayed": True}
+    assert (await group.confirm(request, preview, key=uuid4())).status_code == 404
