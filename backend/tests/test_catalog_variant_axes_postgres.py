@@ -400,3 +400,22 @@ async def test_axis_confirmation_rolls_back_whole_group(group, failure_point):
         event.remove(Session, "before_flush", fail_write)
     assert await group.snapshot() == before
     assert (await group.confirm(proposal, preview)).status_code == 200
+
+
+async def test_axis_noop_receipt_replays_after_catalog_change_without_revisions(group):
+    request = group.body(["color", "size"])
+    preview = _ok(await group.preview(request))
+    before = await group.snapshot()
+    key = uuid4()
+    initial = _ok(await group.confirm(request, preview, key=key))
+    assert not initial["replayed"] and initial["changed_offer_ids"] == []
+    assert await group.snapshot() == before
+
+    reordered = group.body(["size", "color"])
+    new_preview = _ok(await group.preview(reordered))
+    updated = _ok(await group.confirm(reordered, new_preview))
+    assert updated["product_version"] > initial["product_version"]
+
+    replay = _ok(await group.confirm(request, preview, key=key))
+    assert replay == {**initial, "replayed": True}
+    assert (await group.confirm(reordered, new_preview, key=key)).status_code == 409
