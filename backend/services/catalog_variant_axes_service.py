@@ -447,8 +447,13 @@ async def preview_catalog_variant_axes(
     assignments = _axis_proposal(attribute_ids, offer_values)
     with session.no_autoflush:
         product = await _axis_product(session, owner_id, product_id, False)
-        context = await _axis_context(session, product, attribute_ids, assignments, False)
-        archived = await _axis_context(session, product, attribute_ids, {}, False, archived=True)
+        return await preview_axis_impact(session, product, attribute_ids, assignments)
+
+
+async def preview_axis_impact(session, product, attribute_ids, assignments):
+    """Общий расчёт локальных последствий для уже авторизованной карточки."""
+    context = await _axis_context(session, product, attribute_ids, assignments, False)
+    archived = await _axis_context(session, product, attribute_ids, {}, False, archived=True)
     preview, axes, _ = _axis_build_preview(product, attribute_ids, assignments, context)
     preview["archived_offers"], preview["warnings"] = _axis_archived_preview(axes, archived, preview)
     return preview

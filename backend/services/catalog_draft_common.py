@@ -5,7 +5,8 @@ from decimal import Decimal
 import re
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import cast, func, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -146,3 +147,26 @@ async def _save_offer_revision(
 def _catalog_constraint_name(exc: IntegrityError) -> str | None:
     # asyncpg хранит структурированное имя ограничения PostgreSQL в исходной ошибке.
     return getattr(getattr(exc.orig, "__cause__", None), "constraint_name", None)
+
+
+def _catalog_offer_counts(*, include_snapshot: bool = False):
+    columns = [
+        *(func.count().filter(CatalogOffer.status == state, CatalogOffer.deleted_at.is_(None)).label(state)
+          for state in ("draft", "active", "archived")),
+        func.count().filter(CatalogOffer.deleted_at.is_not(None)).label("deleted"),
+    ]
+    if include_snapshot:
+        columns.append(
+            cast(
+                func.jsonb_agg(
+                    func.jsonb_build_object("id", CatalogOffer.id, "version", CatalogOffer.version)
+                ).filter(CatalogOffer.deleted_at.is_(None)),
+                JSONB,
+            ).label("offers_snapshot")
+        )
+    return (
+        select(*columns).where(
+            CatalogOffer.user_id == CatalogProduct.user_id,
+            CatalogOffer.product_id == CatalogProduct.id,
+        ).correlate(CatalogProduct).lateral()
+    )
