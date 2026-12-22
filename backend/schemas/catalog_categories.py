@@ -79,6 +79,8 @@ class CategoryAttributeRuleResult(BaseModel):
 class CategoryAttributeResolution(BaseModel):
     product_id: UUID
     product_version: int
+    offer_id: UUID | None = None
+    offer_version: int | None = None
     source: Literal["product", "offer", "category", "none", "axis"]
     values: list[CatalogAttributeInput]
     required: bool
@@ -98,6 +100,11 @@ class CategoryAttributeImpact(BaseModel):
     category_version: int
     affected_products: int
     truncated: bool
+    affected_offers: int
+    offers_truncated: bool
+    offer_items: list[CategoryAttributeImpactItem]
+    product_sample_statistics: dict[str, dict[str, int]]
+    offer_sample_statistics: dict[str, dict[str, int]]
     items: list[CategoryAttributeImpactItem]
     changed: bool
 

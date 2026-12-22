@@ -17,6 +17,7 @@ from services.catalog_draft_common import (
 from services.catalog_draft_service import _owned_attribute_definition, _validate_attribute_values
 
 _SAMPLE = 100
+_OFFER_SAMPLE = 100
 
 
 def _typed(row):
@@ -67,7 +68,18 @@ async def _product_context(session, owner_id, product_ids, attribute_id):
     return assigned, explicit, axes
 
 
-def _resolve(product, definition, tree, rules, context, offer_rows=(), offer_requested=False):
+def _semantic(rows, multiple):
+    # Равенство типизированных кортежей сохраняет Decimal, UUID, дату, false и 0.
+    return frozenset(rows) if multiple else tuple(rows)
+
+
+def _same_rule(before, after, multiple):
+    if before is None or after is None:
+        return before is after
+    return before[0] == after[0] and _semantic(before[1], multiple) == _semantic(after[1], multiple)
+
+
+def _resolve(product, definition, tree, rules, context, offer_rows=(), offer=None):
     assigned, explicit, axes = context
     required = definition.required
     nearest = {}
@@ -76,7 +88,7 @@ def _resolve(product, definition, tree, rules, context, offer_rows=(), offer_req
         required = required or any(rules[key][0] for key in path)
         if path:
             nearest[path[0]] = rules[path[0]][1]
-    distinct = set(nearest.values())
+    distinct = {_semantic(rows, definition.multiple) for rows in nearest.values()}
     conflict = len(distinct) > 1
     selected = product.id in axes
     own = explicit[product.id]
@@ -88,11 +100,16 @@ def _resolve(product, definition, tree, rules, context, offer_rows=(), offer_req
         source = "axis"
     elif own:
         source, values = "product", own
-    elif not conflict and distinct and next(iter(distinct)):
-        source, values = "category", next(iter(distinct))
-    return dict(product_id=product.id, product_version=product.version, source=source, values=_values(values),
+    elif not conflict and nearest:
+        # При эквивалентных наборах берём порядок правила с минимальным UUID категории.
+        values = nearest[min(nearest)]
+        if values:
+            source = "category"
+    return dict(product_id=product.id, product_version=product.version,
+                offer_id=offer.id if offer is not None else None, offer_version=offer.version if offer is not None else None,
+                source=source, values=_values(values),
                 required=required, category_ids=sorted(nearest), default_conflict=conflict,
-                missing_required=(required or (selected and offer_requested)) and not values,
+                missing_required=(required or (selected and offer is not None)) and not values,
                 selected_axis=selected, offer_policy_conflict=bool(offer_rows and not selected and not definition.allow_offer_override))
 
 
@@ -105,9 +122,9 @@ async def read_product_category_attribute(session, owner_id, product_id, attribu
     if product is None:
         raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
     definition = await _owned_attribute_definition(session, owner_id, attribute_id)
-    offer_rows = []
+    offer_rows, offer = [], None
     if offer_id is not None:
-        offer = await session.scalar(select(CatalogOffer.id).where(
+        offer = await session.scalar(select(CatalogOffer).where(
             CatalogOffer.user_id == owner_id, CatalogOffer.product_id == product_id, CatalogOffer.id == offer_id,
             CatalogOffer.deleted_at.is_(None),
         ))
@@ -118,7 +135,7 @@ async def read_product_category_attribute(session, owner_id, product_id, attribu
             CatalogOfferAttributeValue.attribute_id == attribute_id,
         ).order_by(CatalogOfferAttributeValue.position))]
     return _resolve(product, definition, await _tree(session, owner_id), await _rules(session, owner_id, attribute_id),
-                    await _product_context(session, owner_id, [product_id], attribute_id), offer_rows, offer_id is not None)
+                    await _product_context(session, owner_id, [product_id], attribute_id), offer_rows, offer)
 
 
 async def _proposed(session, owner_id, category_id, attribute_id, payload):
@@ -130,7 +147,27 @@ async def _proposed(session, owner_id, category_id, attribute_id, payload):
         raise CatalogDraftError("INVALID_ATTRIBUTE_VALUE", "Удаление правила не принимает значения или обязательность")
     value = None if payload.remove else (payload.required, tuple(await _validate_attribute_values(session, definition, payload.values)))
     rules = await _rules(session, owner_id, attribute_id)
+    # Перестановка множества без иных изменений — no-op; сохранённый порядок остаётся.
+    if _same_rule(rules.get(category.id), value, definition.multiple):
+        value = rules.get(category.id)
     return category, definition, tree, rules, value
+
+
+async def _offer_context(session, owner_id, offer_ids, attribute_id):
+    values = defaultdict(list)
+    for row in await session.scalars(select(CatalogOfferAttributeValue).where(
+        CatalogOfferAttributeValue.user_id == owner_id, CatalogOfferAttributeValue.offer_id.in_(offer_ids),
+        CatalogOfferAttributeValue.attribute_id == attribute_id,
+    ).order_by(CatalogOfferAttributeValue.offer_id, CatalogOfferAttributeValue.position)):
+        values[row.offer_id].append(_typed(row))
+    return values
+
+
+def _sample_statistics(items):
+    return {flag: {
+        "introduced": sum(not row["before"][flag] and row["after"][flag] for row in items),
+        "resolved": sum(row["before"][flag] and not row["after"][flag] for row in items),
+    } for flag in ("default_conflict", "missing_required", "offer_policy_conflict")}
 
 
 async def _impact(session, category, definition, tree, rules, proposed):
@@ -141,21 +178,36 @@ async def _impact(session, category, definition, tree, rules, proposed):
             CatalogProduct.deleted_at.is_(None), CatalogProduct.status.in_(("draft", "active"))).distinct()
     total = await session.scalar(select(func.count()).select_from(scope.subquery()))
     ids = list(await session.scalars(scope.order_by(CatalogProductCategory.product_id).limit(_SAMPLE)))
-    products = list(await session.scalars(select(CatalogProduct).where(
-        CatalogProduct.user_id == category.user_id, CatalogProduct.id.in_(ids),
-    ).order_by(CatalogProduct.id)))
-    context = await _product_context(session, category.user_id, ids, definition.id)
+    offer_scope = select(CatalogOffer).where(
+        CatalogOffer.user_id == category.user_id, CatalogOffer.product_id.in_(scope),
+        CatalogOffer.deleted_at.is_(None), CatalogOffer.status.in_(("draft", "active")),
+    )
+    offer_total = await session.scalar(select(func.count()).select_from(offer_scope.subquery()))
+    offers = list(await session.scalars(offer_scope.order_by(CatalogOffer.id).limit(_OFFER_SAMPLE)))
+    # Независимые выборки: контекст ТП может относиться к карточке вне первых 100.
+    all_ids = set(ids) | {offer.product_id for offer in offers}
+    products = {product.id: product for product in await session.scalars(select(CatalogProduct).where(
+        CatalogProduct.user_id == category.user_id, CatalogProduct.id.in_(all_ids),
+    ))}
+    context = await _product_context(session, category.user_id, all_ids, definition.id)
+    offer_values = await _offer_context(session, category.user_id, [offer.id for offer in offers], definition.id)
     next_rules = dict(rules)
     if proposed is None:
         next_rules.pop(category.id, None)
     else:
         next_rules[category.id] = proposed
-    return dict(category_version=category.version, affected_products=total, truncated=total > len(products),
-                changed=rules.get(category.id) != proposed, items=[
-                    dict(before=_resolve(product, definition, tree, rules, context),
-                         after=_resolve(product, definition, tree, next_rules, context))
-                    for product in products
-                ])
+
+    def compare(product, values=(), offer=None):
+        return dict(before=_resolve(product, definition, tree, rules, context, values, offer),
+                    after=_resolve(product, definition, tree, next_rules, context, values, offer))
+
+    items = [compare(products[key]) for key in ids]
+    offer_items = [compare(products[offer.product_id], offer_values[offer.id], offer) for offer in offers]
+    return dict(category_version=category.version, affected_products=total, truncated=total > len(items),
+                affected_offers=offer_total, offers_truncated=offer_total > len(offer_items),
+                changed=not _same_rule(rules.get(category.id), proposed, definition.multiple), items=items,
+                offer_items=offer_items, product_sample_statistics=_sample_statistics(items),
+                offer_sample_statistics=_sample_statistics(offer_items))
 
 
 async def preview_category_attribute(session, owner_id, category_id, attribute_id, payload):
@@ -193,6 +245,7 @@ async def apply_category_attribute(session, owner_id, category_id, attribute_id,
                 current.required = value[0]
                 await session.flush()
                 session.add_all(_new_attribute_rows(Default, "category_id", category.id, definition, value[1]))
+                await session.flush()
             category.version += 1
             await session.flush()
         return _rule_result(category, value) | {"impact": impact}
