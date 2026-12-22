@@ -8,7 +8,7 @@ from models.catalog import (
     CatalogAttributeDefinition, CatalogAttributeOption, CatalogOffer,
     CatalogOfferAttributeValue, CatalogProduct, CatalogProductVariantAxis,
 )
-from services import catalog_draft_service as drafts
+from services import catalog_variant_axes_service as axes_service
 from test_catalog_variant_axes_postgres import _ok, group, pytestmark
 
 
@@ -16,7 +16,7 @@ from test_catalog_variant_axes_postgres import _ok, group, pytestmark
 async def test_axis_preview_observes_one_snapshot_without_blocking_writer(group, monkeypatch, dependency):
     proposal = group.body(["size", "color"])
     initial = _ok(await group.preview(proposal))
-    original = drafts._axis_context
+    original = axes_service._axis_context
     changed = False
 
     async def write_dependent_row():
@@ -51,7 +51,7 @@ async def test_axis_preview_observes_one_snapshot_without_blocking_writer(group,
             await asyncio.wait_for(write_dependent_row(), timeout=5)
         return await original(*args, **kwargs)
 
-    monkeypatch.setattr(drafts, "_axis_context", interleaved)
+    monkeypatch.setattr(axes_service, "_axis_context", interleaved)
     observed = _ok(await group.preview(proposal))
     assert changed and observed == initial
     current = _ok(await group.preview(proposal))

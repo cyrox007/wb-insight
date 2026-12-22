@@ -21,10 +21,12 @@ from schemas.catalog import (
 )
 from services.catalog_draft_service import (
     CatalogDraftError, activate_catalog_draft, catalog_list_limit_types, catalog_write_limit_types, has_catalog_tariff_access, archive_catalog_draft, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
-    create_catalog_attribute_definition, list_catalog_attribute_definitions, list_catalog_attribute_options, list_catalog_offer_attributes, list_catalog_offer_drafts, list_catalog_offer_revisions, list_effective_catalog_offer_attributes, list_catalog_product_attributes, list_catalog_product_revisions, list_catalog_variant_axes,
-    apply_catalog_variant_axes, preview_catalog_variant_axes,
+    create_catalog_attribute_definition, list_catalog_attribute_definitions, list_catalog_attribute_options, list_catalog_offer_attributes, list_catalog_offer_drafts, list_catalog_offer_revisions, list_effective_catalog_offer_attributes, list_catalog_product_attributes, list_catalog_product_revisions,
     preview_catalog_draft_activation, preview_catalog_draft_archive, preview_catalog_draft_delete,
     read_catalog_product, restore_catalog_draft, set_catalog_draft_offer_attribute, set_catalog_draft_product_attribute, soft_delete_catalog_draft, update_catalog_draft, update_catalog_offer_draft,
+)
+from services.catalog_variant_axes_service import (
+    apply_catalog_variant_axes, list_catalog_variant_axes, preview_catalog_variant_axes,
 )
 from utils.responce_helps import response_error
 
