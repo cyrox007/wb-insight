@@ -49,7 +49,7 @@ def _validate_page(limit: int, offset: int) -> None:
 
 async def _append_revision(
     session: AsyncSession, product: CatalogProduct, request_id: UUID, action: str,
-    *, attribute_change: dict | None = None, variant_axis_change: dict | None = None, combination_create: dict | None = None,
+    *, attribute_change: dict | None = None, variant_axis_change: dict | None = None, combination_create: dict | None = None, category_change: dict | None = None,
 ) -> None:
     snapshot = {
         "kind": product.kind, "status": product.status,
@@ -61,6 +61,8 @@ async def _append_revision(
         snapshot["variant_axis_change"] = variant_axis_change
     if combination_create is not None:
         snapshot["combination_create"] = combination_create
+    if category_change is not None:
+        snapshot["category_change"] = category_change
     if product.deleted_at is not None:
         snapshot["deleted_at"] = product.deleted_at.isoformat()
     session.add(CatalogProductRevision(

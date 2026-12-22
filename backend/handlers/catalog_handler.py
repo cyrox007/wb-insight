@@ -32,13 +32,21 @@ from services.catalog_variant_axes_service import (
 )
 from services.catalog_product_conversion_service import preview_simple_to_variable
 from services.catalog_combination_service import apply_catalog_combinations, preview_catalog_combinations
+from schemas.catalog_categories import (
+    CategoryFields, CategoryMove, CategoryResult, CategoryArchivePreview, ProductCategoryCommand, ProductCategoryResult,
+)
+from services import catalog_category_service as category_service
 from utils.responce_helps import response_error
 
 
 router = APIRouter(prefix="/catalog/products", tags=["Catalog"])
 attribute_router = APIRouter(prefix="/catalog/attributes", tags=["Catalog"])
+category_router = APIRouter(prefix="/catalog/categories", tags=["Catalog"])
 _STATUS_BY_CODE = {
     "CATALOG_FORBIDDEN": status.HTTP_403_FORBIDDEN,
+    "CATEGORY_NOT_FOUND": status.HTTP_404_NOT_FOUND,
+    "CATEGORY_SLUG_CONFLICT": status.HTTP_409_CONFLICT,
+    "CATEGORY_DEPENDENCIES": status.HTTP_409_CONFLICT,
     "OFFER_OVERRIDE_FORBIDDEN": status.HTTP_403_FORBIDDEN,
     "ATTRIBUTE_NOT_FOUND": status.HTTP_404_NOT_FOUND,
     "OFFER_NOT_FOUND": status.HTTP_404_NOT_FOUND,
@@ -661,5 +669,72 @@ async def update_offer(
             session, owner_id=owner_id, product_id=product_id, offer_id=offer_id,
             request_id=uuid4(), expected_version=payload.expected_version, sku=payload.sku,
         )
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@category_router.get("", response_model=list[CategoryResult])
+async def read_categories(response: Response, owner_id: UUID = Depends(_catalog_preview_actor),
+                          session: AsyncSession = Depends(_catalog_preview_session, scope="function")):
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return await category_service.list_categories(session, owner_id)
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@category_router.post("", response_model=CategoryResult, status_code=201)
+async def create_category(payload: CategoryFields, owner_id: UUID = Depends(_catalog_actor),
+                          session: AsyncSession = Depends(get_db_session, scope="function")):
+    try:
+        return await category_service.create_category(session, owner_id, payload)
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@category_router.put("/{category_id}/move", response_model=CategoryResult)
+async def move_category(category_id: UUID, payload: CategoryMove, owner_id: UUID = Depends(_catalog_actor),
+                        session: AsyncSession = Depends(get_db_session, scope="function")):
+    try:
+        return await category_service.move_category(session, owner_id, category_id, payload)
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@category_router.get("/{category_id}/archive-preview", response_model=CategoryArchivePreview)
+async def preview_category_archive(category_id: UUID, response: Response, owner_id: UUID = Depends(_catalog_preview_actor),
+                                   session: AsyncSession = Depends(_catalog_preview_session, scope="function")):
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return await category_service.preview_archive_category(session, owner_id, category_id)
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@category_router.post("/{category_id}/archive", response_model=CategoryResult)
+async def archive_category(category_id: UUID, payload: CatalogProductVersionCommand, owner_id: UUID = Depends(_catalog_actor),
+                           session: AsyncSession = Depends(get_db_session, scope="function")):
+    try:
+        return await category_service.archive_category(session, owner_id, category_id, payload.expected_version)
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@router.get("/{product_id}/categories", response_model=ProductCategoryResult)
+async def read_product_categories(product_id: UUID, response: Response, owner_id: UUID = Depends(_catalog_preview_actor),
+                                  session: AsyncSession = Depends(_catalog_preview_session, scope="function")):
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return await category_service.read_product_categories(session, owner_id, product_id)
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@router.put("/{product_id}/categories", response_model=ProductCategoryResult)
+async def set_product_categories(product_id: UUID, payload: ProductCategoryCommand,
+                                 owner_id: UUID = Depends(_catalog_actor),
+                                 session: AsyncSession = Depends(get_db_session, scope="function")):
+    try:
+        return await category_service.set_product_categories(session, owner_id, product_id, payload, uuid4())
     except CatalogDraftError as exc:
         return _draft_error(exc)
