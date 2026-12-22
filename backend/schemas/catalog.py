@@ -371,6 +371,34 @@ class CatalogArchiveOfferCounts(BaseModel):
     deleted: int
 
 
+class CatalogSimpleVariantProposal(CatalogVariantAxesProposal):
+    expected_version: Annotated[int, Field(ge=1, le=2_147_483_647)]
+    expected_offer: CatalogActivationOfferSnapshot | None = None
+    offer_values: list[CatalogVariantAxisValue] = Field(default_factory=list, max_length=16)
+
+
+class CatalogSimpleVariantPreview(BaseModel):
+    product_id: UUID
+    product_version: int
+    product_status: ProductStatus
+    current_kind: Literal["simple"]
+    proposed_kind: Literal["variable"]
+    offers_by_status: CatalogArchiveOfferCounts
+    retained_offer: CatalogVariantAxisOfferImpact | None
+    stored_variant_signature: str | None
+    current_axis_ids: list[UUID] | None
+    proposed_axis_ids: list[UUID]
+    archived_offers: list[CatalogVariantAxisOfferImpact]
+    conflicts: list[CatalogVariantAxesConflict]
+    warnings: list[CatalogVariantAxesConflict]
+    axis_preview_performed: bool
+    locally_ready: bool
+    execution_supported: Literal[False]
+    can_apply: Literal[False]
+    marketplace_operation_performed: Literal[False]
+    unchecked_dependencies: list[str]
+
+
 class CatalogActivationIssue(BaseModel):
     code: Literal[
         "TITLE_REQUIRED", "OFFER_COUNT_INVALID", "ACTIVE_OFFER_PRESENT",

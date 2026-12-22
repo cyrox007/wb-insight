@@ -3,8 +3,7 @@
 from datetime import datetime, timezone
 from uuid import UUID
 
-from sqlalchemy import cast, delete, func, literal, or_, select, true, union_all
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import delete, func, literal, or_, select, true, union_all
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -21,7 +20,7 @@ from services.subscription_service import get_active_subscription
 from services.tariff_service import get_limit, get_tariff_by_id, is_system_tariff
 from services.catalog_draft_common import (
     CatalogDraftError as CatalogDraftError, _ATTRIBUTE_VALUE_COLUMNS, _TEXT_LIMITS, _append_revision,
-    _attribute_changes, _catalog_constraint_name, _new_attribute_rows, _own_products, _parse_attribute_value,
+    _attribute_changes, _catalog_constraint_name, _catalog_offer_counts, _new_attribute_rows, _own_products, _parse_attribute_value,
     _require_active_seller, _require_request_id, _save_offer_revision, _validate_page,
 )
 from services.catalog_variant_axes_service import (
@@ -450,29 +449,6 @@ async def list_catalog_offer_revisions(
         raise CatalogDraftError("OFFER_NOT_FOUND", "Предложение не найдено")
     items = [item for _, item in rows if item is not None]
     return items[:limit], len(items) > limit
-
-
-def _catalog_offer_counts(*, include_snapshot: bool = False):
-    columns = [
-        *(func.count().filter(CatalogOffer.status == state, CatalogOffer.deleted_at.is_(None)).label(state)
-          for state in ("draft", "active", "archived")),
-        func.count().filter(CatalogOffer.deleted_at.is_not(None)).label("deleted"),
-    ]
-    if include_snapshot:
-        columns.append(
-            cast(
-                func.jsonb_agg(
-                    func.jsonb_build_object("id", CatalogOffer.id, "version", CatalogOffer.version)
-                ).filter(CatalogOffer.deleted_at.is_(None)),
-                JSONB,
-            ).label("offers_snapshot")
-        )
-    return (
-        select(*columns).where(
-            CatalogOffer.user_id == CatalogProduct.user_id,
-            CatalogOffer.product_id == CatalogProduct.id,
-        ).correlate(CatalogProduct).lateral()
-    )
 
 
 async def _catalog_draft_dependencies(
