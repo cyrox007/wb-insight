@@ -57,7 +57,7 @@ async def preview_simple_to_variable(
             CatalogOffer.user_id == owner_id, CatalogOffer.product_id == product.id,
             CatalogOffer.deleted_at.is_(None), CatalogOffer.status.in_(("draft", "active")),
         ))
-        if expected_offer is not None and expected_offer != (offer.id, offer.version):
+        if offer is None or (expected_offer is not None and expected_offer != (offer.id, offer.version)):
             raise CatalogDraftError("OFFERS_CHANGED", "Предложение изменилось, повторите предпросмотр")
         if offer.status != product.status:
             result["conflicts"].append(_axis_issue(

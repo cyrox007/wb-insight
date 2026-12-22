@@ -1,16 +1,19 @@
 """Локальный предпросмотр преобразования: HTTP + мигрированная PostgreSQL."""
 
+import asyncio
 from datetime import datetime, timezone
 from uuid import uuid4
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.catalog import (
-    CatalogOffer, CatalogOfferRevision, CatalogProduct, CatalogProductAttributeValue,
-    CatalogProductRevision, CatalogVariantAxisReceipt,
+    CatalogOffer, CatalogOfferAttributeValue, CatalogOfferRevision, CatalogProduct, CatalogProductAttributeValue,
+    CatalogProductRevision, CatalogProductVariantAxis, CatalogVariantAxisReceipt,
 )
+from services import catalog_product_conversion_service as conversion_service
 from settings import config
 from test_catalog_variant_axes_postgres import group, _ok
 from test_catalog_schema_postgres import pytestmark
@@ -189,3 +192,144 @@ async def test_simple_preview_archived_deleted_and_empty_groups_are_not_rewritte
     missing = _ok(await group.client.post(path, headers=group.headers(), json=payload))
     assert missing["retained_offer"] is None and not missing["locally_ready"]
     assert missing["conflicts"][0]["code"] == "OFFER_COUNT_INVALID"
+
+
+@pytest.mark.parametrize("explicit_none", [False, True])
+async def test_simple_preview_accepts_optional_offer_snapshot_without_writes(simple, explicit_none):
+    group, offer = simple
+    before = await _snapshot(group, offer)
+    path, body = _path(group.product.id), _body(group, offer)
+    expected = _ok(await group.client.post(path, headers=group.headers(), json=body))
+    body.pop("expected_offer")
+    if explicit_none:
+        body["expected_offer"] = None
+    result = _ok(await group.client.post(path, headers=group.headers(), json=body))
+    assert result == expected and result["locally_ready"]
+    assert not result["can_apply"] and not result["execution_supported"]
+    assert await _snapshot(group, offer) == before
+
+
+@pytest.mark.parametrize("with_snapshot", [False, True])
+async def test_simple_preview_missing_offer_after_count_returns_conflict(simple, monkeypatch, with_snapshot):
+    group, offer = simple
+    before = await _snapshot(group, offer)
+    path, body = _path(group.product.id), _body(group, offer)
+    if not with_snapshot:
+        body.pop("expected_offer")
+    original = AsyncSession.scalar
+    intercepted = False
+
+    async def missing_offer(session, statement, *args, **kwargs):
+        nonlocal intercepted
+        result = await original(session, statement, *args, **kwargs)
+        # Имитируем нарушение согласованности результата выборки, не меняя строки БД.
+        descriptions = getattr(statement, "column_descriptions", [])
+        if descriptions and descriptions[0].get("expr") is CatalogOffer:
+            assert isinstance(result, CatalogOffer) and result.id == offer.id
+            intercepted = True
+            return None
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AsyncSession, "scalar", missing_offer)
+        response = await group.client.post(path, headers=group.headers(), json=body)
+    assert intercepted and response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "OFFERS_CHANGED"
+    assert response.headers["cache-control"] == "private, no-store"
+    assert await _snapshot(group, offer) == before
+
+
+@pytest.mark.parametrize("defect, code", [
+    ("status", "OFFER_STATUS_MISMATCH"),
+    ("signature", "SIMPLE_VARIANT_STATE_CONFLICT"),
+    ("axes", "SIMPLE_VARIANT_STATE_CONFLICT"),
+])
+async def test_simple_preview_reports_existing_inconsistent_state_without_repair(simple, defect, code):
+    group, offer = simple
+    async with group.sessions() as db, db.begin():
+        actual = await db.get(CatalogOffer, offer.id)
+        if defect == "status":
+            actual.status = "draft"
+        elif defect == "signature":
+            actual.variant_signature = "a" * 64
+        else:
+            db.add(CatalogProductVariantAxis(
+                user_id=group.owner.id, product_id=group.product.id,
+                attribute_id=group.attrs["color"].id, position=0,
+            ))
+    before = await _snapshot(group, offer)
+    result = _ok(await group.client.post(
+        _path(group.product.id), headers=group.headers(), json=_body(group, offer),
+    ))
+    assert result["axis_preview_performed"]
+    assert any(issue["code"] == code and issue["blocking"] and str(offer.id) in issue["offer_ids"]
+               for issue in result["conflicts"])
+    assert not result["locally_ready"] and not result["can_apply"] and not result["execution_supported"]
+    assert result["retained_offer"]["offer_id"] == str(offer.id)
+    assert result["retained_offer"]["sku"] == offer.sku and result["retained_offer"]["version"] == offer.version
+    if defect == "status":
+        assert result["product_status"] == "active" and result["retained_offer"]["status"] == "draft"
+    elif defect == "signature":
+        assert result["stored_variant_signature"] == "a" * 64
+    else:
+        assert result["current_axis_ids"] == [str(group.attrs["color"].id)]
+    assert await _snapshot(group, offer) == before
+
+
+async def test_simple_preview_observes_one_snapshot_without_blocking_writer(simple, monkeypatch):
+    group, offer = simple
+    path, body = _path(group.product.id), _body(group, offer)
+    before = await _snapshot(group, offer)
+    initial = _ok(await group.client.post(path, headers=group.headers(), json=body))
+    assert await _snapshot(group, offer) == before
+    original = conversion_service.preview_axis_impact
+    writer_snapshot = None
+    new_sku = f"updated-{uuid4()}"
+
+    async def write_dependent_rows():
+        async with group.sessions() as db, db.begin():
+            product = await db.get(CatalogProduct, group.product.id)
+            product.version += 1
+            product.status = "draft"
+            actual = await db.get(CatalogOffer, offer.id)
+            actual.version += 1
+            actual.status = "draft"
+            actual.sku = new_sku
+            actual.variant_signature = "b" * 64
+            value = await db.get(
+                CatalogOfferAttributeValue, (group.owner.id, offer.id, group.attrs["size"].id, 0),
+            )
+            value.option_id = group.options["m"].id
+        return await _snapshot(group, offer)
+
+    async def interleaved(*args, **kwargs):
+        nonlocal writer_snapshot
+        if writer_snapshot is None:
+            # Счётчик и предложение уже прочитаны; следующий запрос осей ещё не выполнен.
+            # Независимый коммит должен завершиться без ожидания завершения HTTP-предпросмотра.
+            writer_snapshot = await asyncio.wait_for(write_dependent_rows(), timeout=5)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(conversion_service, "preview_axis_impact", interleaved)
+    observed = _ok(await group.client.post(path, headers=group.headers(), json=body))
+    assert writer_snapshot is not None and writer_snapshot != before
+    assert observed == initial
+    assert await _snapshot(group, offer) == writer_snapshot
+
+    stale = await group.client.post(path, headers=group.headers(), json=body)
+    assert stale.status_code == 409 and stale.json()["error"]["code"] == "VERSION_CONFLICT"
+    revised = body | {"expected_version": group.product.version + 1}
+    stale_offer = await group.client.post(path, headers=group.headers(), json=revised)
+    assert stale_offer.status_code == 409 and stale_offer.json()["error"]["code"] == "OFFERS_CHANGED"
+    revised["expected_offer"] = {"id": str(offer.id), "version": offer.version + 1}
+    current = _ok(await group.client.post(path, headers=group.headers(), json=revised))
+    retained = current["retained_offer"]
+    assert current["product_version"] == group.product.version + 1 and current["product_status"] == "draft"
+    assert current["offers_by_status"] == {"draft": 1, "active": 0, "archived": 0, "deleted": 0}
+    assert retained["offer_id"] == str(offer.id) and retained["sku"] == new_sku
+    assert retained["version"] == offer.version + 1 and retained["status"] == "draft"
+    assert retained["proposed_values"][str(group.attrs["size"].id)] == {"option_id": str(group.options["m"].id)}
+    assert retained["proposed_signature"] != initial["retained_offer"]["proposed_signature"]
+    assert current["stored_variant_signature"] == "b" * 64
+    assert not current["locally_ready"] and not current["can_apply"] and not current["execution_supported"]
+    assert await _snapshot(group, offer) == writer_snapshot
