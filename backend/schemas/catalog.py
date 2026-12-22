@@ -522,10 +522,21 @@ class CatalogCombinationProductHistory(BaseModel):
     result: CatalogCombinationHistoryResult
 
 
+class CatalogCategoryAssignmentSnapshot(BaseModel):
+    category_ids: list[UUID]
+    primary_id: UUID | None
+
+
+class CatalogCategoryChange(BaseModel):
+    before: CatalogCategoryAssignmentSnapshot
+    after: CatalogCategoryAssignmentSnapshot
+
+
 class CatalogProductRevisionSnapshot(BaseModel):
     # Не возвращаем произвольные ключи JSONB или секреты из будущих полей снимка.
     model_config = ConfigDict(extra="ignore")
 
+    category_change: CatalogCategoryChange | None = Field(default=None, exclude_if=lambda value: value is None)
     kind: ProductKind | None = None
     status: Literal["draft", "active", "archived"] | None = None
     title: str | None = None

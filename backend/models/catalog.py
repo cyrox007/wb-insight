@@ -312,3 +312,50 @@ class CatalogVariantAxisReceipt(Database.Base):
     idempotency_key: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
     command_digest: Mapped[str] = mapped_column(String(64))
     result: Mapped[dict] = mapped_column(JSONB)
+
+
+class CatalogCategory(Database.Base):
+    """Дерево категорий продавца, не связанное с группами предложений."""
+
+    __tablename__ = "catalog_categories"
+    __table_args__ = (
+        UniqueConstraint("user_id", "id", name="uq_catalog_categories_owner_id"),
+        UniqueConstraint("user_id", "slug", name="uq_catalog_categories_slug"),
+        ForeignKeyConstraint(("user_id", "account_kind"), ("users.id", "users.account_kind"),
+                             name="fk_catalog_categories_seller"),
+        ForeignKeyConstraint(("user_id", "parent_id"), ("catalog_categories.user_id", "catalog_categories.id"),
+                             name="fk_catalog_categories_parent"),
+        CheckConstraint("account_kind = 'seller'", name="ck_catalog_categories_seller"),
+        CheckConstraint("parent_id IS NULL OR parent_id <> id", name="ck_catalog_categories_self"),
+        CheckConstraint("btrim(name) <> '' AND btrim(slug) <> ''", name="ck_catalog_categories_text"),
+        CheckConstraint("version > 0 AND sort_order >= 0", name="ck_catalog_categories_version"),
+        Index("ix_catalog_categories_tree", "user_id", "parent_id", "sort_order", "id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(Uuid)
+    account_kind: Mapped[str] = mapped_column(String(20), server_default="seller")
+    parent_id: Mapped[UUID | None] = mapped_column(Uuid)
+    name: Mapped[str] = mapped_column(String(255))
+    slug: Mapped[str] = mapped_column(String(128))
+    sort_order: Mapped[int] = mapped_column(Integer, server_default="0")
+    active: Mapped[bool] = mapped_column(Boolean, server_default=true())
+    version: Mapped[int] = mapped_column(Integer, server_default="1")
+
+
+class CatalogProductCategory(Database.Base):
+    """Явное назначение категории товару без изменения самого ТП."""
+
+    __tablename__ = "catalog_product_categories"
+    __table_args__ = (
+        ForeignKeyConstraint(("user_id", "product_id"), ("catalog_products.user_id", "catalog_products.id"),
+                             name="fk_catalog_pc_product"),
+        ForeignKeyConstraint(("user_id", "category_id"), ("catalog_categories.user_id", "catalog_categories.id"),
+                             name="fk_catalog_pc_category"),
+        Index("uq_catalog_pc_primary", "user_id", "product_id", unique=True, postgresql_where=text("is_primary")),
+        Index("ix_catalog_pc_category", "user_id", "category_id", "product_id"),
+    )
+    user_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    product_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    category_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    is_primary: Mapped[bool] = mapped_column(Boolean, server_default=false())
