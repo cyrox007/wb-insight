@@ -4,7 +4,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from schemas.catalog import CatalogProductVersionCommand
+from schemas.catalog import CatalogProductVersionCommand, CatalogAttributeInput
 
 
 class CategoryFields(BaseModel):
@@ -60,3 +60,47 @@ class ProductCategoryResult(BaseModel):
     product_version: int
     category_ids: list[UUID]
     primary_id: UUID | None
+
+
+class CategoryAttributeCommand(CatalogProductVersionCommand):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    required: bool = False
+    values: list[CatalogAttributeInput] = Field(default_factory=list, max_length=100)
+    remove: bool = False
+
+
+class CategoryAttributeRuleResult(BaseModel):
+    category_version: int
+    exists: bool
+    required: bool
+    values: list[CatalogAttributeInput]
+
+
+class CategoryAttributeResolution(BaseModel):
+    product_id: UUID
+    product_version: int
+    source: Literal["product", "offer", "category", "none", "axis"]
+    values: list[CatalogAttributeInput]
+    required: bool
+    category_ids: list[UUID]
+    default_conflict: bool
+    missing_required: bool
+    selected_axis: bool
+    offer_policy_conflict: bool
+
+
+class CategoryAttributeImpactItem(BaseModel):
+    before: CategoryAttributeResolution
+    after: CategoryAttributeResolution
+
+
+class CategoryAttributeImpact(BaseModel):
+    category_version: int
+    affected_products: int
+    truncated: bool
+    items: list[CategoryAttributeImpactItem]
+    changed: bool
+
+
+class CategoryAttributeApplied(CategoryAttributeRuleResult):
+    impact: CategoryAttributeImpact
