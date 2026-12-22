@@ -371,6 +371,70 @@ class CatalogArchiveOfferCounts(BaseModel):
     deleted: int
 
 
+class CatalogCombinationValue(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    attribute_id: UUID = Field(strict=False)
+    value: CatalogAttributeInput
+
+
+class CatalogCombinationItem(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    sku: str = Field(min_length=1, max_length=128)
+    values: list[CatalogCombinationValue] = Field(min_length=1, max_length=16)
+
+
+class CatalogCombinationProposal(CatalogProductVersionCommand):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    items: list[CatalogCombinationItem] = Field(min_length=1, max_length=30)
+
+
+class CatalogCombinationConfirm(CatalogCombinationProposal):
+    preview_token: str = Field(pattern=r"^[a-f0-9]{64}$")
+    idempotency_key: UUID = Field(strict=False)
+
+
+class CatalogCombinationIssue(BaseModel):
+    code: str
+    message: str
+    index: int | None
+
+
+class CatalogCombinationPreviewItem(BaseModel):
+    index: int
+    sku: str
+    signature: str | None
+
+
+class CatalogCombinationPreview(BaseModel):
+    product_version: int
+    axis_ids: list[UUID]
+    items: list[CatalogCombinationPreviewItem]
+    conflicts: list[CatalogCombinationIssue]
+    preview_token: str
+    can_apply: bool
+    marketplace_operation_performed: Literal[False]
+
+
+class CatalogCombinationCreated(BaseModel):
+    id: UUID
+    sku: str
+    version: int
+    signature: str
+
+
+class CatalogCombinationHistoryResult(BaseModel):
+    product_version: int
+    created: list[CatalogCombinationCreated]
+    marketplace_operation_performed: Literal[False]
+
+
+class CatalogCombinationApplied(BaseModel):
+    product_version: int
+    created: list[CatalogCombinationCreated]
+    marketplace_operation_performed: Literal[False]
+    replayed: bool
+
+
 class CatalogSimpleVariantProposal(CatalogVariantAxesProposal):
     expected_version: Annotated[int, Field(ge=1, le=2_147_483_647)]
     expected_offer: CatalogActivationOfferSnapshot | None = None
@@ -453,6 +517,11 @@ class CatalogOfferVariantAxesChange(BaseModel):
     attribute_changes: list[CatalogProductAttributeChange]
 
 
+class CatalogCombinationProductHistory(BaseModel):
+    # Внутренняя квитанция содержит ключ и хэш запроса, публично нужен лишь результат.
+    result: CatalogCombinationHistoryResult
+
+
 class CatalogProductRevisionSnapshot(BaseModel):
     # Не возвращаем произвольные ключи JSONB или секреты из будущих полей снимка.
     model_config = ConfigDict(extra="ignore")
@@ -464,6 +533,7 @@ class CatalogProductRevisionSnapshot(BaseModel):
     brand: str | None = None
     manufacturer: str | None = None
     deleted_at: datetime | None = None
+    combination_create: CatalogCombinationProductHistory | None = Field(default=None, exclude_if=lambda value: value is None)
     attribute_change: CatalogProductAttributeChange | None = None
     variant_axis_change: CatalogProductVariantAxesChange | None = Field(
         default=None, exclude_if=lambda value: value is None,
@@ -491,12 +561,18 @@ class CatalogProductRevisionPage(BaseModel):
     has_more: bool
 
 
+class CatalogCombinationOfferHistory(BaseModel):
+    signature: str
+    values: dict[UUID, str | bool | CatalogAttributeOptionReference]
+
+
 class CatalogOfferRevisionSnapshot(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     sku: str | None = None
     sku_normalized: str | None = None
     status: Literal["draft", "active", "archived"] | None = None
+    combination_create: CatalogCombinationOfferHistory | None = Field(default=None, exclude_if=lambda value: value is None)
     attribute_change: CatalogProductAttributeChange | None = Field(default=None, exclude_if=lambda value: value is None)
     variant_axis_change: CatalogOfferVariantAxesChange | None = Field(
         default=None, exclude_if=lambda value: value is None,

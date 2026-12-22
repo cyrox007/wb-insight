@@ -49,7 +49,7 @@ def _validate_page(limit: int, offset: int) -> None:
 
 async def _append_revision(
     session: AsyncSession, product: CatalogProduct, request_id: UUID, action: str,
-    *, attribute_change: dict | None = None, variant_axis_change: dict | None = None,
+    *, attribute_change: dict | None = None, variant_axis_change: dict | None = None, combination_create: dict | None = None,
 ) -> None:
     snapshot = {
         "kind": product.kind, "status": product.status,
@@ -59,6 +59,8 @@ async def _append_revision(
         snapshot["attribute_change"] = attribute_change
     if variant_axis_change is not None:
         snapshot["variant_axis_change"] = variant_axis_change
+    if combination_create is not None:
+        snapshot["combination_create"] = combination_create
     if product.deleted_at is not None:
         snapshot["deleted_at"] = product.deleted_at.isoformat()
     session.add(CatalogProductRevision(
@@ -124,7 +126,7 @@ def _new_attribute_rows(value, target_key, target_id, definition, after):
 
 async def _save_offer_revision(
     session: AsyncSession, offer: CatalogOffer, request_id: UUID, action: str, *,
-    attribute_change: dict | None = None, variant_axis_change: dict | None = None,
+    attribute_change: dict | None = None, variant_axis_change: dict | None = None, combination_create: dict | None = None,
 ) -> CatalogOffer:
     await session.flush()
     # На UPDATE вычисляемое PostgreSQL поле может быть просрочено в ORM.
@@ -135,6 +137,8 @@ async def _save_offer_revision(
         snapshot["attribute_change"] = attribute_change
     if variant_axis_change is not None:
         snapshot["variant_axis_change"] = variant_axis_change
+    if combination_create is not None:
+        snapshot["combination_create"] = combination_create
     session.add(CatalogOfferRevision(
         user_id=offer.user_id, offer_id=offer.id, version=offer.version,
         actor_id=offer.user_id, request_id=request_id, action=action,

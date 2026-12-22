@@ -18,6 +18,7 @@ from schemas.catalog import (
     CatalogEffectiveOfferAttributePage, CatalogOfferAttributeCommand, CatalogOfferDraftCreate, CatalogOfferDraftPage, CatalogOfferDraftPatch, CatalogOfferDraftResult, CatalogOfferRevisionPage,
     CatalogVariantAxesApplied, CatalogVariantAxesConfirm, CatalogVariantAxesPreview, CatalogVariantAxesProposal,
     CatalogSimpleVariantProposal, CatalogSimpleVariantPreview,
+    CatalogCombinationProposal, CatalogCombinationConfirm, CatalogCombinationPreview, CatalogCombinationApplied,
     CatalogPageQuery, CatalogProductAttributeCommand, CatalogProductAttributePage, CatalogProductResult, CatalogProductRevisionPage, CatalogProductVersionCommand, CatalogSoftDeleteResult, CatalogVariantAxisPage,
 )
 from services.catalog_draft_service import (
@@ -30,6 +31,7 @@ from services.catalog_variant_axes_service import (
     apply_catalog_variant_axes, list_catalog_variant_axes, preview_catalog_variant_axes,
 )
 from services.catalog_product_conversion_service import preview_simple_to_variable
+from services.catalog_combination_service import apply_catalog_combinations, preview_catalog_combinations
 from utils.responce_helps import response_error
 
 
@@ -444,6 +446,40 @@ async def preview_variant_axes(
         result = await preview_catalog_variant_axes(
             session, owner_id=owner_id, product_id=product_id,
             attribute_ids=payload.attribute_ids, offer_values=payload.explicit_values(),
+        )
+        response.headers["Cache-Control"] = "private, no-store"
+        return result
+    except CatalogDraftError as exc:
+        error = _draft_error(exc)
+        error.headers["Cache-Control"] = "private, no-store"
+        return error
+
+
+@router.post("/{product_id}/variant-combinations/preview", response_model=CatalogCombinationPreview)
+async def preview_combinations(
+    product_id: UUID, payload: CatalogCombinationProposal, response: Response,
+    owner_id: UUID = Depends(_catalog_preview_actor),
+    session: AsyncSession = Depends(_catalog_preview_session, scope="function"),
+):
+    try:
+        result = await preview_catalog_combinations(session, owner_id=owner_id, product_id=product_id, proposal=payload)
+        response.headers["Cache-Control"] = "private, no-store"
+        return result
+    except CatalogDraftError as exc:
+        error = _draft_error(exc)
+        error.headers["Cache-Control"] = "private, no-store"
+        return error
+
+
+@router.post("/{product_id}/variant-combinations", response_model=CatalogCombinationApplied)
+async def create_combinations(
+    product_id: UUID, payload: CatalogCombinationConfirm, response: Response,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        result = await apply_catalog_combinations(
+            session, owner_id=owner_id, product_id=product_id, proposal=payload, request_id=uuid4(),
         )
         response.headers["Cache-Control"] = "private, no-store"
         return result
