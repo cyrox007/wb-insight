@@ -1,5 +1,5 @@
 """HTTP-контракты локальной классификации каталога."""
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -33,10 +33,20 @@ class CategoryResult(BaseModel):
     version: int
 
 
+class CategoryDependency(BaseModel):
+    id: UUID
+    version: int
+    state: Literal["draft", "active", "archived", "deleted"]
+
+
 class CategoryArchivePreview(BaseModel):
     version: int
     active_children: int
     assigned_products: int
+    assignments_by_state: dict[str, int]
+    dependencies: list[CategoryDependency]
+    dependencies_truncated: bool
+    blockers: list[str]
     can_archive: bool
 
 

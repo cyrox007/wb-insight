@@ -1,7 +1,7 @@
 """Сериализованное дерево категорий продавца и его назначения."""
 from uuid import uuid4
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, select
 from sqlalchemy.exc import IntegrityError
 
 from models.catalog import CatalogCategory, CatalogProduct, CatalogProductCategory
@@ -104,11 +104,25 @@ async def _archive_impact(session, category):
         CatalogCategory.user_id == category.user_id, CatalogCategory.parent_id == category.id,
         CatalogCategory.active.is_(True),
     ))
-    products = await session.scalar(select(func.count()).select_from(CatalogProductCategory).where(
-        CatalogProductCategory.user_id == category.user_id, CatalogProductCategory.category_id == category.id,
-    ))
+    state = case((CatalogProduct.deleted_at.is_not(None), "deleted"), else_=CatalogProduct.status)
+    scope = (
+        select(CatalogProduct.id, CatalogProduct.version, state.label("state"))
+        .join(CatalogProductCategory, (CatalogProductCategory.user_id == CatalogProduct.user_id)
+              & (CatalogProductCategory.product_id == CatalogProduct.id))
+        .where(CatalogProductCategory.user_id == category.user_id, CatalogProductCategory.category_id == category.id)
+        .subquery()
+    )
+    counts = dict.fromkeys(("draft", "active", "archived", "deleted"), 0)
+    counts.update(dict((await session.execute(select(scope.c.state, func.count()).group_by(scope.c.state))).all()))
+    products = sum(counts.values())
+    dependencies = (await session.execute(select(scope).order_by(scope.c.id).limit(100))).mappings().all()
+    blockers = (["ACTIVE_CHILDREN"] if children else []) + (["PRODUCT_ASSIGNMENTS"] if products else [])
+    if not category.active:
+        blockers.append("CATEGORY_ALREADY_ARCHIVED")
     return dict(version=category.version, active_children=children, assigned_products=products,
-                can_archive=category.active and not children and not products)
+                assignments_by_state=counts, dependencies=[dict(row) for row in dependencies],
+                dependencies_truncated=products > len(dependencies), blockers=blockers,
+                can_archive=not blockers)
 
 
 async def preview_archive_category(session, owner_id, category_id):
@@ -131,10 +145,10 @@ async def archive_category(session, owner_id, category_id, expected_version):
 
 async def _product(session, owner_id, product_id, *, lock):
     stmt = select(CatalogProduct).where(
-        CatalogProduct.user_id == owner_id, CatalogProduct.id == product_id, CatalogProduct.deleted_at.is_(None),
+        CatalogProduct.user_id == owner_id, CatalogProduct.id == product_id,
     )
     product = await session.scalar(stmt.with_for_update() if lock else stmt)
-    if product is None or product.status not in ("draft", "active"):
+    if product is None:
         raise CatalogDraftError("PRODUCT_NOT_FOUND", "Товар не найден")
     return product
 
@@ -164,11 +178,16 @@ async def set_product_categories(session, owner_id, product_id, payload, request
         await _lock_seller(session, owner_id)
         product = await _product(session, owner_id, product_id, lock=True)
         _version(product, payload.expected_version)
-        tree = await _tree(session, owner_id)
-        for category_id in ids:
-            _get(tree, category_id)
         previous = await _assignments(session, product)
         before = _result(product, previous)
+        if product.deleted_at is not None or product.status == "archived":
+            # Только явное снятие существующих связей, без новых назначений и смены основной.
+            if not set(ids).issubset(before["category_ids"]) or payload.primary_id not in (None, before["primary_id"]):
+                raise CatalogDraftError("INACTIVE_PRODUCT_CATEGORY", "У архивного или скрытого товара можно только снять категории")
+        else:
+            tree = await _tree(session, owner_id)
+            for category_id in ids:
+                _get(tree, category_id)
         if before["category_ids"] == ids and before["primary_id"] == payload.primary_id:
             return before
         await session.execute(delete(CatalogProductCategory).where(

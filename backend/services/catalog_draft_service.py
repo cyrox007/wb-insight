@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from models.catalog import (
-    CatalogAttributeDefinition, CatalogAttributeOption, CatalogOffer, CatalogOfferAttributeValue,
+    CatalogAttributeDefinition, CatalogAttributeOption, CatalogCategory, CatalogProductCategory, CatalogOffer, CatalogOfferAttributeValue,
     CatalogOfferRevision, CatalogProduct, CatalogProductAttributeValue, CatalogProductRevision, CatalogProductVariantAxis,
 )
 from models.subscription_model import SubscriptionStatus
@@ -820,6 +820,38 @@ async def activate_catalog_draft(
         return product, offer
 
 
+async def _restore_origin_version(session, product):
+    """Категорийные ревизии не меняют жизненный цикл; проверяем непрерывность и состояние."""
+    revision = CatalogProductRevision
+    scope = (revision.user_id == product.user_id, revision.product_id == product.id)
+    origin = await session.scalar(select(revision.version).where(
+        *scope, revision.version <= product.version, revision.action != "categories",
+    ).order_by(revision.version.desc()).limit(1))
+    if origin is None:
+        raise CatalogDraftError("PRODUCT_NOT_RESTORABLE", "История не подтверждает восстановление товара")
+    expected_deleted = product.deleted_at.isoformat() if product.deleted_at is not None else None
+    tail = await session.scalar(select(func.count()).select_from(revision).where(
+        *scope, revision.version > origin, revision.version <= product.version,
+        revision.action == "categories", revision.snapshot["status"].as_string() == product.status,
+        revision.snapshot["deleted_at"].as_string().is_not_distinct_from(expected_deleted),
+        revision.snapshot.has_key("category_change"),
+    ))
+    if tail != product.version - origin:
+        raise CatalogDraftError("PRODUCT_NOT_RESTORABLE", "История не подтверждает восстановление товара")
+    return origin
+
+
+async def _validate_restore_categories(session, product):
+    # Блокировка продавца уже удерживается: категории нельзя архивировать или менять параллельно.
+    invalid = await session.scalar(select(CatalogProductCategory.category_id).join(
+        CatalogCategory, (CatalogCategory.user_id == CatalogProductCategory.user_id)
+        & (CatalogCategory.id == CatalogProductCategory.category_id),
+    ).where(CatalogProductCategory.user_id == product.user_id,
+            CatalogProductCategory.product_id == product.id, CatalogCategory.active.is_(False)).limit(1))
+    if invalid is not None:
+        raise CatalogDraftError("PRODUCT_NOT_RESTORABLE", "Снимите недоступные категории перед восстановлением товара")
+
+
 async def restore_catalog_draft(
     session: AsyncSession, *, owner_id: UUID, product_id: UUID, request_id: UUID,
     expected_version: int,
@@ -829,6 +861,7 @@ async def restore_catalog_draft(
     _require_expected_version(expected_version)
     async with session.begin_nested():
         product = await _lock_owned_product(session, owner_id, product_id, expected_version)
+        origin_version = await _restore_origin_version(session, product)
         if product.deleted_at is not None:
             if product.status != "draft":
                 raise CatalogDraftError("PRODUCT_NOT_RESTORABLE", "Восстановить можно только скрытый черновик")
@@ -836,12 +869,12 @@ async def restore_catalog_draft(
                 select(CatalogProductRevision).where(
                     CatalogProductRevision.user_id == owner_id,
                     CatalogProductRevision.product_id == product_id,
-                    CatalogProductRevision.version.in_((product.version, product.version - 1)),
+                    CatalogProductRevision.version.in_((origin_version, origin_version - 1)),
                 )
             )).all()
             history = {revision.version: revision for revision in revisions}
-            current = history.get(product.version)
-            previous = history.get(product.version - 1)
+            current = history.get(origin_version)
+            previous = history.get(origin_version - 1)
             if (
                 current is None
                 or current.action != "soft_delete"
@@ -851,6 +884,7 @@ async def restore_catalog_draft(
                 or previous.snapshot.get("status") != "draft"
             ):
                 raise CatalogDraftError("PRODUCT_NOT_RESTORABLE", "История не подтверждает локальное скрытие черновика")
+            await _validate_restore_categories(session, product)
             product.deleted_at = None
             product.version += 1
             return await _save_revision(session, product, request_id, "restore_soft_delete")
@@ -864,15 +898,16 @@ async def restore_catalog_draft(
                 select(revision.version, revision.action, revision.snapshot["status"].as_string().label("status"))
                 .where(
                     revision.user_id == owner_id, revision.product_id == product_id,
-                    revision.version.in_((product.version, product.version - 1)),
+                    revision.version.in_((origin_version, origin_version - 1)),
                 )
             )).all()
         }
         if (
-            history.get(product.version) != ("archive", "archived")
-            or history.get(product.version - 1, (None, None))[1] != "draft"
+            history.get(origin_version) != ("archive", "archived")
+            or history.get(origin_version - 1, (None, None))[1] != "draft"
         ):
             raise CatalogDraftError("PRODUCT_NOT_RESTORABLE", "История не подтверждает архивирование черновика")
+        await _validate_restore_categories(session, product)
         product.status = "draft"
         product.version += 1
         return await _save_revision(session, product, request_id, "restore")
