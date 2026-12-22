@@ -295,3 +295,20 @@ class CatalogOfferAttributeValue(_TypedCatalogAttributeValue, Database.Base):
     __table_args__ = _attribute_value_constraints("offer_id", "catalog_offers", "oav")
 
     offer_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, sort_order=-1)
+
+
+class CatalogVariantAxisReceipt(Database.Base):
+    """Результат подтверждения, включая команды без изменения каталога."""
+
+    __tablename__ = "catalog_variant_axis_receipts"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ("user_id", "product_id"), ("catalog_products.user_id", "catalog_products.id"),
+            name="fk_catalog_axis_receipt_owner_product",
+        ),
+    )
+    user_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    product_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    idempotency_key: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    command_digest: Mapped[str] = mapped_column(String(64))
+    result: Mapped[dict] = mapped_column(JSONB)

@@ -344,7 +344,12 @@ async function runVisual(browser, currentOrigin) {
             await mkdir(join(output, variant), { recursive: true })
             // Раздельные экземпляры исключают влияние накопленного состояния
             // растеризации первой сборки на вторую. Сравнение пикселей остаётся строгим.
-            const variantBrowser = await chromium.launch({ executablePath: process.env.WB_QA_BROWSER || undefined })
+            const variantBrowser = await chromium.launch({
+                executablePath: process.env.WB_QA_BROWSER || undefined,
+                // Повторная растеризация границ длинной таблицы меняла оттенки
+                // пикселей сглаживания. Обе сборки снимаем полным программным кадром.
+                args: ['--disable-gpu-rasterization', '--disable-partial-raster', '--run-all-compositor-stages-before-draw'],
+            })
             try {
                 for (const width of widths) {
                     for (const [name, scenario] of scenarios) {

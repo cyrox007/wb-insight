@@ -1,23 +1,28 @@
 """Локальный каталог черновиков, без публикации и запросов на площадки."""
 
+from collections.abc import AsyncIterator
 from typing import Annotated
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.database import Database
 from core.dependencies import get_db_session
 from core.middleware import auth_middle
 from schemas.catalog import (
     CatalogActivationCommand, CatalogActivationPreview, CatalogActivationResult, CatalogArchivePreview, CatalogArchiveResult, CatalogDeletePreview, CatalogDraftCreate, CatalogDraftPage, CatalogDraftPatch,
     CatalogAttributeDefinitionCreate, CatalogAttributeDefinitionCreated, CatalogAttributeDefinitionPage, CatalogAttributeOptionPage, CatalogDraftQuery, CatalogDraftResult,
     CatalogEffectiveOfferAttributePage, CatalogOfferAttributeCommand, CatalogOfferDraftCreate, CatalogOfferDraftPage, CatalogOfferDraftPatch, CatalogOfferDraftResult, CatalogOfferRevisionPage,
+    CatalogVariantAxesApplied, CatalogVariantAxesConfirm, CatalogVariantAxesPreview, CatalogVariantAxesProposal,
     CatalogPageQuery, CatalogProductAttributeCommand, CatalogProductAttributePage, CatalogProductResult, CatalogProductRevisionPage, CatalogProductVersionCommand, CatalogSoftDeleteResult, CatalogVariantAxisPage,
 )
 from services.catalog_draft_service import (
     CatalogDraftError, activate_catalog_draft, catalog_list_limit_types, catalog_write_limit_types, has_catalog_tariff_access, archive_catalog_draft, create_catalog_draft, create_catalog_offer_draft, list_catalog_drafts,
     create_catalog_attribute_definition, list_catalog_attribute_definitions, list_catalog_attribute_options, list_catalog_offer_attributes, list_catalog_offer_drafts, list_catalog_offer_revisions, list_effective_catalog_offer_attributes, list_catalog_product_attributes, list_catalog_product_revisions, list_catalog_variant_axes,
+    apply_catalog_variant_axes, preview_catalog_variant_axes,
     preview_catalog_draft_activation, preview_catalog_draft_archive, preview_catalog_draft_delete,
     read_catalog_product, restore_catalog_draft, set_catalog_draft_offer_attribute, set_catalog_draft_product_attribute, soft_delete_catalog_draft, update_catalog_draft, update_catalog_offer_draft,
 )
@@ -34,6 +39,7 @@ _STATUS_BY_CODE = {
     "PRODUCT_NOT_FOUND": status.HTTP_404_NOT_FOUND,
     "VERSION_CONFLICT": status.HTTP_409_CONFLICT,
     "OFFERS_CHANGED": status.HTTP_409_CONFLICT,
+    "IDEMPOTENCY_CONFLICT": status.HTTP_409_CONFLICT,
     "INVALID_OFFER_SNAPSHOT": status.HTTP_422_UNPROCESSABLE_CONTENT,
     "PRODUCT_NOT_DRAFT": status.HTTP_409_CONFLICT,
     "PRODUCT_ALREADY_DELETED": status.HTTP_409_CONFLICT,
@@ -72,6 +78,22 @@ async def _catalog_actor(
     return await _catalog_actor_with_limits(
         request, session, catalog_write_limit_types(),
     )
+
+
+async def _catalog_preview_session() -> AsyncIterator[AsyncSession]:
+    # Не используем общий HTTP-сеанс: соседние зависимости могут уже читать из него.
+    # Фабрика остаётся общей (в том числе для изолированных PostgreSQL-тестов).
+    async with Database.sessionmaker()() as session:
+        async with session.begin():
+            await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+            yield session
+
+
+async def _catalog_preview_actor(
+    request: Request,
+    session: AsyncSession = Depends(_catalog_preview_session, scope="function"),
+) -> UUID:
+    return await _catalog_actor(request, session)
 
 
 async def _catalog_list_actor(
@@ -404,6 +426,49 @@ async def read_variant_axes(
         return {"items": items, "limit": query.limit, "offset": query.offset, "has_more": has_more}
     except CatalogDraftError as exc:
         return _draft_error(exc)
+
+
+@router.post("/{product_id}/variant-axes/preview", response_model=CatalogVariantAxesPreview)
+async def preview_variant_axes(
+    product_id: UUID,
+    payload: CatalogVariantAxesProposal,
+    response: Response,
+    owner_id: UUID = Depends(_catalog_preview_actor),
+    session: AsyncSession = Depends(_catalog_preview_session, scope="function"),
+):
+    try:
+        result = await preview_catalog_variant_axes(
+            session, owner_id=owner_id, product_id=product_id,
+            attribute_ids=payload.attribute_ids, offer_values=payload.explicit_values(),
+        )
+        response.headers["Cache-Control"] = "private, no-store"
+        return result
+    except CatalogDraftError as exc:
+        error = _draft_error(exc)
+        error.headers["Cache-Control"] = "private, no-store"
+        return error
+
+
+@router.put("/{product_id}/variant-axes", response_model=CatalogVariantAxesApplied)
+async def apply_variant_axes(
+    product_id: UUID,
+    payload: CatalogVariantAxesConfirm,
+    response: Response,
+    owner_id: UUID = Depends(_catalog_actor),
+    session: AsyncSession = Depends(get_db_session, scope="function"),
+):
+    try:
+        result = await apply_catalog_variant_axes(
+            session, owner_id=owner_id, product_id=product_id, request_id=uuid4(),
+            attribute_ids=payload.attribute_ids, offer_values=payload.explicit_values(),
+            preview_token=payload.preview_token, idempotency_key=payload.idempotency_key,
+        )
+        response.headers["Cache-Control"] = "private, no-store"
+        return result
+    except CatalogDraftError as exc:
+        error = _draft_error(exc)
+        error.headers["Cache-Control"] = "private, no-store"
+        return error
 
 
 @router.get("/{product_id}/offers", response_model=CatalogOfferDraftPage)
