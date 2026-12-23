@@ -420,8 +420,11 @@ async def test_impact_query_profile(group):
         assert len(result["offer_items"])==min(expected_offers,100)
         assert result["truncated"]==(expected_products>100) and result["offers_truncated"]==(expected_offers>100)
         assert result==_ok(await group.client.post(path,headers=group.headers(),json=body))
-        assert not any(statement.lstrip().upper().startswith(("INSERT","UPDATE","DELETE")) for statement in statements)
-        measurements.append((expected_products,expected_offers,len(statements)))
+        # Независимый HTTP-аудит записывает этапы авторизации; данные каталога read-only.
+        writes = [statement for statement in statements if statement.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))]
+        assert all(statement.lstrip().upper().startswith("INSERT INTO OPERATION_LOG_EVENTS ") for statement in writes), writes
+        reads = sum(statement.lstrip().upper().startswith("SELECT") for statement in statements)
+        measurements.append((expected_products, expected_offers, len(statements), reads, len(writes)))
 
     await measure(0,0)
     await assign(group,[cat])
@@ -440,4 +443,4 @@ async def test_impact_query_profile(group):
         db.add_all([CatalogOffer(user_id=group.owner.id,product_id=extra.id,sku=f"profile-{i}") for i in range(150)])
     await measure(101,154)
     print("CATEGORY IMPACT SQL:",measurements)
-    assert len({count for _,_,count in measurements})==1
+    assert len({reads for _, _, _, reads, _ in measurements}) == 1
