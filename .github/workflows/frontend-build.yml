@@ -229,7 +229,7 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/wb-visual-baseline" "$baseline"
           baseline_frontend="$RUNNER_TEMP/wb-visual-baseline/frontend"
           # Один и тот же исправленный набор зависимостей для обеих сборок.
-          # В исходной сборке меняются только проверенные исправления Vite/semver.
+          # В исходной сборке меняются только проверенные исправления Vite/semver/Axios.
           node --input-type=module - "$baseline_frontend" <<'NODE'
           import assert from 'node:assert/strict'
           import { readFileSync, writeFileSync } from 'node:fs'
@@ -239,6 +239,8 @@ jobs:
           const oldManifest = json(directory + '/package.json')
           const currentManifest = json('frontend/package.json')
           oldManifest.devDependencies.vite = currentManifest.devDependencies.vite
+          assert.equal(currentManifest.dependencies.axios, '^1.21.0')
+          oldManifest.dependencies.axios = currentManifest.dependencies.axios
           for (const section of ['dependencies', 'devDependencies', 'overrides']) {
             assert.deepEqual(oldManifest[section], currentManifest[section])
           }
@@ -246,13 +248,17 @@ jobs:
           const oldLock = json(directory + '/package-lock.json')
           const currentLock = json('frontend/package-lock.json')
           oldLock.packages[''].devDependencies.vite = currentLock.packages[''].devDependencies.vite
-          for (const name of ['vite', 'semver']) {
+          assert.equal(currentLock.packages[''].dependencies.axios, '^1.21.0')
+          oldLock.packages[''].dependencies.axios = currentLock.packages[''].dependencies.axios
+          for (const name of ['vite', 'semver', 'axios']) {
             const path = 'node_modules/' + name
-            assert.equal(currentLock.packages[path].version, { vite: '7.3.8', semver: '6.3.2' }[name])
+            assert.equal(currentLock.packages[path].version, { vite: '7.3.8', semver: '6.3.2', axios: '1.21.0' }[name])
             for (const key of ['version', 'resolved', 'integrity']) {
               oldLock.packages[path][key] = currentLock.packages[path][key]
             }
           }
+          assert.equal(currentLock.packages['node_modules/axios'].resolved, 'https://registry.npmjs.org/axios/-/axios-1.21.0.tgz')
+          assert.equal(currentLock.packages['node_modules/axios'].integrity, 'sha512-YCzXMB53Q9PZBsh7yN7wtapit4WepwcHS2fP8QhGsBxSz5YtgYobV7GGlWlAJi+RxfU77GQTQi2DSLUma42EYA==')
           assert.deepEqual(oldLock, currentLock)
           writeFileSync(directory + '/package.json', JSON.stringify(oldManifest, null, 2) + '\n')
           NODE
