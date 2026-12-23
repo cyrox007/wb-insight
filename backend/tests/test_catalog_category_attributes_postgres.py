@@ -1,8 +1,10 @@
 """Правила категорий: PostgreSQL и публичный HTTP-контракт."""
 import asyncio
 from uuid import UUID, uuid4
+from decimal import Decimal
+from datetime import datetime, timezone
 
-from sqlalchemy import event, select
+from sqlalchemy import delete, event, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.dml import Delete
 from sqlalchemy.exc import IntegrityError
@@ -14,6 +16,11 @@ from models.catalog import (
 )
 from services import catalog_category_attribute_service as service, catalog_category_service as category_service
 from services import catalog_draft_service as draft_service
+from services import catalog_variant_axes_service as axis_service
+from settings import config
+from models.users_model import User
+from app import create_app
+from schemas.catalog_categories import CategoryAttributeImpact
 from services.catalog_draft_common import CatalogDraftError
 from test_catalog_categories_postgres import _create
 from test_catalog_variant_axes_postgres import group, _ok, pytestmark
@@ -37,10 +44,15 @@ async def resolve(group, name, offer=None):
     return _ok(await group.client.get(path, headers=group.headers(), params={"offer_id": str(offer.id)} if offer else {}))
 
 
+async def confirmed_body(group, path, body):
+    preview = _ok(await group.client.post(path+"/preview", headers=group.headers(), json=body))
+    return body | {"preview_token": preview["preview_token"]}, preview
+
+
 async def set_rule(group, category, name, values, required=False, remove=False):
     path = rule_path(group, category, name)
     body = {"expected_version": category["version"], "values": values, "required": required, "remove": remove}
-    preview = _ok(await group.client.post(path+"/preview", headers=group.headers(), json=body))
+    body, preview = await confirmed_body(group, path, body)
     response = await group.client.put(path, headers=group.headers(), json=body)
     assert response.status_code == 200, response.text
     result = response.json()
@@ -112,13 +124,14 @@ async def test_acl_validation_concurrency_and_database_contract(group):
     cat = await _create(group, "own")
     path = rule_path(group, cat, "size")
     body = {"expected_version":cat["version"],"values":[{"option_id":str(group.options["s"].id)}]}
-    wrong = body | {"values":[{"option_id":str(group.options["foreign"].id)}]}
+    wrong = body | {"values":[{"option_id":str(group.options["foreign"].id)}], "preview_token":"0"*64}
     assert (await group.client.put(path, headers=group.headers(), json=wrong)).status_code == 422
     for user, code in ((group.other,404),(group.reader,403)):
-        assert (await group.client.put(path, headers=group.headers(user), json=body)).status_code == code
-    replies = await asyncio.gather(*(group.client.put(path, headers=group.headers(), json=body | {
-        "values":[{"option_id":str(group.options[key].id)}],
-    }) for key in ("s","m")))
+        assert (await group.client.put(path, headers=group.headers(user), json=body | {"preview_token":"0"*64})).status_code == code
+    assert (await group.client.put(path, headers=group.headers(), json=body)).status_code == 422
+    commands = [(await confirmed_body(group,path,body | {"values":[{"option_id":str(group.options[key].id)}]}))[0]
+                for key in ("s","m")]
+    replies = await asyncio.gather(*(group.client.put(path, headers=group.headers(), json=command) for command in commands))
     assert sorted(reply.status_code for reply in replies) == [200,409]
     saved = _ok(await group.client.get(path, headers=group.headers()))
     assert saved["category_version"] == cat["version"] + 1
@@ -203,7 +216,7 @@ async def test_exact_types_and_foreign_definition(group):
         else:
             assert (await resolve(group, name))["selected_axis"]
     assert (await group.client.put(rule_path(group, category, "foreign"), headers=group.headers(),
-                                  json={"expected_version":category["version"],"values":[]})).status_code == 404
+                                  json={"expected_version":category["version"],"values":[],"preview_token":"0"*64})).status_code == 404
     assert await _full_snapshot(group) == before
 
 
@@ -285,7 +298,7 @@ async def test_rule_rollback_all_stages(group,monkeypatch,stage):
             raise CatalogDraftError("INVALID_ATTRIBUTE_VALUE","Контрольный откат")
         return result
 
-    body={"expected_version":saved["category_version"],"required":True,"values":[True]}
+    body,_=await confirmed_body(group,path,{"expected_version":saved["category_version"],"required":True,"values":[True]})
     with monkeypatch.context() as patch:
         patch.setattr(AsyncSession,"execute",execute)
         patch.setattr(AsyncSession,"flush",flush)
@@ -296,51 +309,74 @@ async def test_rule_rollback_all_stages(group,monkeypatch,stage):
     assert (await group.client.put(path,headers=group.headers(),json=body)).status_code==200
 
 
-@pytest.mark.parametrize("operation",["rule","move","assign","product","offer","archive"])
-async def test_concurrent_rule_writes_serialize(group,monkeypatch,operation):
+@pytest.mark.parametrize("operation",["rule","move","assign","product","offer","archive","axes","delete","create_offer"])
+@pytest.mark.parametrize("rule_first",[True,False])
+async def test_concurrent_rule_writes_serialize(group,monkeypatch,operation,rule_first):
     cat=await _create(group,"cat")
     parent=await _create(group,"parent")
     async with group.sessions() as db,db.begin():
         (await db.get(CatalogProduct,group.product.id)).status="draft"
-        (await db.get(CatalogOffer,group.offers[0].id)).status="draft"
-    # Archive requires empty category. Assignment race starts from no assignment.
+        for offer in group.offers[:4]:
+            (await db.get(CatalogOffer,offer.id)).status="draft"
+    # Архивирование требует пустой категории; конкурирующее назначение начинается без связи.
     if operation not in ("archive","assign"):
         assigned=await assign(group,[cat])
         version=assigned["product_version"]
     else:
         version=group.product.version
     path=rule_path(group,cat,"flag")
-    body={"expected_version":cat["version"],"values":[False]}
+    body,_=await confirmed_body(group,path,{"expected_version":cat["version"],"values":[False]})
+    alternate=None
+    axes_body,axes_preview=None,None
+    if operation=="rule":
+        alternate,_=await confirmed_body(group,path,{"expected_version":cat["version"],"values":[True]})
+    if operation=="axes":
+        axes_body=group.body(["size","color"])
+        axes_preview=_ok(await group.preview(axes_body))
+        assert axes_preview["can_apply"]
     entered, attempted, release=asyncio.Event(),asyncio.Event(),asyncio.Event()
     original_lock=service._lock_seller
     original_category=category_service._lock_seller
     original_draft=draft_service._require_active_seller
+    original_axes=axis_service._require_active_seller
+    blocked_pid=None
 
-    async def gated(session,owner_id):
+    async def gated(original,session,owner_id,*args,**kwargs):
+        nonlocal blocked_pid
+        if not kwargs.get("lock",True):
+            return await original(session,owner_id,*args,**kwargs)
         if entered.is_set():
+            blocked_pid=await session.scalar(select(func.pg_backend_pid()))
             attempted.set()
-            return await original_lock(session,owner_id)
-        await original_lock(session,owner_id)
+            return await original(session,owner_id,*args,**kwargs)
+        await original(session,owner_id,*args,**kwargs)
         entered.set()
         await asyncio.wait_for(release.wait(),5)
 
+    async def apply_lock(session,owner_id):
+        return await gated(original_lock,session,owner_id)
+
     async def category_lock(session,owner_id):
-        attempted.set()
-        return await original_category(session,owner_id)
+        return await gated(original_category,session,owner_id)
 
     async def draft_lock(session,owner_id,*args,**kwargs):
-        if kwargs.get("lock",True):
-            attempted.set()
-        return await original_draft(session,owner_id,*args,**kwargs)
+        return await gated(original_draft,session,owner_id,*args,**kwargs)
 
-    monkeypatch.setattr(service,"_lock_seller",gated)
+    async def axes_lock(session,owner_id,*args,**kwargs):
+        return await gated(original_axes,session,owner_id,*args,**kwargs)
+
+    monkeypatch.setattr(service,"_lock_seller",apply_lock)
     monkeypatch.setattr(category_service,"_lock_seller",category_lock)
     monkeypatch.setattr(draft_service,"_require_active_seller",draft_lock)
+    monkeypatch.setattr(axis_service,"_require_active_seller",axes_lock)
+
+    async def apply_rule():
+        return await group.client.put(path,headers=group.headers(),json=body)
 
     async def second():
         product=f"/catalog/products/{group.product.id}"
         if operation=="rule":
-            return await group.client.put(path,headers=group.headers(),json=body|{"values":[True]})
+            return await group.client.put(path,headers=group.headers(),json=alternate)
         if operation=="move":
             return await group.client.put(f"/catalog/categories/{cat['id']}/move",headers=group.headers(),json={
                 "expected_version":cat["version"],"parent_id":parent["id"],"sort_order":0})
@@ -353,21 +389,40 @@ async def test_concurrent_rule_writes_serialize(group,monkeypatch,operation):
         if operation=="product":
             return await group.client.put(product+f"/attributes/{group.attrs['flag'].id}",headers=group.headers(),
                                           json={"expected_version":version,"values":[True]})
+        if operation=="axes":
+            return await group.confirm(axes_body,axes_preview)
+        if operation=="delete":
+            return await group.client.post(product+"/soft-delete",headers=group.headers(),json={"expected_version":version})
+        if operation=="create_offer":
+            return await group.client.post(product+"/offers",headers=group.headers(),json={"sku":"Новый SKU"})
         return await group.client.put(product+f"/offers/{group.offers[0].id}/attributes/{group.attrs['flag'].id}",
                                      headers=group.headers(),json={"expected_version":group.offers[0].version,
                                      "expected_product_version":version,"values":[True]})
-    first=asyncio.create_task(group.client.put(path,headers=group.headers(),json=body))
+    first=asyncio.create_task((apply_rule if rule_first else second)())
     await asyncio.wait_for(entered.wait(),5)
-    rival=asyncio.create_task(second())
+    rival=asyncio.create_task((second if rule_first else apply_rule)())
     try:
         await asyncio.wait_for(attempted.wait(),5)
+        # Не предполагаем, что ожидание возникло: наблюдаем реальный блокирующий PID PostgreSQL.
+        async with group.sessions() as probe:
+            async with asyncio.timeout(3):
+                while not await probe.scalar(select(func.cardinality(func.pg_blocking_pids(blocked_pid)))):
+                    assert not rival.done()
+                    await asyncio.sleep(.01)
         assert not rival.done()
     finally:
         release.set()
     a,b=await asyncio.wait_for(asyncio.gather(first,rival),10)
-    assert a.status_code==200,a.text
-    assert b.status_code==(409 if operation in ("rule","move","archive") else 200),b.text
-    assert _ok(await group.client.get(path,headers=group.headers()))["values"]==[False]
+    if rule_first:
+        assert a.status_code==200,a.text
+        expected=409 if operation in ("rule","move","archive") else (201 if operation=="create_offer" else 200)
+        assert b.status_code==expected,b.text
+        assert _ok(await group.client.get(path,headers=group.headers()))["values"]==[False]
+    else:
+        assert a.status_code==(201 if operation=="create_offer" else 200),a.text
+        assert b.status_code==(404 if operation=="archive" else 409),b.text
+        unchanged=_ok(await group.client.get(path,headers=group.headers()))
+        assert unchanged["values"]==([True] if operation=="rule" else [])
 
 
 async def test_readonly_preview_keeps_one_snapshot_during_writer(group,monkeypatch):
@@ -447,3 +502,196 @@ async def test_impact_query_profile(group):
     await measure(101,154)
     print("CATEGORY IMPACT SQL:",measurements)
     assert len({reads for _, _, _, reads, _ in measurements}) == 1
+
+
+async def test_resolution_read_tariff_acl_and_readonly(group,monkeypatch):
+    monkeypatch.setattr(config,"CATALOG_READ_ENABLED",True)
+    async with group.sessions() as db,db.begin():
+        product=CatalogProduct(user_id=group.reader.id,kind="simple",title="Товар читателя")
+        other_product=CatalogProduct(user_id=group.reader.id,kind="simple",title="Другой товар")
+        attr=CatalogAttributeDefinition(user_id=group.reader.id,slug="flag-reader",type="boolean")
+        category=CatalogCategory(user_id=group.reader.id,name="Категория",slug="read-category")
+        db.add_all([product,other_product,attr,category])
+        await db.flush()
+        offer=CatalogOffer(user_id=group.reader.id,product_id=product.id,sku="Читатель-1")
+        foreign_offer=CatalogOffer(user_id=group.reader.id,product_id=other_product.id,sku="Читатель-2")
+        db.add_all([offer,foreign_offer,CatalogProductCategory(user_id=group.reader.id,product_id=product.id,category_id=category.id),
+                    CatalogCategoryAttributeRule(user_id=group.reader.id,category_id=category.id,attribute_id=attr.id),
+                    CatalogCategoryAttributeValue(user_id=group.reader.id,category_id=category.id,attribute_id=attr.id,
+                        value_type="boolean",value_boolean=False)])
+        await db.flush()
+    path=f"/catalog/products/{product.id}/category-attributes/{attr.id}"
+    header=group.headers(group.reader)
+    statements=[]
+    def record(conn,cursor,statement,parameters,context,executemany):
+        statements.append(statement)
+    engine=group.sessions.kw["bind"].sync_engine
+    event.listen(engine,"before_cursor_execute",record)
+    try:
+        result=_ok(await group.client.get(path,headers=header))
+    finally:
+        event.remove(engine,"before_cursor_execute",record)
+    writes={tuple(sql.lstrip().upper().split()[:3]) for sql in statements
+            if sql.lstrip().upper().startswith(("INSERT","UPDATE","DELETE"))}
+    assert writes<={("INSERT","INTO","AUDIT_EVENTS"),("INSERT","INTO","OPERATION_LOG_EVENTS")}
+    assert "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY" in statements
+    assert result["source"]=="category" and result["values"]==[False]
+    item=_ok(await group.client.get(path,headers=header,params={"offer_id":str(offer.id)}))
+    assert item["offer_id"]==str(offer.id) and item["values"]==[False]
+    assert (await group.client.get(path,headers=header,params={"offer_id":str(foreign_offer.id)})).status_code==404
+    assert (await group.client.get(path,headers=header,params={"offer_id":str(group.offers[0].id)})).status_code==404
+    assert (await group.client.get(path,headers=group.headers(group.other))).status_code==404
+    assert (await group.client.get(path)).status_code==401
+    writer=f"/catalog/categories/{category.id}/attributes/{attr.id}"
+    payload={"expected_version":category.version,"values":[True]}
+    assert (await group.client.post(writer+"/preview",headers=header,json=payload)).status_code==403
+    assert (await group.client.put(writer,headers=header,json=payload|{"preview_token":"0"*64})).status_code==403
+    monkeypatch.setattr(config,"CATALOG_READ_ENABLED",False)
+    assert (await group.client.get(path,headers=header)).status_code==403
+    monkeypatch.setattr(config,"CATALOG_READ_ENABLED",True)
+    monkeypatch.setattr(config,"CATALOG_DRAFT_WRITE_ENABLED",False)
+    assert _ok(await group.client.get(path,headers=header))==result
+    async with group.sessions() as db,db.begin():
+        (await db.get(User,group.reader.id)).is_active=False
+    assert (await group.client.get(path,headers=header)).status_code==401
+    async with group.sessions() as db,db.begin():
+        (await db.get(User,group.reader.id)).is_active=True
+    async with group.sessions() as db,db.begin():
+        assert (await db.get(CatalogProduct,product.id)).version==product.version
+        assert (await db.get(CatalogOffer,offer.id)).version==offer.version
+        row=await db.get(CatalogCategoryAttributeValue,(group.reader.id,category.id,attr.id,0))
+        assert row.value_boolean is False
+        (await db.get(CatalogOffer,offer.id)).deleted_at=datetime.now(timezone.utc)
+    assert (await group.client.get(path,headers=header,params={"offer_id":str(offer.id)})).status_code==404
+    async with group.sessions() as db,db.begin():
+        (await db.get(CatalogProduct,product.id)).deleted_at=datetime.now(timezone.utc)
+    assert (await group.client.get(path,headers=header)).status_code==404
+
+
+async def test_numeric_api_and_postgresql_precision_contract(group):
+    async with group.sessions() as db,db.begin():
+        definition=CatalogAttributeDefinition(user_id=group.owner.id,slug="number-r04",type="number")
+        db.add(definition)
+        await db.flush()
+    group.attrs["number-r04"]=definition
+    category=await _create(group,"number")
+    path=rule_path(group,category,"number-r04")
+    for value in ("0","-1","1.12345678","-999999999999999999999999.99999999","1.23000000"):
+        saved=await set_rule(group,category,"number-r04",[value])
+        category["version"]=saved["category_version"]
+        assert _ok(await group.client.get(path,headers=group.headers()))["values"]==[value]
+    for value in ("1.123456789","1e-8","1E+3","1000000000000000000000000","NaN","Infinity",
+                  "1.",".1","1,1","1.000000000",1.25,True):
+        response=await group.client.post(path+"/preview",headers=group.headers(),
+            json={"expected_version":category["version"],"values":[value]})
+        assert response.status_code==422,(value,response.text)
+    async with group.sessions() as db:
+        for value in (Decimal("1.123456789"),Decimal("1e24"),Decimal("NaN")):
+            with pytest.raises(IntegrityError):
+                async with db.begin_nested():
+                    row=await db.get(CatalogCategoryAttributeValue,(group.owner.id,UUID(category["id"]),definition.id,0))
+                    row.value_number=value
+                    await db.flush()
+        assert (await db.get(CatalogCategoryAttributeValue,
+            (group.owner.id,UUID(category["id"]),definition.id,0))).value_number==Decimal("1.23000000")
+    assert _ok(await group.client.get(path,headers=group.headers()))["values"]==["1.23000000"]
+
+
+async def test_fixed_statistics_empty_and_axis_diagnostic(group):
+    category=await _create(group,"axis")
+    path=rule_path(group,category,"flag")
+    empty=_ok(await group.client.post(path+"/preview",headers=group.headers(),
+        json={"expected_version":category["version"],"required":True,"values":[False]}))
+    keys={"default_conflict","missing_required","offer_policy_conflict"}
+    zeros={key:{"introduced":0,"resolved":0} for key in keys}
+    assert empty["product_sample_statistics"]==zeros and empty["offer_sample_statistics"]==zeros
+    schema=CategoryAttributeImpact.model_json_schema()
+    properties=schema["$defs"]["CategoryAttributeSampleStatistics"]["properties"]
+    assert set(properties)==keys
+    openapi=create_app().openapi()
+    components=openapi["components"]["schemas"]
+    assert set(components["CategoryAttributeSampleStatistics"]["properties"])==keys
+    assert "preview_token" in components["CategoryAttributeApplyCommand"]["required"]
+    await assign(group,[category])
+    # Выбранная ось обязательна на конкретном ТП, но не на карточке без контекста ТП.
+    assert (await resolve(group,"color",group.offers[0]))["missing_required"] is False
+    for required in (True,False):
+        async with group.sessions() as db,db.begin():
+            (await db.get(CatalogAttributeDefinition,group.attrs["color"].id)).required=required
+            await db.execute(delete(CatalogOfferAttributeValue).where(
+                CatalogOfferAttributeValue.user_id==group.owner.id,
+                CatalogOfferAttributeValue.offer_id==group.offers[0].id,
+                CatalogOfferAttributeValue.attribute_id==group.attrs["color"].id))
+        item=await resolve(group,"color",group.offers[0])
+        assert item["selected_axis"] and item["required"] is required and item["missing_required"]
+        card=await resolve(group,"color")
+        assert card["selected_axis"] and card["required"] is required and not card["missing_required"]
+    assert (await resolve(group,"flag",group.offers[0]))["missing_required"]
+    assert (await resolve(group,"flag"))["missing_required"]
+
+
+async def test_preview_token_covers_objects_outside_samples(group):
+    category=await _create(group,"sample")
+    await assign(group,[category])
+    hot=UUID("ffffffff-ffff-ffff-ffff-ffffffffffff")
+    offer_id=UUID("ffffffff-ffff-ffff-ffff-fffffffffffe")
+    async with group.sessions() as db,db.begin():
+        products=[CatalogProduct(user_id=group.owner.id,kind="simple",title=f"Тест {i}") for i in range(100)]
+        db.add_all([*products,CatalogProduct(id=hot,user_id=group.owner.id,kind="simple",title="За выборкой")])
+        await db.flush()
+        db.add_all([CatalogProductCategory(user_id=group.owner.id,product_id=p.id,category_id=UUID(category["id"])) for p in products])
+        db.add(CatalogProductCategory(user_id=group.owner.id,product_id=hot,category_id=UUID(category["id"])))
+        db.add_all([CatalogOffer(user_id=group.owner.id,product_id=p.id,sku=f"TEST-{i}") for i,p in enumerate(products)])
+        db.add(CatalogOffer(id=offer_id,user_id=group.owner.id,product_id=hot,sku="TEST-LAST"))
+    path=rule_path(group,category,"flag")
+    command={"expected_version":category["version"],"values":[False]}
+    confirmed,preview=await confirmed_body(group,path,command)
+    assert preview["truncated"] and preview["offers_truncated"]
+    assert all(row["before"]["product_id"]!=str(hot) for row in preview["items"])
+    assert all(row["before"]["offer_id"]!=str(offer_id) for row in preview["offer_items"])
+    response=await group.client.put(f"/catalog/products/{hot}/attributes/{group.attrs['flag'].id}",
+                                     headers=group.headers(),json={"expected_version":1,"values":[True]})
+    assert response.status_code==200,response.text
+    stale=await group.client.put(path,headers=group.headers(),json=confirmed)
+    assert stale.status_code==409,stale.text
+    assert not _ok(await group.client.get(path,headers=group.headers()))["exists"]
+    latest,updated=await confirmed_body(group,path,command)
+    assert updated["preview_token"]!=preview["preview_token"]
+    # Обе ограниченные выборки могут остаться прежними: токен защищает весь потенциальный scope.
+    assert updated["items"]==preview["items"] and updated["offer_items"]==preview["offer_items"]
+    changed=await group.client.put(f"/catalog/products/{hot}/offers/{offer_id}/attributes/{group.attrs['flag'].id}",
+                                    headers=group.headers(),json={"expected_version":1,"expected_product_version":2,"values":[False]})
+    assert changed.status_code==200,changed.text
+    assert (await group.client.put(path,headers=group.headers(),json=latest)).status_code==409
+    final,_=await confirmed_body(group,path,command)
+    assert (await group.client.put(path,headers=group.headers(),json=final)).status_code==200
+
+
+async def test_other_seller_not_blocked_by_category_writer(group):
+    await _create(group,"independent")
+    async with group.sessions() as first,first.begin():
+        await category_service._lock_seller(first,group.owner.id)
+        response=await asyncio.wait_for(group.client.post("/catalog/categories",headers=group.headers(group.other),
+            json={"name":"Независимая","slug":"independent"}),3)
+        assert response.status_code==201,response.text
+
+
+async def test_preview_token_related_branches_but_not_unrelated_rule(group):
+    target=await _create(group,"target")
+    related=await _create(group,"related")
+    unrelated=await _create(group,"unrelated")
+    await assign(group,[target,related])
+    path=rule_path(group,target,"flag")
+    body={"expected_version":target["version"],"values":[False]}
+    first,preview=await confirmed_body(group,path,body)
+    await set_rule(group,unrelated,"flag",[True])
+    same,_=await confirmed_body(group,path,body)
+    assert same["preview_token"]==first["preview_token"]
+    await set_rule(group,related,"flag",[True])
+    stale=await group.client.put(path,headers=group.headers(),json=first)
+    assert stale.status_code==409,stale.text
+    result=_ok(await group.client.get(path,headers=group.headers()))
+    assert not result["exists"] and result["category_version"]==target["version"]
+    latest,updated=await confirmed_body(group,path,body)
+    assert updated["preview_token"]!=preview["preview_token"]
+    assert (await group.client.put(path,headers=group.headers(),json=latest)).status_code==200

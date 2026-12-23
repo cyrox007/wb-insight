@@ -1,0 +1,97 @@
+name: PIM-03 category defaults profile
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [dev]
+    paths:
+      - 'backend/tests/perf_catalog_category_attributes.py'
+      - '.github/workflows/category-defaults-profile.yml'
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  compare-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [small, medium, large]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: wb_category_profile_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 55432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql/data:rw
+          --health-cmd "pg_isready -U postgres -d wb_category_profile_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      APP_ENV: development
+      JWT_SECRET_KEY: profile-ci-only-key
+      API_TOKEN_ENCRYPTION_KEY: profile-ci-only-encryption-key
+      DB_HOST: 127.0.0.1
+      DB_PORT: '55432'
+      DB_NAME: wb_category_profile_test
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      SBER_ACQUIRING_ENABLED: 'false'
+      MAIL_DELIVERY_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+      - name: Подготовка одинаковых условий и исходного SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          baseline=1b8a1030ba82468004acd8f2e79072f1ebfe6455
+          git fetch --no-tags --depth=1 origin "$baseline"
+          git worktree add --detach "$RUNNER_TEMP/pim-profile-baseline" "$baseline"
+          cmp backend/requirements-dev.txt "$RUNNER_TEMP/pim-profile-baseline/backend/requirements-dev.txt"
+          cmp backend/requirements.txt "$RUNNER_TEMP/pim-profile-baseline/backend/requirements.txt"
+          python -m pip install -r backend/requirements-dev.txt
+          mkdir -p "$RUNNER_TEMP/pim-profile"
+          (cd backend && alembic upgrade head)
+          echo "Baseline: $baseline"
+          echo "Candidate: $(git rev-parse HEAD)"
+      - name: Синтетическая база
+        working-directory: backend
+        run: PYTHONPATH=. python tests/perf_catalog_category_attributes.py seed --profile ${{ matrix.profile }}
+      - name: Измерение исходной версии
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/pim-profile-baseline/backend"
+          PYTHONPATH=. python "$GITHUB_WORKSPACE/backend/tests/perf_catalog_category_attributes.py" measure --profile ${{ matrix.profile }} --label baseline --output "$RUNNER_TEMP/pim-profile/baseline.json"
+      - name: Измерение кандидата на той же базе
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd backend
+          PYTHONPATH=. python tests/perf_catalog_category_attributes.py measure --profile ${{ matrix.profile }} --label candidate --output "$RUNNER_TEMP/pim-profile/candidate.json"
+      - name: Сверка результатов и сравнительный профиль
+        working-directory: backend
+        run: PYTHONPATH=. python tests/perf_catalog_category_attributes.py compare --before "$RUNNER_TEMP/pim-profile/baseline.json" --after "$RUNNER_TEMP/pim-profile/candidate.json" --output "$RUNNER_TEMP/pim-profile/comparison.json"
+      - name: Сохранение измерений и планов PostgreSQL
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pim-03-category-profile-${{ matrix.profile }}
+          path: ${{ runner.temp }}/pim-profile/
+          if-no-files-found: warn
+          retention-days: 14

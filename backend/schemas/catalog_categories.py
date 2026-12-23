@@ -69,6 +69,10 @@ class CategoryAttributeCommand(CatalogProductVersionCommand):
     remove: bool = False
 
 
+class CategoryAttributeApplyCommand(CategoryAttributeCommand):
+    preview_token: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class CategoryAttributeRuleResult(BaseModel):
     category_version: int
     exists: bool
@@ -96,6 +100,17 @@ class CategoryAttributeImpactItem(BaseModel):
     after: CategoryAttributeResolution
 
 
+class CategoryAttributeSampleTransition(BaseModel):
+    introduced: int = Field(ge=0)
+    resolved: int = Field(ge=0)
+
+
+class CategoryAttributeSampleStatistics(BaseModel):
+    default_conflict: CategoryAttributeSampleTransition
+    missing_required: CategoryAttributeSampleTransition
+    offer_policy_conflict: CategoryAttributeSampleTransition
+
+
 class CategoryAttributeImpact(BaseModel):
     category_version: int
     affected_products: int
@@ -103,10 +118,11 @@ class CategoryAttributeImpact(BaseModel):
     affected_offers: int
     offers_truncated: bool
     offer_items: list[CategoryAttributeImpactItem]
-    product_sample_statistics: dict[str, dict[str, int]]
-    offer_sample_statistics: dict[str, dict[str, int]]
+    product_sample_statistics: CategoryAttributeSampleStatistics
+    offer_sample_statistics: CategoryAttributeSampleStatistics
     items: list[CategoryAttributeImpactItem]
     changed: bool
+    preview_token: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class CategoryAttributeApplied(CategoryAttributeRuleResult):
