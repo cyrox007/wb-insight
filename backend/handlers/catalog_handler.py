@@ -34,8 +34,10 @@ from services.catalog_product_conversion_service import preview_simple_to_variab
 from services.catalog_combination_service import apply_catalog_combinations, preview_catalog_combinations
 from schemas.catalog_categories import (
     CategoryFields, CategoryMove, CategoryResult, CategoryArchivePreview, ProductCategoryCommand, ProductCategoryResult,
+    CategoryAttributeCommand, CategoryAttributeApplyCommand, CategoryAttributeRuleResult, CategoryAttributeResolution, CategoryAttributeImpact, CategoryAttributeApplied,
 )
 from services import catalog_category_service as category_service
+from services import catalog_category_attribute_service as category_attributes
 from utils.responce_helps import response_error
 
 
@@ -117,6 +119,14 @@ async def _catalog_list_actor(
 ) -> UUID:
     # Право просмотра не наследуется командами; прежний доступ редактора сохранён.
     return await _catalog_actor_with_limits(request, session, catalog_list_limit_types())
+
+
+async def _catalog_resolution_actor(
+    request: Request,
+    session: AsyncSession = Depends(_catalog_preview_session, scope="function"),
+) -> UUID:
+    # Только диагностическое GET: тот же тариф чтения, согласованный снимок.
+    return await _catalog_list_actor(request, session)
 
 
 def _draft_error(exc: CatalogDraftError) -> JSONResponse:
@@ -737,5 +747,48 @@ async def set_product_categories(product_id: UUID, payload: ProductCategoryComma
                                  session: AsyncSession = Depends(get_db_session, scope="function")):
     try:
         return await category_service.set_product_categories(session, owner_id, product_id, payload, uuid4())
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@category_router.get("/{category_id}/attributes/{attribute_id}", response_model=CategoryAttributeRuleResult)
+async def read_category_attribute(category_id: UUID, attribute_id: UUID, response: Response,
+                                  owner_id: UUID = Depends(_catalog_preview_actor),
+                                  session: AsyncSession = Depends(_catalog_preview_session, scope="function")):
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return await category_attributes.read_category_attribute(session, owner_id, category_id, attribute_id)
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@category_router.post("/{category_id}/attributes/{attribute_id}/preview", response_model=CategoryAttributeImpact)
+async def preview_category_attribute(category_id: UUID, attribute_id: UUID, payload: CategoryAttributeCommand,
+                                     response: Response, owner_id: UUID = Depends(_catalog_preview_actor),
+                                     session: AsyncSession = Depends(_catalog_preview_session, scope="function")):
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return await category_attributes.preview_category_attribute(session, owner_id, category_id, attribute_id, payload)
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@category_router.put("/{category_id}/attributes/{attribute_id}", response_model=CategoryAttributeApplied)
+async def apply_category_attribute(category_id: UUID, attribute_id: UUID, payload: CategoryAttributeApplyCommand,
+                                   owner_id: UUID = Depends(_catalog_actor),
+                                   session: AsyncSession = Depends(get_db_session, scope="function")):
+    try:
+        return await category_attributes.apply_category_attribute(session, owner_id, category_id, attribute_id, payload)
+    except CatalogDraftError as exc:
+        return _draft_error(exc)
+
+
+@router.get("/{product_id}/category-attributes/{attribute_id}", response_model=CategoryAttributeResolution)
+async def read_category_resolution(product_id: UUID, attribute_id: UUID, response: Response,
+                                   offer_id: UUID | None = None, owner_id: UUID = Depends(_catalog_resolution_actor),
+                                   session: AsyncSession = Depends(_catalog_preview_session, scope="function")):
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return await category_attributes.read_product_category_attribute(session, owner_id, product_id, attribute_id, offer_id)
     except CatalogDraftError as exc:
         return _draft_error(exc)

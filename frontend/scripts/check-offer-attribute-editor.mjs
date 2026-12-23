@@ -202,8 +202,17 @@ try {
         await editor.getByRole('button', { name: 'Добавить значение' }).click()
         await row(2).fill('Y')
         await editor.getByRole('button', { name: 'Поднять значение 2' }).click()
-        await submit()
+        // Нажатие завершает событие UI, а не асинхронный PUT.
+        const beforeReorder = puts.length
+        const [reorderResponse] = await Promise.all([
+          browserPage.waitForResponse(response => response.request().method() === 'PUT' &&
+            new URL(response.url()).pathname === base + '/offers/sku1/attributes/packages'),
+          submit(),
+        ])
+        assert.equal(reorderResponse.status(), 200)
+        assert.equal(puts.length, beforeReorder + 1)
         assert.deepEqual(puts.at(-1).values, ['Y', 'X'])
+        await expect(editor).toContainText('Характеристика сохранена.')
         await pick('surface')
         await reset()
         await expect(editor).toContainText('Обязательная характеристика останется незаполненной')

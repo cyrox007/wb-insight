@@ -359,3 +359,31 @@ class CatalogProductCategory(Database.Base):
     product_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
     category_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
     is_primary: Mapped[bool] = mapped_column(Boolean, server_default=false())
+
+
+class CatalogCategoryAttributeRule(Database.Base):
+    """Явное правило существующей характеристики категории."""
+    __tablename__ = "catalog_category_attribute_rules"
+    __table_args__ = (
+        ForeignKeyConstraint(("user_id", "category_id"), ("catalog_categories.user_id", "catalog_categories.id"),
+                             name="fk_catalog_car_category"),
+        ForeignKeyConstraint(("user_id", "attribute_id"), ("catalog_attribute_definitions.user_id", "catalog_attribute_definitions.id"),
+                             name="fk_catalog_car_attribute"),
+        Index("ix_catalog_car_attribute", "user_id", "attribute_id"),
+    )
+    user_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    category_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    attribute_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    required: Mapped[bool] = mapped_column(Boolean, server_default=false())
+
+
+class CatalogCategoryAttributeValue(_TypedCatalogAttributeValue, Database.Base):
+    """Типизированные значения по умолчанию, не копируемые в карточку."""
+    __tablename__ = "catalog_category_attribute_values"
+    __table_args__ = (
+        *_attribute_value_constraints("category_id", "catalog_categories", "cav"),
+        ForeignKeyConstraint(("user_id", "category_id", "attribute_id"),
+                             ("catalog_category_attribute_rules.user_id", "catalog_category_attribute_rules.category_id",
+                              "catalog_category_attribute_rules.attribute_id"), name="fk_catalog_cav_rule"),
+    )
+    category_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, sort_order=-1)
