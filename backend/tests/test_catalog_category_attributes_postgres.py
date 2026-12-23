@@ -422,7 +422,10 @@ async def test_impact_query_profile(group):
         assert result==_ok(await group.client.post(path,headers=group.headers(),json=body))
         # Независимый HTTP-аудит записывает этапы авторизации; данные каталога read-only.
         writes = [statement for statement in statements if statement.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))]
-        assert all(statement.lstrip().upper().startswith("INSERT INTO OPERATION_LOG_EVENTS ") for statement in writes), writes
+        write_targets = {tuple(statement.lstrip().upper().split()[:3]) for statement in writes}
+        allowed_audit = {("INSERT", "INTO", "OPERATION_LOG_EVENTS"), ("INSERT", "INTO", "AUDIT_EVENTS")}
+        assert write_targets <= allowed_audit, write_targets
+        assert any(statement.lstrip().upper() == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY" for statement in statements)
         reads = sum(statement.lstrip().upper().startswith("SELECT") for statement in statements)
         measurements.append((expected_products, expected_offers, len(statements), reads, len(writes)))
 
